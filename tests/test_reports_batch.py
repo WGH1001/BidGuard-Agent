@@ -136,6 +136,9 @@ def test_e16_signoff_download_and_batch_zip_with_selective_include_and_audit(tmp
         zip_abs_1 = (PROJECT_ROOT / b_data['zip_path']).resolve()
         batch_zip_files.append(zip_abs_1)
         assert zip_abs_1.is_file()
+        r_dl_1 = tc.get(b_data['download_url'], headers=hdrs)
+        assert r_dl_1.status_code == 200, r_dl_1.text
+        assert r_dl_1.content[:2] == b'PK'
         with zipfile.ZipFile(str(zip_abs_1), 'r') as zf1:
             names1 = zf1.namelist()
             prefix_a = f"{tid_a}_政务云平台项目A/"
@@ -159,6 +162,9 @@ def test_e16_signoff_download_and_batch_zip_with_selective_include_and_audit(tmp
         b_orig = r_batch_orig.json()
         zip_abs_2 = (PROJECT_ROOT / b_orig['zip_path']).resolve()
         batch_zip_files.append(zip_abs_2)
+        r_dl_2 = tc.get(b_orig['download_url'], headers=hdrs)
+        assert r_dl_2.status_code == 200, r_dl_2.text
+        assert r_dl_2.content[:2] == b'PK'
         with zipfile.ZipFile(str(zip_abs_2), 'r') as zf2:
             names2 = zf2.namelist()
             assert names2 == [f"{tid_a}_政务云平台项目A/0_投标书原件.docx"]

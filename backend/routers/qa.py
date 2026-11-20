@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from backend.auth import AuthUser, get_current_user, record_audit
 import backend.database as db_mod
 from backend.database import PROJECT_ROOT, get_db
+from backend.utils.uploads import stream_upload_to_path
 from backend.models import BidCheckTask, BidFinding, QaSession, ensure_qa_sessions_columns
 from backend.schemas import (
     OkResponse,
@@ -441,19 +442,6 @@ def upload_qa_attachment(
             },
         )
 
-    content = file.file.read()
-    size_bytes = len(content)
-    if size_bytes == 0:
-        raise HTTPException(
-            status_code=422,
-            detail={'code': 'EMPTY_FILE', 'message': f"上传的附件「{orig_name}」内容为空"},
-        )
-    if size_bytes > _QA_MAX_SINGLE_FILE_BYTES:
-        raise HTTPException(
-            status_code=422,
-            detail={'code': 'FILE_TOO_LARGE', 'message': f"附件「{orig_name}」超过 20MB 单文件上限"},
-        )
-
     existing_atts = [a for a in (getattr(qa_sess, 'attachments_json', None) or []) if isinstance(a, dict)]
     if len(existing_atts) >= _QA_MAX_SESSION_FILES:
         raise HTTPException(
@@ -461,15 +449,6 @@ def upload_qa_attachment(
             detail={
                 'code': 'ATTACHMENT_LIMIT_EXCEEDED',
                 'message': f"单会话最多允许上传 {_QA_MAX_SESSION_FILES} 个附件，请先删除旧附件",
-            },
-        )
-    current_total_bytes = sum(int(a.get('size_bytes') or 0) for a in existing_atts)
-    if current_total_bytes + size_bytes > _QA_MAX_SESSION_TOTAL_BYTES:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                'code': 'ATTACHMENT_LIMIT_EXCEEDED',
-                'message': '单会话附件累计存储体积超过 100MB 上限，请先清理部分附件',
             },
         )
 
@@ -488,7 +467,25 @@ def upload_qa_attachment(
             status_code=422,
             detail={'code': 'PATH_TRAVERSAL', 'message': '非法附件目标路径'},
         )
-    target_file.write_bytes(content)
+
+    size_bytes = stream_upload_to_path(
+        file,
+        target_file,
+        max_bytes=_QA_MAX_SINGLE_FILE_BYTES,
+        empty_message=f"上传的附件「{orig_name}」内容为空",
+        too_large_message=f"附件「{orig_name}」超过 20MB 单文件上限",
+    )
+
+    current_total_bytes = sum(int(a.get('size_bytes') or 0) for a in existing_atts)
+    if current_total_bytes + size_bytes > _QA_MAX_SESSION_TOTAL_BYTES:
+        target_file.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=422,
+            detail={
+                'code': 'ATTACHMENT_LIMIT_EXCEEDED',
+                'message': '单会话附件累计存储体积超过 100MB 上限，请先清理部分附件',
+            },
+        )
 
     try:
         parsed = parse_qa_attachment(target_file)

@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from backend.auth import AuthUser, get_current_user, record_audit
 from backend.database import PROJECT_ROOT, get_db
 from backend.models import SimilarityReport
+from backend.utils.uploads import stream_upload_to_path
 from backend.schemas import (
     OkResponse,
     SimilarityAiReviewOut,
@@ -58,17 +59,6 @@ def _save_similarity_upload(upload: UploadFile, target_dir: Path, role_prefix: s
                 'message': f"不支持的文件格式: {ext}，仅支持 .docx/.pdf/.txt",
             },
         )
-    content = upload.file.read()
-    if not content:
-        raise HTTPException(
-            status_code=422,
-            detail={'code': 'EMPTY_FILE', 'message': f"上传的文件 {orig_name} 内容为空"},
-        )
-    if len(content) > _MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=422,
-            detail={'code': 'FILE_TOO_LARGE', 'message': '上传文件超过 100MB 上限'},
-        )
 
     target_dir.mkdir(parents=True, exist_ok=True)
     target_file = (target_dir / f"{role_prefix}{ext}").resolve()
@@ -77,7 +67,13 @@ def _save_similarity_upload(upload: UploadFile, target_dir: Path, role_prefix: s
             status_code=422,
             detail={'code': 'PATH_TRAVERSAL', 'message': '非法文件存储路径'},
         )
-    target_file.write_bytes(content)
+    stream_upload_to_path(
+        upload,
+        target_file,
+        max_bytes=_MAX_UPLOAD_BYTES,
+        empty_message=f"上传的文件 {orig_name} 内容为空",
+        too_large_message='上传文件超过 100MB 上限',
+    )
     rel_path = target_file.relative_to(PROJECT_ROOT.resolve()).as_posix()
     return orig_name, target_file, rel_path
 

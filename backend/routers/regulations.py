@@ -25,12 +25,14 @@ from backend.auth import AuthUser, get_current_user, record_audit, require_admin
 from backend.database import get_db
 from backend.models import RegulationArticle, RegulationLaw
 from backend.schemas import OkResponse
+from backend.utils.uploads import stream_upload_to_path
 from core.regulation_crawler import crawl_all_configured_sources
 from core.regulation_library import import_regulation_file, verify_article
 
 router = APIRouter(prefix='/api/regulations', tags=['regulations'])
 
 _ALLOWED_IMPORT_EXTS = {'.json', '.txt', '.docx', '.pdf'}
+_MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100MB
 
 
 # ── Pydantic 响应与请求契约（显式 response_model，禁裸 dict 出路由）──────────
@@ -226,19 +228,18 @@ def import_regulation_endpoint(
             },
         )
 
-    content = file.file.read()
-    if not content:
-        raise HTTPException(
-            status_code=422,
-            detail={'code': 'EMPTY_FILE', 'message': '上传的法规文件内容为空'},
-        )
-
     fd, tmp_str = tempfile.mkstemp(suffix=ext)
     os.close(fd)
     tmp_path = Path(tmp_str)
-    tmp_path.write_bytes(content)
 
     try:
+        stream_upload_to_path(
+            file,
+            tmp_path,
+            max_bytes=_MAX_UPLOAD_BYTES,
+            empty_message='上传的法规文件内容为空',
+            too_large_message='上传文件超过 100MB 上限',
+        )
         inferred_hint = (law_name or '').strip() or Path(orig_name).stem
         res = import_regulation_file(
             session=db,

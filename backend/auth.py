@@ -147,6 +147,7 @@ def create_token(
     uid: Optional[int] = None,
     tenant_id: Optional[int] = None,
     username: Optional[str] = None,
+    token_version: Optional[int] = None,
     expires_hours: Optional[float] = None,
     expires_seconds: Optional[int] = None,
     secret: Optional[str] = None,
@@ -154,7 +155,7 @@ def create_token(
     """签发 HMAC-SHA256 身份令牌：base64url(payload_json) + '.' + hmac_hex。
 
     契约锁死（INTERFACE.md §3.2 修订版）：payload 权威键仅为
-    sub（用户名，全局唯一）/ tenant_id / role / exp 四键，禁止任何别名键。
+    sub（用户名，全局唯一）/ tenant_id / role / exp（及可选吊销版本号 token_version）。
     支持位置传参 create_token(uid, tenant, role)、传入 User ORM 实例 create_token(user_obj)、
     或关键字传参 create_token(uid=1, tenant=1, role='admin', username='admin')。
     """
@@ -162,6 +163,7 @@ def create_token(
     resolved_tenant = tenant if tenant is not None else tenant_id
     resolved_role = role
     resolved_sub = username
+    resolved_tv = token_version
 
     if uid_or_user is not None:
         if hasattr(uid_or_user, 'id') and hasattr(uid_or_user, 'tenant_id'):
@@ -169,6 +171,8 @@ def create_token(
             resolved_tenant = int(uid_or_user.tenant_id)
             resolved_role = str(getattr(uid_or_user, 'role', 'member'))
             resolved_sub = str(getattr(uid_or_user, 'username', resolved_uid))
+            if resolved_tv is None and hasattr(uid_or_user, 'token_version'):
+                resolved_tv = getattr(uid_or_user, 'token_version')
         elif isinstance(uid_or_user, int):
             resolved_uid = uid_or_user
         elif isinstance(uid_or_user, str):
@@ -185,12 +189,14 @@ def create_token(
         ttl = _TOKEN_TTL_SECONDS
 
     exp_ts = int(time.time()) + ttl
-    payload = {
+    payload: dict[str, Any] = {
         'sub': str(resolved_sub),
         'tenant_id': int(resolved_tenant) if resolved_tenant is not None else None,
         'role': str(resolved_role),
         'exp': exp_ts,
     }
+    if resolved_tv is not None:
+        payload['token_version'] = int(resolved_tv)
     payload_b64 = _b64url_encode(json.dumps(payload, ensure_ascii=False).encode('utf-8'))
     sig = _sign(payload_b64, secret=secret)
     return f"{payload_b64}.{sig}"
@@ -320,6 +326,27 @@ def get_current_user(
                 status_code=401,
                 detail={'code': 'TENANT_DISABLED', 'message': '所属部门租户已被禁用'},
             )
+        db_tv = int(getattr(user_obj, 'token_version', 1) or 1)
+        tok_tv = payload.get('token_version')
+        if tok_tv is None:
+            if db_tv != 1:
+                raise HTTPException(
+                    status_code=401,
+                    detail={'code': 'TOKEN_REVOKED', 'message': '登录凭证已失效，请重新登录'},
+                )
+        else:
+            try:
+                tok_tv_int = int(tok_tv)
+            except (TypeError, ValueError):
+                raise HTTPException(
+                    status_code=401,
+                    detail={'code': 'MALFORMED_TOKEN', 'message': '无效的身份令牌'},
+                )
+            if tok_tv_int != db_tv:
+                raise HTTPException(
+                    status_code=401,
+                    detail={'code': 'TOKEN_REVOKED', 'message': '登录凭证已失效，请重新登录'},
+                )
         return AuthUser({
             'id': user_obj.id,
             'uid': user_obj.id,

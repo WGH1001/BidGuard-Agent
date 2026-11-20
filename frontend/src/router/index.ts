@@ -1,26 +1,11 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 
-import LoginView from '@/views/LoginView.vue'
-import DashboardView from '@/views/DashboardView.vue'
-import ExtractView from '@/views/ExtractView.vue'
-import CheckDetailView from '@/views/CheckDetailView.vue'
-import DeviationView from '@/views/DeviationView.vue'
-import RadarView from '@/views/RadarView.vue'
-import QaChatView from '@/views/QaChatView.vue'
-import SimilarityCheckView from '@/views/SimilarityCheckView.vue'
-import BidComposerView from '@/views/BidComposerView.vue'
-import RulesAndCertsView from '@/views/RulesAndCertsView.vue'
-import ReportsAndAuditView from '@/views/ReportsAndAuditView.vue'
-import ChangePasswordView from '@/views/ChangePasswordView.vue'
-import ModelSettingsView from '@/views/ModelSettingsView.vue'
-import UsersManageView from '@/views/UsersManageView.vue'
-
 const routes: RouteRecordRaw[] = [
   {
     path: '/login',
     name: 'login',
-    component: LoginView,
+    component: () => import('@/views/LoginView.vue'),
     meta: { public: true, title: '工作台登录' },
   },
   {
@@ -30,13 +15,13 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/dashboard',
     name: 'dashboard',
-    component: DashboardView,
+    component: () => import('@/views/DashboardView.vue'),
     meta: { title: '防废标体检总览', group: '封标核验闭环' },
   },
   {
     path: '/extract',
     name: 'extract',
-    component: ExtractView,
+    component: () => import('@/views/ExtractView.vue'),
     meta: {
       title: '招标红线与★条款提取',
       moduleCode: 'F1',
@@ -45,7 +30,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/checks',
     name: 'checks',
-    component: CheckDetailView,
+    component: () => import('@/views/CheckDetailView.vue'),
     meta: {
       title: '封标前防废标体检台',
       moduleCode: 'F2-F4',
@@ -54,7 +39,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/deviation',
     name: 'deviation',
-    component: DeviationView,
+    component: () => import('@/views/DeviationView.vue'),
     meta: {
       title: '偏离表一键生成',
       moduleCode: 'F5',
@@ -63,7 +48,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/radar',
     name: 'radar',
-    component: RadarView,
+    component: () => import('@/views/RadarView.vue'),
     meta: {
       title: '投前控标雷达',
       moduleCode: 'F6',
@@ -72,7 +57,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/qa',
     name: 'qa',
-    component: QaChatView,
+    component: () => import('@/views/QaChatView.vue'),
     meta: {
       title: '标书专家追问',
       moduleCode: 'F7',
@@ -81,7 +66,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/similarity',
     name: 'similarity',
-    component: SimilarityCheckView,
+    component: () => import('@/views/SimilarityCheckView.vue'),
     meta: {
       title: '多标书交叉比对',
       moduleCode: 'COMPARE',
@@ -90,7 +75,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/composer',
     name: 'composer',
-    component: BidComposerView,
+    component: () => import('@/views/BidComposerView.vue'),
     meta: {
       title: '标书编制输出中心',
       moduleCode: 'COMPOSER',
@@ -99,7 +84,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/rules',
     name: 'rules',
-    component: RulesAndCertsView,
+    component: () => import('@/views/RulesAndCertsView.vue'),
     meta: {
       title: '废标规则与证照底表',
       moduleCode: 'RULES',
@@ -108,7 +93,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/reports',
     name: 'reports',
-    component: ReportsAndAuditView,
+    component: () => import('@/views/ReportsAndAuditView.vue'),
     meta: {
       title: '封标交付中心与审计',
       moduleCode: 'DELIVER',
@@ -117,19 +102,19 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/model-settings',
     name: 'model-settings',
-    component: ModelSettingsView,
+    component: () => import('@/views/ModelSettingsView.vue'),
     meta: { title: '私有化与个人模型配置', group: '系统与安全' },
   },
   {
     path: '/change-password',
     name: 'change-password',
-    component: ChangePasswordView,
+    component: () => import('@/views/ChangePasswordView.vue'),
     meta: { title: '修改账户密码', group: '系统与安全' },
   },
   {
     path: '/users',
     name: 'users',
-    component: UsersManageView,
+    component: () => import('@/views/UsersManageView.vue'),
     meta: { title: '部门与账号管理', group: '系统与安全', requiresAdmin: true },
   },
 ]

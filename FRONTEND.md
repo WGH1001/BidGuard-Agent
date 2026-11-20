@@ -12,8 +12,8 @@
 ## 1. 全局约定
 
 - **Base URL**：开发期 Vite 代理 `/api → http://127.0.0.1:8000`（生产同源托管 `frontend/dist`）；
-- **鉴权**：除 `/api/auth/login`、`/api/auth/health` 外全部要求 `Authorization: Bearer <token>`；
-  令牌为 HMAC 自包含串（非 JWT），有效期 12h，前端存 localStorage 并在 axios 拦截器统一附加；
+- **鉴权**：除 `/api/auth/login`、`/api/auth/health`、`/api/health` 外全部要求 `Authorization: Bearer <token>`；
+  令牌为 HMAC 自包含串（非 JWT），有效期 12h 并绑定服务端 `User.token_version`（改密/重置密码/禁用后旧令牌即刻 `401 TOKEN_REVOKED` 失效），前端存 localStorage 并在 axios 拦截器统一附加；主动改密成功后前端清空本地凭证并跳转 `/login` 重新登录；
 - **统一错误格式**：非 2xx 一律 `{"detail": {"code": "...", "message": "..."}}`——
   拦截器统一 toast `detail.message`；**401 时清除本地令牌并跳登录页**（含令牌过期）；
   **跨租户资源返回 404 是设计行为**（防探测），提示"不存在或无权访问"即可，不要当 bug 处理；
@@ -25,7 +25,7 @@
 
 | 视图消费方 | 端点 | 说明 |
 |---|---|---|
-| 登录 | `GET /api/auth/health`、`POST /api/auth/login`、`GET /api/auth/me`、`POST /api/auth/change_password`（入参 `{old_password,new_password}`） | me 返回 `{id,username,display_name,role,tenant_id,is_active,last_login_at}` |
+| 登录 | `GET /api/auth/health`、`POST /api/auth/login`、`GET /api/auth/me`、`POST /api/auth/change_password`（入参 `{old_password,new_password}`） | health 返回 `{status,service,version,show_demo_login,database}`（DB 异常 503）；me 返回 `{id,username,display_name,role,tenant_id,is_active,last_login_at}` |
 | Dashboard | `GET /api/dashboard` | 返回 `DashboardStatsOut`，含 `total_projects`、`defense_matrix`（**6 元素数组**，对应封标前六大一票否决防线健康度）、近期任务与截标倒计时数据 |
 | F1 提取 | `POST /api/extract`（multipart `file`，docx/pdf/txt） | 返回五张清单：`marked_clauses`（含 `kind` 字段：requirement/usage_note/table_marker）、`invalid_bid_clauses`、`scoring_tables`、`scoring_prose`、`required_certificates`（E26 所需证照清单与台账四态对账）+ `cert_ledger_summary` + `blind_bid_info`（E43 暗标信号/禁样式/禁目录/推荐屏蔽规则）+ `open_date` + `llm_status` |
 | 体检任务 | `POST /api/checks`（multipart：`tender_file`+`bid_file` 必传，`title`/`open_date`/`buyer_name`/`auto_run` 可选 Form） | 返回 `BidTaskOut`，含 `tender_url`/`bid_url`（下载链接），任务卡片展示开标日 |
@@ -94,7 +94,7 @@ event: error      data: {"task_id":1,"status":"failed","error_msg":"..."}
 
 ## 5. 工程约定
 
-- Vue 3 `<script setup lang="ts">` + Vite + TS + Element Plus（unplugin 自动按需引入）+ ECharts（按需注册）；
+- Vue 3 `<script setup lang="ts">` + Vite + TS + Element Plus（unplugin 自动按需引入）+ ECharts（按需注册），`router/index.ts` 全量视图采用动态 `() => import(...)` 懒加载分块；
 - 侧栏三主题色一键切换（默认工业浅岩灰 `#e2e8f0`、柔和暖砂燕麦灰 `#efece6`、柔和晴岚雾蓝灰 `#e6eef3`），切换状态存 localStorage；
 - **docx 页码一律可能为 null**（仅 PDF 有真实页码），所有展示页码的位置必须兼容 null → 显示"字符偏移 @N"；
 - 金额展示两位小数、大写金额原样展示；severity 配色：error 红 / warning 橙 / info 灰蓝；

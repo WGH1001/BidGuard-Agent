@@ -36,6 +36,7 @@ from backend.models import (
     User,
     UserModelConfig,
     apply_sqlite_pragmas,
+    ensure_users_columns,
 )
 
 __all__ = [
@@ -432,9 +433,10 @@ def seed_demo_data(session: Session) -> dict[str, int]:
 
 
 def init_db(database_url: Optional[str] = None, seed: bool = False):
-    """显式初始化数据库：创建全部 11 张表，幂等导入 4 部种子法规；seed=True 写入演示数据，否则仅保底创建中性部门与 admin。"""
+    """显式初始化数据库：创建全部 14 张表，幂等导入 4 部种子法规；seed=True 写入演示数据，否则仅保底创建中性部门与 admin。"""
     eng = get_engine(database_url, ensure_dir=True)
     Base.metadata.create_all(bind=eng)
+    ensure_users_columns(eng)
 
     factory = get_session_factory(eng)
     session = factory()

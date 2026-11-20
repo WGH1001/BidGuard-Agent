@@ -60,6 +60,7 @@ class HealthOut(BaseModel):
     service: str = 'bidguard-agent'
     version: str = '1.0.0'
     show_demo_login: bool = False
+    database: str = 'ok'
 
 
 class TenantOut(BaseModel):

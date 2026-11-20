@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
+import shutil
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -13,6 +14,7 @@ from backend.auth import AuthUser, get_current_user, record_audit
 from backend.database import get_db
 from backend.models import BidCheckTask, BidFinding
 from backend.routers.checks import (
+    _UPLOADS_ROOT,
     _get_tenant_task_or_404,
     _save_validated_upload,
     _task_to_out,
@@ -372,7 +374,14 @@ def run_radar_scan(
     db.add(task)
     db.flush()
 
-    t_orig, t_rel = _save_validated_upload(tender_file, tenant_id, task.id, 'tender')
+    try:
+        t_orig, t_rel = _save_validated_upload(tender_file, tenant_id, task.id, 'tender')
+    except Exception:
+        db.rollback()
+        task_upload_dir = (_UPLOADS_ROOT / str(tenant_id) / str(task.id)).resolve()
+        if task_upload_dir.is_dir() and task_upload_dir.is_relative_to(_UPLOADS_ROOT):
+            shutil.rmtree(task_upload_dir, ignore_errors=True)
+        raise
     task.tender_filename = t_orig
     task.tender_path = t_rel
     db.commit()

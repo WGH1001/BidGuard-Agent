@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Version-v1.0.0-blue?style=flat-square" alt="Version" />
-  <img src="https://img.shields.io/badge/Tests-227%20Passed-success?style=flat-square&logo=pytest" alt="Tests" />
+  <img src="https://img.shields.io/badge/Tests-51%20Suites%20(0--Token)-success?style=flat-square&logo=pytest" alt="Tests" />
   <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python" />
   <img src="https://img.shields.io/badge/FastAPI-0.115+-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
   <img src="https://img.shields.io/badge/Vue-3.5-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white" alt="Vue3" />
@@ -11,9 +11,9 @@
 </p>
 
 > **卖方投标团队的「封标前最后一道安全锁 + 投前控标雷达」**
-> 上传甲方招标文件与我方投标书正本，几分钟内完成全量废标项体检（资格/符合性/`★▲` 强制条款/报价算术/证照效期/串名穿帮/前后承诺矛盾），在投标书原位标红批注（附 PDF 总览跳转页），并一键生成带真实页码的《技术与商务偏离表.docx》；同时支持立项前扫描排他性控标参数、权威法规库法条三态真伪核验、标书专家多轮追问及招标文件所需证照清单自动提取与企业台账对账。
+> 上传甲方招标文件与我方投标书正本，几分钟内完成全量废标项体检（资格/符合性/`★▲` 强制条款/报价算术/证照效期/串名穿帮/前后承诺矛盾），在投标书原位标红批注（附 PDF 总览跳转页），并一键生成带真实页码的《技术与商务偏离表.docx》；同时支持立项前扫描排他性控标参数、权威法规库法条三态真伪核验、标书专家多轮追问、多标书交叉比对、标书正向编制输出（含暗标素颜与单章专项补写）及招标所需证照提取与企业台账对账。
 
-**V1.0.0 · 227 项全链路自动化测试全绿 · Docker 四容器生产部署（Nginx 入口 80 + app + PostgreSQL 16 + Redis 7）· 0-Token 确定性沙盒双轨引擎**
+**V1.0.0 · 14 张数据表 × 13 组路由 × 25 个核心模块 · Docker 四容器部署（Nginx + app + PostgreSQL 16 + Redis 7 预留）· 0-Token 确定性沙盒双轨引擎**
 
 ---
 
@@ -89,15 +89,16 @@ ReAct 循环支持 1~8 轮（默认 7 轮，覆盖 6 工具+1 收口）；`final
 
 ```text
 ⑤ 应用展现层    Vue 3 (<script setup lang="ts">) + Vite 5 + Element Plus (按需引入) + Pinia + ECharts
-                 12 个业务视图组件，支持「工业浅岩灰 / 曜石炭褐 / 深海莫兰迪」三套侧栏主题切换
+                 路由全量懒加载分块，15 个视图组件（14 业务/管理路由视图），支持「浅岩灰 / 暖砂 / 晴岚」三套侧栏主题切换
 ④ 异步服务层    FastAPI + Pydantic v2 + Uvicorn + SSE 实时进度流 (fetch + ReadableStream 指数退避重连)
-                 bcrypt 密码哈希、HMAC-SHA256 令牌、多租户隔离、写操作审计留痕、11 组 REST 路由
-③ 智能编排层    0-Token 确定性引擎 (F1 正则 / F2 Decimal 算术沙盒 / F3 证照串名 / bid_aligner 四阶段对齐)
-                 + 受控 LLM 分段核验 (F1 结构化 / F4 响应核验 / F6 控标雷达 / F7 ReAct 6 工具追问)
-                 + BM25/同义词/向量三级门控混合检索 + quote_verifier 逐字溯源 + E4 法条三态核验
+                 bcrypt 密码哈希、HMAC-SHA256 令牌（含 token_version 即时吊销）、多租户隔离、写操作审计留痕、
+                 单进程 ThreadPoolExecutor 后台任务池、13 组 REST 路由
+③ 智能编排层    0-Token 确定性引擎 (F1 正则 / F2 Decimal 算术沙盒 / F3 证照串名 / bid_aligner 四阶段对齐 / E36 五维查重 / E37 骨架与 Clean 定稿)
+                 + 受控 LLM 分段核验 (F1 结构化 / F4 响应核验 / F6 控标雷达 / F7 ReAct 7 工具追问 / F8 动态撰稿)
+                 + BM25/同义词/向量三级门控混合检索 + quote_verifier 逐字溯源 + E4 法条三态核验 + E40/E45 合规脱敏
 ② 文档解析层    python-docx (Word 解析 / vMerge 去重 / OOXML 批注 / 双轨页码)
                  PyMuPDF (PDF 解析 / 页码映射 / A4 总览页 + LINK_GOTO 跳转高亮) + RapidOCR 离线缓存
-① 数据存储层    PostgreSQL 16 主库（开发/单测无缝回退 SQLite，11 张表）+ Redis 7 + 本地法规与真语料底座
+① 数据存储层    PostgreSQL 16 主库（开发/单测无缝回退 SQLite，14 张表）+ Redis 7（扩展预留）+ 本地法规与真语料底座
 ```
 
 ### 4.2 仓库目录结构
@@ -107,38 +108,41 @@ BidGuard-Agent/
 ├── README.md                            # 项目总览与快速启动说明（本文档）
 ├── HANDOVER.md                          # 架构与交接活文档（模块状态、三本账纪律、演进记录）
 ├── AGENTS.md                            # 工程红线与协作纪律
-├── INTERFACE.md                         # core ↔ backend 接口签名与 11 张数据库表契约
+├── INTERFACE.md                         # core ↔ backend 接口签名与 14 张数据库表契约
 ├── FRONTEND.md                          # 前端视图、路由与状态管理架构说明
-├── docker-compose.yml / Dockerfile      # Docker 四容器生产编排（nginx + app + postgres + redis）
+├── docker-compose.yml / docker-compose.prod.yml / Dockerfile # Docker 四容器编排（开发/生产覆写：nginx + app + postgres + redis）
 ├── requirements.txt                     # Python 依赖清单（版本已全量钉死）
 ├── 启动BidGuard.bat                     # Windows 一键启动脚本
 ├── config/
 │   ├── models.yaml                      # 模型网关配置（demo=智谱开放平台 / prod=内网私有化端点）
 │   └── regulation_sources.yaml          # 招投标权威法规官方源配置
-├── core/                                # 核心算法与智能体引擎（19 个模块，零 Web 框架耦合）
+├── core/                                # 核心算法与智能体引擎（25 个功能模块，零 Web 框架耦合）
 │   ├── parser.py                        # Word/PDF/TXT 解析、vMerge 去重、双轨页码、RapidOCR 缓存
-│   ├── tender_extractor.py / tender_llm.py  # F1 招标红线、必审清单与所需证照提取（确定性 + LLM 层）
+│   ├── tender_extractor.py / tender_llm.py  # F1 招标红线、必审清单、暗标信号与所需证照提取（确定性 + LLM 层）
 │   ├── price_extractor.py / price_sandbox.py # F2 报价表结构提取与 Decimal 算术核验沙盒
-│   ├── qualification_scanner.py         # F3 证照效期/串名扫描 + E26 企业证照台账四态对账
+│   ├── qualification_scanner.py         # F3 证照效期/串名/暗标合规扫描 + E26 企业证照台账四态对账
 │   ├── bid_aligner.py                   # 双书四阶段条款对齐底座与五类关键要素暗改探针
 │   ├── hybrid_retriever.py              # E2 三级门控混合检索（BM25 + 45 组招投标同义词 + 向量）
 │   ├── response_checker.py              # F4 ★/▲ 逐条响应勾稽、截图探针与两阶段并发核验
 │   ├── deviation_exporter.py            # F5 标准六列《技术与商务偏离表.docx》生成器
 │   ├── rigging_radar.py                 # F6 投前排他性/倾向性控标参数雷达（支持单条重扫）
 │   ├── bid_react_agent.py               # F7 标书专家多轮 ReAct 追问智能体（7 大工具 + 多文件/图片问答）
+│   ├── bid_similarity.py                # E36/E38 不限份数多标书五维交叉比对与 AI 语义同构复核
+│   ├── bid_composer.py / composer_skills.py # E37~E45 F8 正向标书编制、单章专项补写、暗标素颜与 Skills 管理
+│   ├── bid_scorer.py / indicator_library.py # E41/E42/E44/E45 标书评分预估提分诊断与业务线企业指标终审库
 │   ├── regulation_library.py / regulation_crawler.py # E4 法规库三态真伪核验、单条维护与官网爬虫
-│   ├── redline.py                       # Word OOXML 批注气泡 + PDF 总览跳转页与五级定位高亮
-│   └── quote_verifier.py / llm_gateway.py # 原文逐字溯源守门员与多环境 OpenAI 兼容网关（含 VLM 缩图熔断）
-├── backend/                             # FastAPI 服务端（main.py / models.py 11表 / worker.py / 11 组路由）
-├── frontend/                            # Vue 3 + TypeScript + Vite 前端工程
+│   ├── redline.py                       # Word OOXML 批注气泡 + PDF 总览跳转页、五级定位高亮与 Clean 定稿导出
+│   └── quote_verifier.py / llm_gateway.py / privacy_sanitizer.py # 逐字溯源、多环境网关与统一脱敏出口
+├── backend/                             # FastAPI 服务端（main.py / models.py 14表 / worker.py / 13 组路由）
+├── frontend/                            # Vue 3 + TypeScript + Vite 前端工程（路由按需懒加载）
 ├── data/
-│   ├── corpus/m0_samples/               # 13 份真实政采招标书语料 + baseline / ground_truth / llm_eval 三本账
+│   ├── corpus/m0_samples/               # 11 份真实政采招标书语料 + baseline / ground_truth / llm_eval 三本账
 │   ├── corpus/sim_bids/                 # 10 万字级高仿真投标书语料
 │   └── corpus/regulations/              # 招投标法律法规 JSON 种子与官方原文（8 部法律）
-├── tests/                               # 31 个测试文件、227 项全链路自动化测试
+├── tests/                               # 51 个测试文件（全链路 0-Token 自动化回归测试）
 └── docs/
-    ├── DEPLOY.md                        # Docker 四容器部署、备份与故障排查手册
-    └── cards/                           # 历次迭代任务卡归档（B1 ~ E26，共 33 份）
+    ├── DEPLOY.md                        # Docker 四容器部署、生产覆写、备份与故障排查手册
+    └── cards/                           # 历次迭代任务卡归档（B1 ~ E45）
 ```
 
 ---
@@ -177,9 +181,9 @@ BidGuard-Agent/
    ```
    > 若需前端热重载开发，可另开终端执行 `npm --prefix frontend run dev`（访问 `http://127.0.0.1:5173`，API 自动代理至 `8000` 端口）。
 
-### 方式 B · Docker Compose 四容器生产部署（推荐）
+### 方式 B · Docker Compose 四容器部署（演示 / 生产覆写）
 
-包含 `bidguard-nginx`（对外 80 反代）、`bidguard-app`、`bidguard-postgres`（PostgreSQL 16）、`bidguard-redis`（Redis 7）：
+包含 `bidguard-nginx`（对外 80 反代，含安全头/Gzip/长缓存）、`bidguard-app`、`bidguard-postgres`（PostgreSQL 16）、`bidguard-redis`（Redis 7 扩展预留）：
 
 ```powershell
 # 1. 构建前端生产包
@@ -188,8 +192,10 @@ npm --prefix frontend run build
 # 2. 生成环境配置文件
 Copy-Item deploy/.env.docker.example .env
 
-# 3. 一键构建并启动四容器（构建前请关闭本机系统代理/TUN 模式以免干扰镜像源拉取）
+# 3. 启动四容器（本地演示默认；生产部署建议叠加 -f docker-compose.prod.yml 强制 DEBUG=0 与强密钥校验）
 docker compose up -d --build
+# 生产模式：
+# docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 
 # 4. 检查四容器 Healthy 状态
 docker compose ps
@@ -209,8 +215,8 @@ git clone <仓库地址> BidGuard-Agent && cd BidGuard-Agent
 cp deploy/.env.docker.example .env
 nano .env   # 必改：POSTGRES_PASSWORD、AUTH_SECRET、ADMIN_INITIAL_PASSWORD、ZHIPU_API_KEY；生产环境设 SEED_DEMO_DATA=0、ENABLE_API_DOCS=0
 
-# 3. 构建并启动四容器（构建前确认无全局代理/TUN 劫持，避免镜像源拉取受阻）
-docker compose up -d --build
+# 3. 构建并启动四容器（构建前确认无全局代理/TUN 劫持，避免镜像源拉取受阻；生产务必叠加 docker-compose.prod.yml）
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 
 # 4. 健康检查：四容器全 healthy 即就绪，浏览器访问 http://<服务器IP>:8000
 docker compose ps
@@ -257,10 +263,10 @@ docker compose up -d --build        # 代码更新后重建（requirements 未�
 
 ## 🧪 自动化测试与质量基线
 
-本项目建立了严格的 **131 项全链路自动化测试基线**（涵盖文档解析、F1~F7 各算法内核、混合检索、法规三态核验、双轨页码、五级批注定位、11 张数据库表模型及 11 组 FastAPI 路由端到端多租户隔离测试）。测试默认运行于离线 `0-Token` 确定性模式，不消耗外部 Token：
+本项目建立了涵盖 **51 个测试文件** 的全链路自动化测试体系（覆盖文档解析、F1~F8 各算法内核、混合检索、法规三态核验、双轨页码、五级批注定位、评分预估、多标书查重、14 张数据库表模型及 13 组 FastAPI 路由端到端多租户隔离与安全加固测试）。测试默认运行于离线 `0-Token` 确定性模式，不消耗外部 Token：
 
 ```powershell
-# 运行全量后端与算法内核测试（131 passed）
+# 运行全量后端与算法内核测试
 .\.venv\Scripts\python.exe -m pytest tests/ -q
 
 # 运行前端 TypeScript 类型检查与生产构建
@@ -271,19 +277,12 @@ npm --prefix frontend run build
 
 ## 🗺️ 迭代路线图与交付档案
 
-- ✅ **B1** 数据存储层：11 张业务表 ORM、多租户部门隔离、bcrypt 密码哈希与 HMAC 鉴权
-- ✅ **B2** 异步服务层：11 组 FastAPI 路由、后台 Worker 线程池与 SSE 实时流水线
-- ✅ **C1~C3** 应用展现层：Vue3 + TypeScript + Element Plus 12 视图落地、三色主题切换
-- ✅ **D1** 部署交付层：Docker 四容器编排（Nginx 80 入口 + SSE 防缓冲 + 健康探针）
-- ✅ **E1** 确定性战力：评分表 100 分守恒校验、跨格预算提取、Word 内嵌图片离线 OCR
-- ✅ **E2** 混合检索增强：BM25 + 45 组招投标领域同义词词典 + 向量语义检索 + `MISSING_EVIDENCE` 截图探针
-- ✅ **E3/E3R** 交互体验升级：双书下载、大盘倒计时跳转、F3 证照正则精修
-- ✅ **E4** 法规知识库：8 部招投标核心法律底表、法条三态核验（exact_match/fuzzy_hint/unverifiable）与第 6 工具 `cite_regulation`
-- ✅ **E5** 批注能力越级：Word/PDF 原位标红批注、A4 首部总览页 + `LINK_GOTO` 点击跳转、五级降级定位链与置信护栏
-- ✅ **E6** 双轨页码体系：Word 印刷页码 / 物理页估算 / `@字符偏移` 诚实回退全链路
-- ✅ **E7** 报价提取鲁棒性：限价语境逐格剔除、同行多金额歧义护栏（`price_cap` 命中提升至 11/11）
-- ✅ **E8** 多明细表小计聚合：分项汇总表权威源聚合与整表纵向合并去重
-- ✅ **E10** 交互走查与并发稳定性：全页面历史列表/回放/二次确认删除闭环、长文本对齐 50× 加速防 CPU 空转、SSE 退避重连与 Toast 去重
+- ✅ **B1 / B2** 数据与异步服务层：14 张业务表 ORM、多租户部门隔离、bcrypt + HMAC 鉴权（含 `token_version` 吊销）、13 组 FastAPI 路由、单进程后台线程池与 SSE 实时流水线
+- ✅ **C1~C3** 应用展现层：Vue 3 + TypeScript + Element Plus 15 个视图落地（路由全量懒加载）、三套柔和侧栏主题切换与跨页任务通知中心
+- ✅ **D1** 部署交付层：Docker 四容器编排（Nginx 安全头/Gzip/长缓存 + SSE 防缓冲 + DB 探活健康探针 + `docker-compose.prod.yml` 生产覆写）
+- ✅ **E1~E10** 确定性战力、混合检索、法规知识库与双轨页码批注全链路落地
+- ✅ **E11~E35** 任务耗时、批量交付、协作式中断、QA 多模态/并行调度/快速通道与管理员用户管理增强
+- ✅ **E36~E45** 多标书交叉比对、F8 正向标书编制与 Skills 导入、暗标防废标双模式、评分预估诊断、企业指标库终审台与合规脱敏双锁（详见 [`HANDOVER.md`](file:///e:/agent/BidGuard-Agent/HANDOVER.md) 与 [`docs/cards/`](file:///e:/agent/BidGuard-Agent/docs/cards/)）
 
 ---
 
@@ -291,12 +290,12 @@ npm --prefix frontend run build
 
 | 文档 | 内容说明 | 维护纪律 |
 | :--- | :--- | :--- |
-| [`HANDOVER.md`](file:///e:/agent/BidGuard-Agent/HANDOVER.md) | **必读当前交接主文档**：基线、19 个核心模块状态、11 份政采真语料三本账、阶段交付记录 | 每阶段/每张卡完成后立即同步 |
+| [`HANDOVER.md`](file:///e:/agent/BidGuard-Agent/HANDOVER.md) | **必读当前交接主文档**：基线、25 个核心模块状态、11 份政采真语料三本账、阶段交付记录 | 每阶段/每张卡完成后立即同步 |
 | [`AGENTS.md`](file:///e:/agent/BidGuard-Agent/AGENTS.md) | **工程红线与协作纪律**：功能铁律（0-Token优先/Decimal禁float/逐字溯源）；**冷启动口令亦置于文件顶部** | 架构规则沉淀时立即同步 |
-| [`INTERFACE.md`](file:///e:/agent/BidGuard-Agent/INTERFACE.md) | **接口契约锁死**：`core ↔ backend` 核心函数签名、11 张数据库表字段规格 | 涉签名与表结构变动时同步 |
-| [`FRONTEND.md`](file:///e:/agent/BidGuard-Agent/FRONTEND.md) | **前端工程规范**：12 个视图组件说明、Element Plus 深路径按需引入、状态管理 | 前端架构调整时同步 |
-| [`docs/DEPLOY.md`](file:///e:/agent/BidGuard-Agent/docs/DEPLOY.md) | **部署与运维手册**：Docker 四容器生产编排、数据卷备份恢复、常见故障排查 | 部署配置调整时同步 |
-| [`docs/cards/`](file:///e:/agent/BidGuard-Agent/docs/cards/) | **任务卡归档**：B1 ~ E10 全部技术卡设计与验收记录 | 每卡归档 |
+| [`INTERFACE.md`](file:///e:/agent/BidGuard-Agent/INTERFACE.md) | **接口契约锁死**：`core ↔ backend` 核心函数签名、14 张数据库表字段规格 | 涉签名与表结构变动时同步 |
+| [`FRONTEND.md`](file:///e:/agent/BidGuard-Agent/FRONTEND.md) | **前端工程规范**：15 个视图组件说明、Element Plus 深路径按需引入、状态管理 | 前端架构调整时同步 |
+| [`docs/DEPLOY.md`](file:///e:/agent/BidGuard-Agent/docs/DEPLOY.md) | **部署与运维手册**：Docker 四容器生产编排、`prod` 安全覆写、数据卷备份恢复与排查 | 部署配置调整时同步 |
+| [`docs/cards/`](file:///e:/agent/BidGuard-Agent/docs/cards/) | **任务卡归档**：B1 ~ E45 全部技术卡设计与验收记录 | 每卡归档 |
 
 ---
 

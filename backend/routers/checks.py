@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from backend.auth import AuthUser, get_current_user, record_audit
 from backend.database import PROJECT_ROOT, SessionLocal, get_db
+from backend.utils.uploads import stream_upload_to_path
 from backend.models import (
     BidCheckTask,
     BidFinding,
@@ -117,25 +118,13 @@ def _parse_duration_json(raw_text: Optional[str]) -> Optional[dict[str, Optional
 
 
 def _save_validated_upload(upload: UploadFile, tenant_id: int, task_id: int, role_prefix: str) -> tuple[str, str]:
-    """按 INTERFACE.md §3.4 校验扩展名、大小与路径穿越，保存为固定文件名并返回 (原始文件名, 数据库相对路径)。"""
+    """按 INTERFACE.md §3.4 校验扩展名、大小（分块流式读防内存打爆）与路径穿越，保存为固定文件名并返回 (原始文件名, 数据库相对路径)。"""
     orig_name = Path(upload.filename or f"{role_prefix}.docx").name
     ext = Path(orig_name).suffix.lower()
     if ext not in _ALLOWED_EXTS:
         raise HTTPException(
             status_code=422,
             detail={'code': 'UNSUPPORTED_FILE_TYPE', 'message': f"不支持的文件类型: {ext}，仅支持 docx/pdf/txt"},
-        )
-
-    content = upload.file.read()
-    if len(content) == 0:
-        raise HTTPException(
-            status_code=422,
-            detail={'code': 'EMPTY_FILE', 'message': f"上传的文件 {orig_name} 内容为空"},
-        )
-    if len(content) > _MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=422,
-            detail={'code': 'FILE_TOO_LARGE', 'message': '上传文件超过 100MB 上限'},
         )
 
     target_dir = (_UPLOADS_ROOT / str(tenant_id) / str(task_id)).resolve()
@@ -152,7 +141,13 @@ def _save_validated_upload(upload: UploadFile, tenant_id: int, task_id: int, rol
             status_code=422,
             detail={'code': 'PATH_TRAVERSAL', 'message': '目标文件路径越界'},
         )
-    fixed_file.write_bytes(content)
+    stream_upload_to_path(
+        upload,
+        fixed_file,
+        max_bytes=_MAX_UPLOAD_BYTES,
+        empty_message=f"上传的文件 {orig_name} 内容为空",
+        too_large_message='上传文件超过 100MB 上限',
+    )
     rel_path = fixed_file.relative_to(PROJECT_ROOT.resolve()).as_posix()
     return orig_name, rel_path
 
@@ -269,8 +264,15 @@ def create_check_task(
     db.add(task)
     db.flush()
 
-    t_orig, t_rel = _save_validated_upload(tender_file, tenant_id, task.id, 'tender')
-    b_orig, b_rel = _save_validated_upload(bid_file, tenant_id, task.id, 'bid')
+    try:
+        t_orig, t_rel = _save_validated_upload(tender_file, tenant_id, task.id, 'tender')
+        b_orig, b_rel = _save_validated_upload(bid_file, tenant_id, task.id, 'bid')
+    except Exception:
+        db.rollback()
+        task_upload_dir = (_UPLOADS_ROOT / str(tenant_id) / str(task.id)).resolve()
+        if task_upload_dir.is_dir() and task_upload_dir.is_relative_to(_UPLOADS_ROOT):
+            shutil.rmtree(task_upload_dir, ignore_errors=True)
+        raise
     task.tender_filename = t_orig
     task.bid_filename = b_orig
     task.tender_path = t_rel

@@ -42,6 +42,7 @@ from backend.schemas import (
     SkillImportUrlRequest,
     SkillLayoutSpecSchema,
 )
+from backend.utils.uploads import read_upload_bytes_limited
 from backend.worker import (
     PipelineCancelled,
     get_worker,
@@ -100,17 +101,12 @@ def _validate_and_read_upload(upload: UploadFile, role_label: str) -> tuple[str,
                 'message': f"不支持的文件格式 {ext}（{orig_name}），仅支持 .docx/.pdf/.txt",
             },
         )
-    content = upload.file.read()
-    if not content:
-        raise HTTPException(
-            status_code=422,
-            detail={'code': 'EMPTY_FILE', 'message': f"上传的文件 {orig_name} 内容为空"},
-        )
-    if len(content) > _MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=422,
-            detail={'code': 'FILE_TOO_LARGE', 'message': f"文件 {orig_name} 超过 100MB 上限"},
-        )
+    content = read_upload_bytes_limited(
+        upload,
+        max_bytes=_MAX_UPLOAD_BYTES,
+        empty_message=f"上传的文件 {orig_name} 内容为空",
+        too_large_message=f"文件 {orig_name} 超过 100MB 上限",
+    )
     return orig_name, ext, content
 
 
@@ -672,11 +668,12 @@ def import_skill_from_file(
             status_code=422,
             detail={'code': 'UNSUPPORTED_SKILL_FILE', 'message': 'Skill 文件仅支持 .md / .markdown / .txt / .json'},
         )
-    raw_bytes = file.file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=422, detail={'code': 'EMPTY_FILE', 'message': '上传的 Skill 文件为空'})
-    if len(raw_bytes) > _MAX_SKILL_BYTES:
-        raise HTTPException(status_code=422, detail={'code': 'FILE_TOO_LARGE', 'message': 'Skill 文件大小不可超过 256KB'})
+    raw_bytes = read_upload_bytes_limited(
+        file,
+        max_bytes=_MAX_SKILL_BYTES,
+        empty_message='上传的 Skill 文件为空',
+        too_large_message='Skill 文件大小不可超过 256KB',
+    )
 
     try:
         raw_text = raw_bytes.decode('utf-8')

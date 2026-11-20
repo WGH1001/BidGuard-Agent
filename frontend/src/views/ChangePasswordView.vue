@@ -3,10 +3,14 @@ import { reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { authApi } from '@/api'
+import { useAuthStore } from '@/stores/auth'
+import { useNotificationStore } from '@/stores/notifications'
 
 defineOptions({ name: 'ChangePasswordView' })
 
 const router = useRouter()
+const authStore = useAuthStore()
+const notificationStore = useNotificationStore()
 const submitting = ref(false)
 
 const form = reactive({
@@ -35,11 +39,13 @@ async function handleSubmit(): Promise<void> {
       old_password: form.old_password,
       new_password: form.new_password.trim(),
     })
-    ElMessage.success('密码修改成功')
     form.old_password = ''
     form.new_password = ''
     form.confirm_password = ''
-    void router.push('/dashboard')
+    notificationStore.stopAndReset()
+    authStore.logout()
+    ElMessage.success('密码修改成功，请使用新密码重新登录')
+    void router.push('/login')
   } finally {
     submitting.value = false
   }

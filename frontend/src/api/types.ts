@@ -54,6 +54,7 @@ export interface HealthOut {
   service: string
   version: string
   show_demo_login?: boolean
+  database?: string
 }
 
 export interface TenantOut {

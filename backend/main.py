@@ -1,11 +1,12 @@
 ﻿# -*- coding: utf-8 -*-
-"""B2 / E4 · FastAPI 主应用装配入口（CORS、11 组路由挂载、启动建表与法规/演示种子、静态托管 frontend/dist、统一错误格式）。"""
+"""B2 / E4 · FastAPI 主应用装配入口（CORS、13 组路由挂载、启动建表与法规/演示种子、静态托管 frontend/dist、统一错误格式）。"""
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
 import os
 from pathlib import Path
-from typing import Optional
+from typing import NoReturn, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -14,7 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
-from backend.auth import AuthUser, get_current_user, record_audit, resolve_show_demo_login
+from backend.auth import AuthUser, get_auth_secret, get_current_user, record_audit, resolve_show_demo_login
 import backend.database as db_mod
 from backend.database import PROJECT_ROOT, get_db, init_db
 from backend.models import (
@@ -24,6 +25,7 @@ from backend.models import (
     ensure_bid_check_tasks_columns,
     ensure_bid_compose_drafts_columns,
     ensure_similarity_reports_columns,
+    ensure_users_columns,
 )
 from backend.routers import (
     auth as auth_router_mod,
@@ -44,6 +46,7 @@ from backend.schemas import HealthOut
 from backend.worker import _utc_now, get_worker
 
 DIST_DIR = PROJECT_ROOT / 'frontend' / 'dist'
+logger = logging.getLogger(__name__)
 
 
 def recover_stale_tasks(session_factory=None) -> int:
@@ -145,12 +148,19 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        get_auth_secret()
         if auto_init_db:
             eng = init_db(database_url=database_url, seed=_should_seed_demo())
             db_mod.engine = eng
             db_mod.SessionLocal = db_mod.get_session_factory(eng)
             get_worker(session_factory=db_mod.SessionLocal)
+        elif db_mod.engine is not None:
+            ensure_users_columns(db_mod.engine)
         recover_stale_tasks(db_mod.SessionLocal)
+        try:
+            reports_router_mod._cleanup_expired_batch_zips()
+        except Exception:
+            pass
         yield
 
     # ENABLE_API_DOCS：交互式 API 文档开关（沿用 Contract-Review-Agent T53 生产安全三件套惯例）。
@@ -209,7 +219,12 @@ def create_app(
         )
 
     @app.exception_handler(Exception)
-    async def unified_unhandled_exception_handler(_request: Request, exc: Exception):
+    async def unified_unhandled_exception_handler(request: Request, exc: Exception):
+        logger.exception(
+            "Unhandled exception on %s %s",
+            request.method,
+            request.url.path,
+        )
         return JSONResponse(
             status_code=500,
             content={
@@ -236,13 +251,8 @@ def create_app(
     app.include_router(composer_router_mod.router)
 
     @app.get('/api/health', response_model=HealthOut)
-    def root_health() -> HealthOut:
-        return HealthOut(
-            status='ok',
-            service='bidguard-agent',
-            version='1.0.0',
-            show_demo_login=resolve_show_demo_login(),
-        )
+    def root_health(db: Session = Depends(get_db)):
+        return auth_router_mod.build_health_response(db)
 
     @app.get('/api/files/{file_path:path}')
     def download_stored_file(
@@ -250,11 +260,17 @@ def create_app(
         current_user: AuthUser = Depends(get_current_user),
         db: Session = Depends(get_db),
     ):
-        """INTERFACE.md §3.4 统一文件下载端点（带路径穿越与租户归属双重校验）。"""
+        """INTERFACE.md §3.4 统一文件下载端点（带路径穿越与分目录租户归属双重校验）。"""
         tenant_id = int(current_user.tenant_id)
         uploads_root = (PROJECT_ROOT / 'data' / 'uploads').resolve()
         output_root = (PROJECT_ROOT / 'output').resolve()
         candidate = (PROJECT_ROOT / file_path.lstrip('/')).resolve()
+
+        def _deny() -> NoReturn:
+            raise HTTPException(
+                status_code=404,
+                detail={'code': 'FILE_NOT_FOUND', 'message': '请求的文件不存在或无权访问'},
+            )
 
         if candidate.is_relative_to(uploads_root):
             try:
@@ -262,34 +278,81 @@ def create_app(
             except ValueError:
                 rel_parts = ()
             if not rel_parts or str(rel_parts[0]) != str(tenant_id):
-                raise HTTPException(
-                    status_code=404,
-                    detail={'code': 'FILE_NOT_FOUND', 'message': '请求的文件不存在或无权访问'},
-                )
+                _deny()
         elif candidate.is_relative_to(output_root):
-            task_prefix = candidate.name.split('_', 1)[0]
-            if not task_prefix.isdigit():
-                raise HTTPException(
-                    status_code=404,
-                    detail={'code': 'FILE_NOT_FOUND', 'message': '请求的文件不存在或无权访问'},
+            try:
+                rel_out_parts = candidate.relative_to(output_root).parts
+            except ValueError:
+                rel_out_parts = ()
+            if len(rel_out_parts) < 2:
+                _deny()
+
+            subdir = rel_out_parts[0]
+            filename = candidate.name
+
+            if subdir in ('deviation', 'redline', 'score') and len(rel_out_parts) == 2:
+                if subdir == 'deviation' and filename.endswith('_stats.json'):
+                    _deny()
+                task_prefix = filename.split('_', 1)[0]
+                if not task_prefix.isdigit():
+                    _deny()
+                owner = db.query(BidCheckTask).filter_by(id=int(task_prefix), tenant_id=tenant_id).first()
+                if owner is None:
+                    _deny()
+            elif subdir == 'composer' and len(rel_out_parts) == 2:
+                parts = filename.split('_', 2)
+                if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit() or int(parts[0]) != tenant_id:
+                    _deny()
+                draft_owner = (
+                    db.query(BidComposeDraft)
+                    .filter_by(id=int(parts[1]), tenant_id=tenant_id)
+                    .first()
                 )
-            owner = db.query(BidCheckTask).filter_by(id=int(task_prefix)).first()
-            if owner is None or int(owner.tenant_id) != tenant_id:
-                raise HTTPException(
-                    status_code=404,
-                    detail={'code': 'FILE_NOT_FOUND', 'message': '请求的文件不存在或无权访问'},
+                if draft_owner is None:
+                    _deny()
+            elif subdir == 'similarity' and len(rel_out_parts) == 2:
+                parts = filename.split('_', 2)
+                if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit() or int(parts[0]) != tenant_id:
+                    _deny()
+                report_owner = (
+                    db.query(SimilarityReport)
+                    .filter_by(id=int(parts[1]), tenant_id=tenant_id)
+                    .first()
                 )
+                if report_owner is None:
+                    _deny()
+            elif subdir == 'deliver':
+                if (
+                    len(rel_out_parts) == 4
+                    and rel_out_parts[1] == 'batch'
+                    and rel_out_parts[2] == str(tenant_id)
+                    and filename.startswith('batch_')
+                    and filename.endswith('.zip')
+                ):
+                    pass
+                elif len(rel_out_parts) == 2 and filename.endswith('_修订定稿版投标书.docx'):
+                    parts = filename.split('_', 2)
+                    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit() or int(parts[0]) != tenant_id:
+                        _deny()
+                    owner = db.query(BidCheckTask).filter_by(id=int(parts[1]), tenant_id=tenant_id).first()
+                    if owner is None:
+                        _deny()
+                elif len(rel_out_parts) == 2:
+                    task_prefix = filename.split('_', 1)[0]
+                    if not task_prefix.isdigit():
+                        _deny()
+                    owner = db.query(BidCheckTask).filter_by(id=int(task_prefix), tenant_id=tenant_id).first()
+                    if owner is None:
+                        _deny()
+                else:
+                    _deny()
+            else:
+                _deny()
         else:
-            raise HTTPException(
-                status_code=404,
-                detail={'code': 'FILE_NOT_FOUND', 'message': '请求的文件不存在或无权访问'},
-            )
+            _deny()
 
         if not candidate.is_file():
-            raise HTTPException(
-                status_code=404,
-                detail={'code': 'FILE_NOT_FOUND', 'message': '请求的文件不存在或无权访问'},
-            )
+            _deny()
         return FileResponse(str(candidate), filename=candidate.name)
 
     if DIST_DIR.is_dir() and (DIST_DIR / 'index.html').is_file():

@@ -251,6 +251,8 @@ async function submitEditUser(): Promise<void> {
 
   savingEdit.value = true
   try {
+    const roleChanged = editForm.role !== target.role
+    const tenantChanged = editForm.tenant_id !== target.tenant_id
     const updated = await authApi.updateUser(target.id, {
       ...(usernameChanged ? { username: nextUsername } : {}),
       display_name: editForm.display_name.trim() || nextUsername,
@@ -258,8 +260,8 @@ async function submitEditUser(): Promise<void> {
       tenant_id: editForm.tenant_id,
     })
     editDialogVisible.value = false
-    if (usernameChanged && editingSelf) {
-      ElMessage.success(`登录账号已修改为「${updated.username}」，请重新登录`)
+    if (editingSelf && (usernameChanged || roleChanged || tenantChanged)) {
+      ElMessage.success(`账号「${updated.username}」权限或归属已更新，请重新登录`)
       authStore.logout()
       void router.push('/login')
       return
@@ -294,8 +296,14 @@ async function submitResetPassword(): Promise<void> {
     await authApi.resetUserPassword(target.id, {
       new_password: resetPwdValue.value,
     })
-    ElMessage.success(`已重置账号「${target.username}」的登录密码`)
     resetPwdDialogVisible.value = false
+    if (isSelf(target)) {
+      ElMessage.success(`已重置账号「${target.username}」的登录密码，请使用新密码重新登录`)
+      authStore.logout()
+      void router.push('/login')
+      return
+    }
+    ElMessage.success(`已重置账号「${target.username}」的登录密码`)
   } catch {
     // 已由全局 http 拦截器提示
   } finally {

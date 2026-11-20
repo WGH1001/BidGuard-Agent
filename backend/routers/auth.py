@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 import math
 import os
 import re
@@ -11,6 +12,8 @@ import time
 from typing import Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from backend.auth import (
@@ -42,6 +45,7 @@ from backend.schemas import (
 )
 
 router = APIRouter(prefix='/api/auth', tags=['auth'])
+logger = logging.getLogger(__name__)
 
 _VALID_USER_ROLES = frozenset({'admin', 'member'})
 _USERNAME_RE = re.compile(r'^[A-Za-z0-9_.\-]{1,64}$')
@@ -170,15 +174,36 @@ def _user_to_admin_out(user: User, tenant_names: Dict[int, str]) -> AdminUserOut
     )
 
 
-@router.get('/health', response_model=HealthOut)
-def auth_health() -> HealthOut:
-    """公开健康探针（无需登录，含演示入口显隐开关）。"""
+def build_health_response(db: Session):
+    """公开健康探针：校验数据库 SELECT 1 连通性，失败返回 503。"""
+    show_demo = resolve_show_demo_login()
+    try:
+        db.execute(text('SELECT 1'))
+    except Exception as exc:
+        logger.warning("Health check database probe failed: %s", exc)
+        return JSONResponse(
+            status_code=503,
+            content=HealthOut(
+                status='degraded',
+                service='bidguard-agent',
+                version='1.0.0',
+                show_demo_login=show_demo,
+                database='error',
+            ).model_dump(),
+        )
     return HealthOut(
         status='ok',
         service='bidguard-agent',
         version='1.0.0',
-        show_demo_login=resolve_show_demo_login(),
+        show_demo_login=show_demo,
+        database='ok',
     )
+
+
+@router.get('/health', response_model=HealthOut)
+def auth_health(db: Session = Depends(get_db)):
+    """公开健康探针（无需登录，含数据库探活与演示入口显隐开关）。"""
+    return build_health_response(db)
 
 
 @router.post('/login', response_model=LoginResponse)
@@ -237,6 +262,7 @@ def login(body: LoginRequest, db: Session = Depends(get_db)) -> LoginResponse:
         username=user.username,
         tenant_id=user.tenant_id,
         role=user.role,
+        token_version=int(getattr(user, 'token_version', 1) or 1),
     )
     record_audit(
         db,
@@ -305,6 +331,7 @@ def change_password(
                 detail={'code': 'WRONG_OLD_PASSWORD', 'message': '原密码校验失败'},
             )
     user.password_hash = hash_password(body.new_password.strip())
+    user.token_version = int(getattr(user, 'token_version', 1) or 1) + 1
     db.commit()
 
     record_audit(
@@ -556,6 +583,12 @@ def update_user(
                 )
 
     old_username = target_user.username
+    should_revoke_tokens = (
+        (not new_active and bool(target_user.is_active))
+        or (new_role != target_user.role)
+        or (new_tenant_id != target_user.tenant_id)
+        or (new_username != old_username)
+    )
     if new_username != old_username:
         target_user.username = new_username
     if body.display_name is not None:
@@ -564,6 +597,8 @@ def update_user(
     target_user.role = new_role
     target_user.tenant_id = new_tenant_id
     target_user.is_active = new_active
+    if should_revoke_tokens:
+        target_user.token_version = int(getattr(target_user, 'token_version', 1) or 1) + 1
 
     db.commit()
     db.refresh(target_user)
@@ -606,6 +641,7 @@ def reset_user_password(
         )
     new_pw = _validate_password(body.new_password)
     target_user.password_hash = hash_password(new_pw)
+    target_user.token_version = int(getattr(target_user, 'token_version', 1) or 1) + 1
     db.commit()
     _clear_login_failures(db, target_user.username)
 

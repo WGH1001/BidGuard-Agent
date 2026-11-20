@@ -15,10 +15,10 @@
 
 | 容器名称 | 镜像 / 构建源 | 职责说明 | 端口与持久化卷 |
 |---|---|---|---|
-| `bidguard-nginx` | `nginx:alpine` | 对外唯一 Web 入口：静态直发 `frontend/dist`（含 SPA 路由回退）+ `/api/` 反代至 `app:8000`（配置 SSE 零缓冲与 `100m` 上传上限） | 宿主机 `${APP_PORT:-8000}:80` |
-| `bidguard-app` | 本地 `Dockerfile` (`python:3.12-slim`) | 核心引擎 F1~F7 + FastAPI **11 组路由** + RapidOCR 离线识别 + 后台核验线程池 | 内部 `8000`；挂载 `app-data:/app/data`、`app-output:/app/output`、`./config:/app/config:ro`、`./data/corpus/regulations:/app/data/corpus/regulations:ro` |
-| `bidguard-postgres` | `postgres:16-alpine` | 生产关系型主库（存储 **11 张核心业务表**：租户、用户、任务、风险项、规则、证照、会话、审计、模型配置、法规主表、法规条文表） | 绑定回环 `127.0.0.1:${POSTGRES_PORT:-15432}:5432`（与老项目 `5432` 隔离，支持双项目同机双开）；挂载 `pgdata:/var/lib/postgresql/data` |
-| `bidguard-redis` | `redis:7-alpine` | 预留扩展容器（开启 AOF 持久化 `--appendonly yes`） | 内部 `6379`；挂载 `redis-data:/data` |
+| `bidguard-nginx` | `nginx:alpine` | 对外唯一 Web 入口：静态直发 `frontend/dist`（含 SPA 路由回退、`gzip` 压缩、`/assets/` 30 天长缓存、安全响应头）+ `/api/` 反代至 `app:8000`（配置 SSE 零缓冲与 `100m` 上传上限） | 宿主机 `${APP_PORT:-8000}:80` |
+| `bidguard-app` | 本地 `Dockerfile` (`python:3.12-slim`) | 核心引擎 F1~F8 + FastAPI **13 组路由** + RapidOCR 离线识别 + 单进程后台 `ThreadPoolExecutor` 线程池 | 内部 `8000`；挂载 `app-data:/app/data`、`app-output:/app/output`、`./config:/app/config:ro`、`./data/corpus/regulations:/app/data/corpus/regulations:ro`、`./data/rules/indicator_library:/app/data/rules/indicator_library` |
+| `bidguard-postgres` | `postgres:16-alpine` | 生产关系型主库（存储 **14 张核心业务表**：含租户、用户、任务、风险项、规则、证照、会话、审计、模型配置、法规主表/条文表、多标书比对、编制草稿与写作 Skills） | 绑定回环 `127.0.0.1:${POSTGRES_PORT:-15432}:5432`（与老项目 `5432` 隔离，支持双项目同机双开）；挂载 `pgdata:/var/lib/postgresql/data` |
+| `bidguard-redis` | `redis:7-alpine` | **扩展预留容器**（开启 AOF 持久化 `--appendonly yes`；当前为单机线程池架构，代码暂未消费 Redis，供未来多节点队列/缓存扩展启用） | 内部 `6379`；挂载 `redis-data:/data` |
 
 ---
 
@@ -120,8 +120,11 @@ vim .env
 
 保存 `.env` 后启动四容器：
 ```bash
-# 首次构建并后台拉起四容器
+# 演示/开发模式（沿用 docker-compose.yml 默认值）
 docker compose up -d --build
+
+# 生产模式（推荐叠加 docker-compose.prod.yml：强制 DEBUG=0 / SHOW_DEMO_LOGIN=0 / ENABLE_API_DOCS=0 并校验强密钥必填）
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 
 # 查看容器状态（四容器全部显示 healthy 为正常）
 docker compose ps
@@ -248,9 +251,9 @@ sudo systemctl status bidguard
 ### 6.1 健康检查与验收
 
 ```bash
-# 验证 Nginx 入口与后端服务探针
+# 验证 Nginx 入口与后端服务探针（含数据库 SELECT 1 探活；DB 异常时返回 HTTP 503）
 curl http://127.0.0.1:8000/api/health
-# 预期返回：{"status":"ok","service":"bidguard-agent","version":"1.0.0"}
+# 预期返回：{"status":"ok","service":"bidguard-agent","version":"1.0.0","show_demo_login":false,"database":"ok"}
 ```
 
 打开浏览器访问 `http://服务器IP:8000`（首次用 `admin` / 设定的初始密码登录），进入 `/checks` 后按 `F5` 刷新页面验证 SPA 路由不出现 404。

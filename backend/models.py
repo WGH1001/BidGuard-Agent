@@ -74,6 +74,7 @@ class User(Base):
     display_name = Column(String(128), nullable=False, default='')
     role = Column(String(16), nullable=False, default='member')  # 'admin' | 'member'
     is_active = Column(Boolean, nullable=False, default=True)
+    token_version = Column(Integer, nullable=False, default=1)
     last_login_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, nullable=False, default=_utc_now)
     updated_at = Column(DateTime, nullable=False, default=_utc_now, onupdate=_utc_now)
@@ -566,6 +567,20 @@ _E44_MODEL_CONFIG_NEW_COLS = (
     ('model_embedding', 'VARCHAR(128)', 'VARCHAR(128)'),
 )
 
+_USERS_TOKEN_VERSION_COLS = (
+    ('token_version', 'INTEGER NOT NULL DEFAULT 1', 'INTEGER NOT NULL DEFAULT 1'),
+)
+
+
+def ensure_users_columns(bind_or_conn: Any, *, auto_commit: bool = True) -> list[str]:
+    """老库 users 表平滑补齐 token_version 列（默认 1，供改密/禁用即时吊销旧令牌）。"""
+    return _ensure_table_columns_generic(
+        bind_or_conn,
+        'users',
+        _USERS_TOKEN_VERSION_COLS,
+        auto_commit=auto_commit,
+    )
+
 
 def ensure_user_model_configs_e44_columns(bind_or_conn: Any, *, auto_commit: bool = True) -> list[str]:
     """E44 §2.2：老库 user_model_configs 表平滑补齐 model_embedding 可选向量模型列。"""
@@ -630,6 +645,7 @@ def _auto_migrate_bid_check_tasks_after_create(target, connection, **kwargs):
     ensure_similarity_reports_columns(connection, auto_commit=False)
     ensure_bid_compose_drafts_columns(connection, auto_commit=False)
     ensure_composer_skills_columns(connection, auto_commit=False)
+    ensure_users_columns(connection, auto_commit=False)
 
 
 def apply_sqlite_pragmas(engine: Any) -> None:
@@ -673,6 +689,7 @@ def apply_sqlite_pragmas(engine: Any) -> None:
                         cursor.execute(f"ALTER TABLE company_certificates ADD COLUMN {col_name} {sq_t}")
             # E38 / E41：同步探测补齐 similarity_reports、bid_compose_drafts 与 composer_skills 新列
             for tbl_name, col_specs in (
+                ('users', _USERS_TOKEN_VERSION_COLS),
                 ('similarity_reports', _E38_SIMILARITY_NEW_COLS),
                 ('bid_compose_drafts', _E38_COMPOSER_DRAFT_NEW_COLS),
                 ('composer_skills', _E41_COMPOSER_SKILL_NEW_COLS),

@@ -17,6 +17,7 @@ from backend.auth import AuthUser, get_current_user, record_audit
 from backend.database import get_db
 from backend.models import CompanyCertificate
 from backend.schemas import BlindBidInfoOut, ExtractChecklistOut, PrivacyStatsOut
+from backend.utils.uploads import stream_upload_to_path
 from backend.worker import resolve_effective_llm_client
 from core.parser import parse_document
 from core.privacy_sanitizer import scan_document_file
@@ -32,6 +33,7 @@ from core.tender_llm import extract_scoring_with_llm, extract_tender_with_llm
 router = APIRouter(prefix='/api/extract', tags=['extract'])
 
 _ALLOWED_EXTS = {'.docx', '.pdf', '.txt'}
+_MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100MB
 
 
 @router.post('', response_model=ExtractChecklistOut)
@@ -49,20 +51,19 @@ def extract_tender_checklists(
             detail={'code': 'UNSUPPORTED_FILE_TYPE', 'message': f"不支持的文件格式: {ext}"},
         )
 
-    content = file.file.read()
-    if not content:
-        raise HTTPException(
-            status_code=422,
-            detail={'code': 'EMPTY_FILE', 'message': '上传的招标文件内容为空'},
-        )
-
     fd, tmp_str = tempfile.mkstemp(suffix=ext)
     import os
     os.close(fd)
     tmp_path = Path(tmp_str)
-    tmp_path.write_bytes(content)
 
     try:
+        stream_upload_to_path(
+            file,
+            tmp_path,
+            max_bytes=_MAX_UPLOAD_BYTES,
+            empty_message='上传的招标文件内容为空',
+            too_large_message='上传文件超过 100MB 上限',
+        )
         p_stats = scan_document_file(tmp_path)
         client, llm_status = resolve_effective_llm_client(db, current_user.get('id'))
         if client is not None:

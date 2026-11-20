@@ -13,8 +13,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import io
 import json
+import os
 from pathlib import Path
 import re
+import time
 from typing import Optional
 import zipfile
 
@@ -44,6 +46,8 @@ router = APIRouter(prefix='/api/reports', tags=['reports'])
 _REDLINE_DIR = (PROJECT_ROOT / 'output' / 'redline').resolve()
 _DEVIATION_DIR = (PROJECT_ROOT / 'output' / 'deviation').resolve()
 _DELIVER_DIR = (PROJECT_ROOT / 'output' / 'deliver').resolve()
+_BATCH_DELIVER_DIR = (_DELIVER_DIR / 'batch').resolve()
+_BATCH_ZIP_MAX_AGE_SECONDS = 24 * 3600  # 批量打包 ZIP 默认保留 24 小时，过期自动清理
 _DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 
 _VALID_INCLUDE_KEYS = frozenset({'original', 'redline', 'deviation', 'signoff'})
@@ -491,13 +495,37 @@ def export_task_deliver_zip(
     )
 
 
+def _cleanup_expired_batch_zips(max_age_seconds: int = _BATCH_ZIP_MAX_AGE_SECONDS) -> int:
+    """清理过期的批量打包 ZIP（含新版 batch/{tenant_id}/ 与历史根目录遗留 batch_*.zip）。"""
+    removed = 0
+    now_ts = time.time()
+    ttl = max(0, int(max_age_seconds))
+    candidates: list[Path] = []
+    if _BATCH_DELIVER_DIR.is_dir():
+        candidates.extend(_BATCH_DELIVER_DIR.rglob('batch_*.zip'))
+    if _DELIVER_DIR.is_dir():
+        candidates.extend(_DELIVER_DIR.glob('batch_*.zip'))
+
+    for zp in candidates:
+        try:
+            resolved = zp.resolve()
+            if not resolved.is_relative_to(_DELIVER_DIR) or not resolved.is_file():
+                continue
+            if (now_ts - resolved.stat().st_mtime) > ttl:
+                resolved.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 @router.post('/batch-zip', response_model=BatchDeliverZipOut)
 def export_batch_deliver_zip(
     body: BatchDeliverZipRequest,
     current_user: AuthUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> BatchDeliverZipOut:
-    """E16 §2.1：多任务批量打包与内容自选接口（落盘 output/deliver/batch_{utc_ts}_交付包.zip，诚实列出 failed 清单）。"""
+    """E16 §2.1：多任务批量打包与内容自选接口（按租户隔离落盘 output/deliver/batch/{tenant_id}/batch_{utc_ts}_交付包.zip）。"""
     tenant_id = int(current_user.tenant_id)
     include_set = {str(k).strip().lower() for k in (body.include or [])} & _VALID_INCLUDE_KEYS
     if not include_set:
@@ -506,10 +534,17 @@ def export_batch_deliver_zip(
             detail={'code': 'INVALID_INCLUDE_OPTIONS', 'message': '请至少勾选一项要打包的交付物内容'},
         )
 
-    _DELIVER_DIR.mkdir(parents=True, exist_ok=True)
+    _cleanup_expired_batch_zips()
+
+    tenant_batch_dir = (_BATCH_DELIVER_DIR / str(tenant_id)).resolve()
+    if not tenant_batch_dir.is_relative_to(_BATCH_DELIVER_DIR):
+        raise HTTPException(status_code=422, detail={'code': 'PATH_TRAVERSAL', 'message': '非法导出目录'})
+    tenant_batch_dir.mkdir(parents=True, exist_ok=True)
     utc_ts = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S_%f')
     batch_filename = f"batch_{utc_ts}_交付包.zip"
-    batch_zip_path = (_DELIVER_DIR / batch_filename).resolve()
+    batch_zip_path = (tenant_batch_dir / batch_filename).resolve()
+    if not batch_zip_path.is_relative_to(tenant_batch_dir):
+        raise HTTPException(status_code=422, detail={'code': 'PATH_TRAVERSAL', 'message': '非法导出路径'})
 
     succeeded_ids: list[int] = []
     failed_items: list[BatchFailedItemOut] = []

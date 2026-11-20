@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from backend.auth import AuthUser, get_current_user, record_audit
 from backend.database import PROJECT_ROOT, get_db
+from backend.utils.uploads import stream_upload_to_path
 from backend.models import (
     LONG_TERM_SENTINEL_DATE,
     BidRuleConfig,
@@ -320,24 +321,17 @@ def parse_certificate_file_for_prefill(
             },
         )
 
-    content = file.file.read()
-    if not content:
-        raise HTTPException(
-            status_code=422,
-            detail={'code': 'EMPTY_FILE', 'message': '上传的证照文件内容为空'},
-        )
-    if len(content) > _CERT_MAX_FILE_BYTES:
-        raise HTTPException(
-            status_code=422,
-            detail={'code': 'FILE_TOO_LARGE', 'message': '证照文件超过 20MB 上限'},
-        )
-
     fd, tmp_str = tempfile.mkstemp(suffix=ext)
     os.close(fd)
     tmp_path = Path(tmp_str)
-    tmp_path.write_bytes(content)
-
     try:
+        stream_upload_to_path(
+            file,
+            tmp_path,
+            max_bytes=_CERT_MAX_FILE_BYTES,
+            empty_message='上传的证照文件内容为空',
+            too_large_message='证照文件超过 20MB 上限',
+        )
         parsed = parse_qa_attachment(tmp_path)
         full_text = str(parsed.get('text') or '')
         hints = _extract_cert_fields_from_text(full_text)
@@ -479,21 +473,6 @@ def upload_certificate_attachment(
             },
         )
 
-    content = file.file.read()
-    size_bytes = len(content)
-    if size_bytes == 0:
-        raise HTTPException(
-            status_code=422,
-            detail={'code': 'EMPTY_FILE', 'message': '上传的证照原件为空'},
-        )
-    if size_bytes > _CERT_MAX_FILE_BYTES:
-        raise HTTPException(
-            status_code=422,
-            detail={'code': 'FILE_TOO_LARGE', 'message': '证照原件超过 20MB 上限'},
-        )
-
-    _cleanup_cert_attachment_files(cert)
-
     cert_dir = (_CERT_UPLOADS_ROOT / str(tenant_id) / str(cert.id)).resolve()
     if not cert_dir.is_relative_to(_CERT_UPLOADS_ROOT):
         raise HTTPException(
@@ -508,7 +487,21 @@ def upload_certificate_attachment(
             status_code=422,
             detail={'code': 'PATH_TRAVERSAL', 'message': '非法目标文件路径'},
         )
-    target_file.write_bytes(content)
+    tmp_upload = (cert_dir.parent / f".cert_{cert.id}{ext}.uploading").resolve()
+    try:
+        size_bytes = stream_upload_to_path(
+            file,
+            tmp_upload,
+            max_bytes=_CERT_MAX_FILE_BYTES,
+            empty_message='上传的证照原件为空',
+            too_large_message='证照原件超过 20MB 上限',
+        )
+        _cleanup_cert_attachment_files(cert)
+        cert_dir.mkdir(parents=True, exist_ok=True)
+        os.replace(str(tmp_upload), str(target_file))
+    except Exception:
+        tmp_upload.unlink(missing_ok=True)
+        raise
 
     cert.attachment_name = orig_name
     cert.attachment_path = target_file.relative_to(PROJECT_ROOT.resolve()).as_posix()

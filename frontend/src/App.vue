@@ -127,8 +127,11 @@ async function submitPwdChange(): Promise<void> {
       old_password: pwdForm.old_password,
       new_password: pwdForm.new_password.trim(),
     })
-    ElMessage.success('密码修改成功')
     pwdDialogOpen.value = false
+    notificationStore.stopAndReset()
+    authStore.logout()
+    ElMessage.success('密码修改成功，请使用新密码重新登录')
+    void router.push('/login')
   } finally {
     pwdSubmitting.value = false
   }
