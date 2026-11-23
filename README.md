@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Version-v1.0.0-blue?style=flat-square" alt="Version" />
-  <img src="https://img.shields.io/badge/Tests-51%20Suites%20(0--Token)-success?style=flat-square&logo=pytest" alt="Tests" />
+  <img src="https://img.shields.io/badge/Tests-52%20Suites%20(352%20Cases)-success?style=flat-square&logo=pytest" alt="Tests" />
   <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python" />
   <img src="https://img.shields.io/badge/FastAPI-0.115+-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
   <img src="https://img.shields.io/badge/Vue-3.5-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white" alt="Vue3" />
@@ -139,9 +139,11 @@ BidGuard-Agent/
 │   ├── corpus/m0_samples/               # 11 份真实政采招标书语料 + baseline / ground_truth / llm_eval 三本账
 │   ├── corpus/sim_bids/                 # 10 万字级高仿真投标书语料
 │   └── corpus/regulations/              # 招投标法律法规 JSON 种子与官方原文（8 部法律）
-├── tests/                               # 51 个测试文件（全链路 0-Token 自动化回归测试）
+├── deploy/                              # install.sh / ctl.sh / uninstall.sh / .env.docker.example / nginx/nginx.conf
+├── tests/                               # 52 个测试文件（352 项全链路自动化回归测试）
 └── docs/
     ├── DEPLOY.md                        # Docker 四容器部署、生产覆写、备份与故障排查手册
+    ├── 新服务器部署手册_内网Debian12.md   # 内网 Debian 12 / ESXi 离线一键部署与双开共存手册
     └── cards/                           # 历次迭代任务卡归档（B1 ~ E45）
 ```
 
@@ -243,6 +245,7 @@ docker compose up -d --build        # 代码更新后重建（requirements 未�
 | `SEED_DEMO_DATA` | 空库首次启动灌入演示数据 | 生产置 `0` |
 | `ENABLE_API_DOCS` | `/docs`、`/redoc`、`/openapi.json` 自动文档公开开关 | 生产置 `0`（防接口枚举侦察）；关闭不影响任何业务功能 |
 | `DEBUG` | 调试模式 | 公网部署必须 `0`（否则拒绝以默认密钥启动） |
+| `STRICT_INNER_MODEL_ONLY` | 内网模型防外泄硬锁 | 默认 `0` 不限制；有“标书绝不出内网”要求时置 `1` 拦截公网模型地址 |
 | `DATABASE_URL` | 数据库连接串 | 本机直跑默认 SQLite；容器模式由 compose 自动注入，无需手填 |
 
 ---
@@ -263,7 +266,7 @@ docker compose up -d --build        # 代码更新后重建（requirements 未�
 
 ## 🧪 自动化测试与质量基线
 
-本项目建立了涵盖 **51 个测试文件** 的全链路自动化测试体系（覆盖文档解析、F1~F8 各算法内核、混合检索、法规三态核验、双轨页码、五级批注定位、评分预估、多标书查重、14 张数据库表模型及 13 组 FastAPI 路由端到端多租户隔离与安全加固测试）。测试默认运行于离线 `0-Token` 确定性模式，不消耗外部 Token：
+本项目建立了涵盖 **52 个测试文件、352 项自动化用例（实测 351 passed, 1 skipped）** 的全链路自动化测试体系（覆盖文档解析、F1~F8 各算法内核、混合检索、法规三态核验、双轨页码、五级批注定位、评分预估、多标书查重、14 张数据库表模型及 13 组 FastAPI 路由端到端多租户隔离与安全加固测试）。测试默认运行于离线 `0-Token` 确定性模式，不消耗外部 Token：
 
 ```powershell
 # 运行全量后端与算法内核测试
@@ -294,7 +297,7 @@ npm --prefix frontend run build
 | [`AGENTS.md`](file:///e:/agent/BidGuard-Agent/AGENTS.md) | **工程红线与协作纪律**：功能铁律（0-Token优先/Decimal禁float/逐字溯源）；**冷启动口令亦置于文件顶部** | 架构规则沉淀时立即同步 |
 | [`INTERFACE.md`](file:///e:/agent/BidGuard-Agent/INTERFACE.md) | **接口契约锁死**：`core ↔ backend` 核心函数签名、14 张数据库表字段规格 | 涉签名与表结构变动时同步 |
 | [`FRONTEND.md`](file:///e:/agent/BidGuard-Agent/FRONTEND.md) | **前端工程规范**：15 个视图组件说明、Element Plus 深路径按需引入、状态管理 | 前端架构调整时同步 |
-| [`docs/DEPLOY.md`](file:///e:/agent/BidGuard-Agent/docs/DEPLOY.md) | **部署与运维手册**：Docker 四容器生产编排、`prod` 安全覆写、数据卷备份恢复与排查 | 部署配置调整时同步 |
+| [`docs/DEPLOY.md`](file:///e:/agent/BidGuard-Agent/docs/DEPLOY.md) | **部署与运维手册**：Docker 四容器生产编排、`prod` 安全覆写、数据卷备份恢复与排查；内网一键部署另见 [`新服务器部署手册_内网Debian12.md`](file:///e:/agent/BidGuard-Agent/docs/新服务器部署手册_内网Debian12.md) | 部署配置调整时同步 |
 | [`docs/cards/`](file:///e:/agent/BidGuard-Agent/docs/cards/) | **任务卡归档**：B1 ~ E45 全部技术卡设计与验收记录 | 每卡归档 |
 
 ---

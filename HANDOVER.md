@@ -54,23 +54,23 @@ BidGuard-Agent/
 ├── core/                                # 25 个功能模块（F1~F8 + 评分预估 + 写作 Skills + 指标库 + 合规脱敏 + 混合检索 + 法规库 + 交叉比对，逐项状态见 §3）
 ├── backend/                             # main + models(14表) + schemas + 13 组路由
 ├── frontend/                            # Vue3 + TS：15 个视图全部落地
-├── tests/                               # 51 个测试文件（test_*.py），已入库基线 342 项 + 工作区新增安全加固专项待实测
+├── tests/                               # 52 个测试文件（test_*.py），已入库全量基线 352 项（351 passed, 1 skipped）
 ├── scripts/                             # build_f1_baseline.py / build_indicator_library.py / eval_f1_llm.py / probe_reasoning_efforts.py
 ├── data/
 │   ├── corpus/m0_samples/               # 11 份语料 + baseline / ground_truth / llm_eval 三本账（§4）
 │   ├── corpus/regulations/              # E4：4 部法律 JSON 种子 + originals/ 原文（含 87 号令扫描 PDF）
 │   └── rules/                           # law_source/ 法规官方文本 + indicator_library/（E41/E45 常见指标与业务线口径库）
-├── deploy/nginx/nginx.conf              # 静态直发 + 安全响应头/Gzip/长缓存 + /api/ 反代 SSE 防缓冲三件套
-└── docs/                                # DEPLOY.md / cards/（任务卡归档含 B1~E45 全套定稿与验收记录）/ 待立卡-E1E2升级点定案.md
+├── deploy/                              # install.sh / ctl.sh / uninstall.sh / .env.docker.example / nginx/nginx.conf
+└── docs/                                # DEPLOY.md / 新服务器部署手册_内网Debian12.md / cards/（B1~E45 全套定稿）
 ```
 
 ---
 
-## 2. 当前基线（截至 2026-11-20）
+## 2. 当前基线（截至 2026-11-23）
 
-- **开发阶段**：3 周排期全部完成 + 四十五轮可用强化（`07054bb` 及 `E45` `25b5aaf` 已入库，`3389725` 为最近入库基线）；当前工作区完成 **第一/二批安全加固与生产运维优化**（待执行全量实测验收与用户确认 commit）
-- **Git 最新入库 Commit**：`3389725`（`.dockerignore` 放行 `indicator_library`）← `1c39475`（Docker 挂载指标库与 UI 打磨）← `44dfd1a`（全站视觉统一）← `25b5aaf`（E45 指标库终审与单章补写）
-- **测试基线**：已入库第一验收线 **342 项（50 个文件实跑 341 passed, 1 skipped）** + `npm --prefix frontend run build`（1885 模块）；工作区新增 `tests/test_security_hardening_and_batch_fix.py`（共 51 个测试文件），因当前会话命令行安全分类器暂不可用，全量 pytest 与 `vite build` 实测待跑通后回填最终数值
+- **开发阶段**：3 周排期全部完成 + E1~E45 强化 + P0/P1 安全加固与内网离线交付体系全部完成并已验收入库（`aad9966` 为最新主干基线）
+- **Git 最新入库 Commit**：`aad9966`（暴露 `STRICT_INNER_MODEL_ONLY` 开关并同步 `DEPLOY.md` 与共存手册）← `7869528`（离线安装/运维脚本与 Debian 12 部署手册）← `f53ac5f`（P0/P1 安全加固与批量下载修复）← `3389725`（`.dockerignore` 放行 `indicator_library`）
+- **测试基线**：全量回归基线 **352 项（52 个文件实跑 351 passed, 1 skipped，耗时 563.48s）** + `npm --prefix frontend run build`（1886 模块 11.61s 零错误）；1 项 skipped 为依赖外部路径的 E41 环境门禁探针
 - **模型网关基线**：`config/models.yaml` 当前工作区设为 `default_env: prod`（内网私有网关 `http://10.0.2.81:3000/v1`，`GLM-5.3-Flash`，`timeout: 60`）；并行提供 `demo` 环境（智谱开放平台 `glm-5.3-flash`、`embedding: embedding-3` 激活 L2 混合检索、`timeout: 60`），`LLMClient` 统一控重试与 TUN/私有 IP 报错排查提示
 - **运行环境**：本机开发用项目自带 `.venv`（依赖已全量钉死）；生产走 Docker 四容器（`docker compose up -d --build`，默认宿主机 `APP_PORT=8000` + `POSTGRES_PORT=15432`，与老项目 `8080` + `5432` 并行共存不冲突）
 - **快速验收命令**：
@@ -146,7 +146,7 @@ BidGuard-Agent/
 1. **F1 段落型评分细则抽取精修**：段落型语料存在输出粒度方差与局部跨窗超计（梁溪 27 项/19 项波动、亳州 115 分、滁州物业 240 分）。待立卡：分值合计≠100 自动告警重抽、固定 temperature=0、表格型与正文价格分自动拼合。
 2. ~~F2-2 剩余 2 份语料的 `price_cap` 特殊措辞适配~~ **已解决（E7 顺带修复）**：E7 调用点分层改造后 `price_cap` 命中提升为 **11/11**（江苏科技 390,000 与江苏固废 3,700,000 均正确命中，已对照独立来源核实）。
 3. **两处语法不可分的人工改判保护**：芜湖 `▲中共无`、南京病理 `★（二）商务要求`——提取器保守不硬判，靠 ground_truth 人工锁死（M0 人工终审红线）。
-4. **E4 法规 crawl 实弹验证未跑**：8 个官方 URL 已配置但尚未真实爬取（重点看反法 2019→2025 diff）；用户手工验证 URL 可达性亦未完成。
+4. **~~E4 法规 crawl 实弹验证未跑~~ 已实弹通过（2026-11-23 用户确认）**：`config/regulation_sources.yaml` 中 8 个官方 URL 的真实 crawl 爬取验证已全部通过（内网彻底断网部署时改走离线种子 + 管理员手工上传同步）。
 5. **~~仿真投标语料制作中~~ 已收官（11/11 全验收放行）**：见 `data/corpus/sim_bids/_README.md`——含连云港（62▲/56.8万字）、滁州物业（E13 修复后放行）、芜湖无为（E14 修复后 0 error/0 warning 收官）在内的 11 份仿真投标书全部验收通过，全套语料零返工。
 6. **~~F7 问答工作台布局与并发增强（E28）~~ 已交付（主体 `1ba30e0` 已入库；重命名与 F1 概览条网格补强待确认 commit）**：在 `dff8855` 入库后按 `AGENTS.md` §三.4 串行完成 `QaChatView.vue` 多会话 `cachedRuntimes` Map 并发流式生成、同会话单流令牌约束、Antigravity 风格 `Pinned Conversations`（`localStorage` 按用户名隔离）与 `Projects` 树形侧栏、`.stream-grid-spinner` 活跃指示、`backend/routers/qa.py` `_QA_DB_WRITE_LOCK` 串行落库及 `backend/models.py` `PRAGMA busy_timeout=5000`，并追加 `PATCH /api/qa/sessions/{id}` 重命名、首问自动命名与 `ExtractView.vue` F1 概览条 3×2 Grid 对齐。
 7. **F2-2 / F2 阶段七/八已交付**：E7（`891b3ab`）、E8（`d56a9af`）、E9（`2137047`）、E13（`38bb1d1`）、E14（`e8d1465`）均已验收入库，11 份仿真语料相关算术盲区已清零。
@@ -162,7 +162,7 @@ BidGuard-Agent/
 17. **~~E43 · 暗标信号识别与暗标防废标双模式卡~~ 已验收入库（`093013d`）**：F1 0-Token 提取暗标/盲评禁令（过滤否定句与混合否定从句，严格区分全图禁令 vs 仅禁 Logo），体检流水线以 `source_module='BLIND_BID'` 输出违规与诚实 `NEED_MANUAL` 图像核查提示；F8 增加「按通用方式 vs 按暗标生成」双模式与 6 项屏蔽规则+自定义词+OOXML 素颜渲染（零 `w:shd`/粗斜体/高亮/页眉页脚/禁止目录 `TOC`/扫描图片）。
 18. **~~E42 · 标书评分预估与提分建议卡~~ 已验收入库（`c31ae91`）**：落实领导业务 2「标书评分预估（根据标书正文质量进行评估）」。新增 `core/bid_scorer.py`（统一 `.docx`/`.pdf` 评分细则并诚实输出 `score_scale_warning`，按 `price_formula`/`objective_deduction`/`subjective_quality` 三分层评估，`Decimal` 钳位与 `verify_quote` 强制溯源，聚合 F2/F3/F4/E43 `BLIND_BID_*` 一票否决预警与 Top-5 提分抓手，导出封面与页眉双免责声明 `.docx` 报告）、`BidCheckTask.score_estimate_json` 平滑加列（14 表不变）、`/api/checks/{task_id}/score-estimate*` 三端点（含重启遗留态懒收敛）及 `CheckDetailView.vue` 常驻免责声明诊断面板。
 19. **~~E44 · E42 评分精度精修、Rerank 向量通道与跨页任务完成通知卡~~ 已验收入库（`c5811d8`）**：真标书（北交大 04/02 包）实测驱动的精度闭环与体验升级。① `core/bid_scorer.py` 修复五大硬伤（PDF 跨行价格分 30 分补全至 9 项=100.00、`ocr_images=True` 复用 `.media.ocr.json` + ISO 证照同义词使 04/02 包 ISO9001 正确出分 `1.00/3.00`、目录页/投标函清单隔离 + `.docx` 整表 `cell._tc` 去重与章表结构化聚合使 `Table 5`/`10.3` 合同 OCR/`Table 9`/`Table 18` 精准入窗、脏前缀清洗与标题优先分类）并透传 `client=client` 打通 L2 Rerank；② 方案 A 贯通 `user_model_configs.model_embedding`（14 表不变、复用主网关 URL/Key 与 E40 内网脱敏同锁、非阻断 `/test` `embedding_ok` 探活与 `worker` 注入）；③ `core/price_extractor.py` 增补 `BID_LETTER_TOTAL_MISMATCH` 捕获 02 包 140万 vs 139.5万差额（04 包零误报）；④ 全站新增 `stores/notifications.ts` + `App.vue` 顶栏 `<el-popover>`/`<el-badge>` 通知中心与 `ElNotification` 跨页直达提醒（贯通五大耗时任务）；并完成 `07054bb` UI 收敛（评分/耗时面板可收起、左侧台账双行防截断+快捷筛选、去除界面内部卡号）。
-20. **~~E45 · 企业指标库终审工作台、F8 单章专项补写与合规脱敏扩展卡~~ 已实现验证（工作区待确认 commit）**：① `core/indicator_library.py` + `backend/routers/composer.py` + `RulesAndCertsView.vue` 第 ④ 页签打通企业指标库与自定义业务线在线 CRUD 及 `approve` 人工终审签批（所有在线新增/编辑字段强制经过 `_BID_MONEY_RE` 防造假锁自动转为 `[待人工填报：...]` 槽位，已终审库发生内容改动自动打回 `pending_human_review`，保持 14 表不变）；② `core/bid_composer.py` + `BidComposerView.vue` + `CheckDetailView.vue` 打通 WPS 风格单章节专项补写 `compose_scope='section'`（从评分面板 Top-5 提分抓手一键携带 `topic`/`guidance` 直达，跳过整书封面/资格/报价/偏离表，支持多参考附件与企业指标库双源协同、暗标 `blind_bid_mode=True` 叠加、`density_preset`/`table_density` 档位与「招标评分细则要点原文对照」折叠栏）；③ `core/privacy_sanitizer.py` + `core/llm_gateway.py` 新增 `PRIVACY_MASK_CONTACT_ENABLED` 可选手机号/邮箱等长幂等脱敏（默认 `'0'` 保持 E40 零回归）。
+20. **~~E45 · 企业指标库终审工作台、F8 单章专项补写与合规脱敏扩展卡~~ 已验收入库（`25b5aaf`）**：① `core/indicator_library.py` + `backend/routers/composer.py` + `RulesAndCertsView.vue` 第 ④ 页签打通企业指标库与自定义业务线在线 CRUD 及 `approve` 人工终审签批（所有在线新增/编辑字段强制经过 `_BID_MONEY_RE` 防造假锁自动转为 `[待人工填报：...]` 槽位，已终审库发生内容改动自动打回 `pending_human_review`，保持 14 表不变）；② `core/bid_composer.py` + `BidComposerView.vue` + `CheckDetailView.vue` 打通 WPS 风格单章节专项补写 `compose_scope='section'`（从评分面板 Top-5 提分抓手一键携带 `topic`/`guidance` 直达，跳过整书封面/资格/报价/偏离表，支持多参考附件与企业指标库双源协同、暗标 `blind_bid_mode=True` 叠加、`density_preset`/`table_density` 档位与「招标评分细则要点原文对照」折叠栏）；③ `core/privacy_sanitizer.py` + `core/llm_gateway.py` 新增 `PRIVACY_MASK_CONTACT_ENABLED` 可选手机号/邮箱等长幂等脱敏（默认 `'0'` 保持 E40 零回归）。
 
 ---
 
@@ -221,13 +221,14 @@ BidGuard-Agent/
 | E45 | 企业指标库终审工作台、F8 单章专项补写与合规脱敏扩展卡：`core/indicator_library.py` 新增 `list_indicator_lines`/`create_indicator_line`/`upsert_indicator_entry`/`delete_indicator_entry`/`approve_indicator_line`（全字段强制经 `_BID_MONEY_RE` 防造假锁自动槽位化、原子写盘、已终审库变更自动打回 `pending_human_review`）；`core/bid_composer.py` 新增 `compose_scope='full'\|'section'`、`target_section_topic`、`target_section_guidance`、`density_preset`、`table_density` 与 `tender_scoring_focus`（单章模式仅输出 `[sec_section_anchor, sec_scoring, sec_appendix]`，兼容暗标素颜与多参考附件+企业指标库双源注入）；`core/privacy_sanitizer.py` + `core/llm_gateway.py` 新增 `PRIVACY_MASK_CONTACT_ENABLED` 可选 11 位大陆手机号与邮箱等长幂等脱敏（默认 `'0'` 零回归）；`backend/routers/composer.py` + `schemas.py` 新增 6 个 `require_admin` 指标库管理端点并扩展 `/api/composer/generate`；前端 `RulesAndCertsView.vue` 新增第 ④ 页签指标库终审台、`CheckDetailView.vue` Top-5 提分抓手一键带参跳转、`BidComposerView.vue` 新增 WPS 风格单章专项补写与篇幅/表格密度/评分对照面板 | **已验收入库（`25b5aaf`）** | **341 项（340 passed, 1 skipped）** + `vue-tsc` + `vite build`（1881 模块） |
 | 体验精修 | 品牌更名「智标」、全站 UI 精修、流水线防卡死与评分面板完善（Q1~Q5 + 二轮排查）：① `index.html`/`router`/`App.vue`/`LoginView.vue` 更名为 **「智标 · 标书合规审查与智能编制 Agent」**（浏览器标签页 `智标 · 标书合规审查智能体`）、接入 `<el-config-provider :locale="zhCn">`、把「修改登录密码/退出当前账号」收归顶栏右上角用户下拉菜单、左栏 12 项菜单补全 15×15 单色线框 SVG 图标、副标题单行收口及新设计「暖砂 `#efece6` / 晴岚 `#e6eef3`」两套低饱和柔和主题；② 全站清理内部工程代号并修复 `DashboardView` 负倒计时、`DeviationView`/`ReportsAndAuditView`/`SimilarityCheckView` 布局、`QaChatView`/`QaMessageList`/`ReActSteps` 树形会话栏与工作台顶栏升级；③ `worker.py`（`mark_deleted` / `_is_current_run` / 先 `commit` 再落缓存 / 取消重跑接管锁）+ `checks.py`（在途 `409` 防重入）+ `CheckDetailView.vue`/`api/index.ts`（解除 `listLoading`+`detailLoading` 嵌套阻塞、`selectReqSeq` 序号守卫、删前停流停轮询）根治中断后重跑/删除卡死；④ 全站 `<el-dialog>` 补 `append-to-body` 修复新建体检弹窗被粘性层叠遮挡、`.score-est-card` 横向滚动防溢出、界面与 `bid_scorer.py` Word 诊断报告同步新增 **综合预估总分参考区间**（已评非价格分+待开标价格分）及消除 `0.00 分待人工确认` 误导并全量中文化；⑤ `tender_extractor.py`/`qualification_scanner.py` 修复暗标误判 | **已验收交付** | **342 项（341 passed, 1 skipped）** + E30 竞态专项第 7 项 + `vue-tsc` + `vite build`（1885 模块） |
 | chore | requirements 全量钉死（`59e6b64`）、基础镜像 digest 钉死、弹窗会话记忆、指标库 Docker 挂载与 `.dockerignore` 放行（`1c39475`/`3389725`） | `3389725` | — |
-| 安全加固与运维优化 | 第一/二批修复（不另占卡号）：① `backend/main.py` 修复 `/api/files` 跨租户越权（按 `deviation`/`redline`/`score`/`composer`/`similarity`/`deliver` 分目录严格校验租户与数据库归属）、500 兜底异常补 `logger.exception` 堆栈、`lifespan` 启动校验 `get_auth_secret()` 与过期批量包清理；② `backend/routers/reports.py` 修复 `batch-zip` 下载 404（按租户隔离写入 `output/deliver/batch/{tenant_id}/`）并新增 `_cleanup_expired_batch_zips`（24h TTL）；③ `backend/models.py`/`database.py`/`auth.py`/`routers/auth.py` 新增 `User.token_version`（含 `ensure_users_columns` 平滑加列）于改密/重置密码/禁用/角色部门用户名变更后即时 `401 TOKEN_REVOKED` 吊销旧令牌；④ `/api/health` 与 `/api/auth/health` 增加数据库 `SELECT 1` 探活（异常 503）；⑤ `backend/utils/uploads.py` 落地全站 1MB 分块流式上传限流并在超限时即时中止清理；⑥ `deploy/nginx/nginx.conf` 补齐安全响应头/Gzip/静态资源缓存、`frontend/src/router/index.ts` 全量视图路由懒加载、新增 `docker-compose.prod.yml` 生产安全覆写，并同步全站文档与 `tests/test_security_hardening_and_batch_fix.py` | **工作区待实测与确认 commit** | 待运行全量 pytest 与 `npm --prefix frontend run build` 验证 |
+| 安全加固与运维优化 | 第一/二批修复（不另占卡号）：① `backend/main.py` 修复 `/api/files` 跨租户越权（按 `deviation`/`redline`/`score`/`composer`/`similarity`/`deliver` 分目录严格校验租户与数据库归属）、500 兜底异常补 `logger.exception` 堆栈、`lifespan` 启动校验 `get_auth_secret()` 与过期批量包清理；② `backend/routers/reports.py` 修复 `batch-zip` 下载 404（按租户隔离写入 `output/deliver/batch/{tenant_id}/`）并新增 `_cleanup_expired_batch_zips`（24h TTL）；③ `backend/models.py`/`database.py`/`auth.py`/`routers/auth.py` 新增 `User.token_version`（含 `ensure_users_columns` 平滑加列）于改密/重置密码/禁用/角色部门用户名变更后即时 `401 TOKEN_REVOKED` 吊销旧令牌；④ `/api/health` 与 `/api/auth/health` 增加数据库 `SELECT 1` 探活（异常 503）；⑤ `backend/utils/uploads.py` 落地全站 1MB 分块流式上传限流并在超限时即时中止清理；⑥ `deploy/nginx/nginx.conf` 补齐安全响应头/Gzip/静态资源缓存、`frontend/src/router/index.ts` 全量视图路由懒加载、新增 `docker-compose.prod.yml` 生产安全覆写，并同步全站文档与 `tests/test_security_hardening_and_batch_fix.py`（另含 `rules.py` 证照 `.uploading` 临时路径修复） | `f53ac5f` | **351 项（350 passed, 1 skipped）** + `vue-tsc` + `vite build` |
+| 离线交付与文档收口 | 补齐内网离线脚本 `deploy/{install,ctl,uninstall}.sh`、新增 `docs/新服务器部署手册_内网Debian12.md`、`docker-compose.yml` 补 `image:` 标签及线程透传、`docker-compose.prod.yml` 透传 `STRICT_INNER_MODEL_ONLY=${STRICT_INNER_MODEL_ONLY:-0}`、`docs/DEPLOY.md` 与测试断言同步；导出离线部署包与纯净源码包 | `7869528` / `aad9966` | **352 项（351 passed, 1 skipped）** + `vue-tsc` + `vite build`（1886 模块） |
 
 ---
 
 ## 7. 协作纪律与工程红线（完整版见 `AGENTS.md`）
 
-1. **一卡一验、全绿入库**：每张卡跑通全量 pytest 零回归方可 commit；当前第一验收线已演进至 **342 项**（含 E45 3 项、E30 第 7 项竞态保护及 14 表检验，实跑 341 passed + 1 外部路径门禁 skipped）。
+1. **一卡一验、全绿入库**：每张卡跑通全量 pytest 零回归方可 commit；当前验收基线已演进至 **352 项**（52 个测试文件实跑 351 passed + 1 外部路径门禁 skipped）。
 2. **凡能算的绝不进大模型（0 Token 优先）**；金额全程 `Decimal` 禁 `float`（ROUND_HALF_UP 量化 0.01）。
 3. **LLM 只吃局部窗口 + 强制 `quote_verifier` 溯源**；严禁整本标书直塞。
 4. **宁缺毋滥显式降级**：无法对齐必返回 NEED_MANUAL；找不到位置绝不乱锚（E5 五级定位链 + 置信护栏）；页码诚实回退字符偏移并标"不一定准确"。
@@ -247,7 +248,7 @@ BidGuard-Agent/
 | `AGENTS.md` | 工程红线、协作纪律、冷启动口令 | 新铁律沉淀时立即更新 |
 | `INTERFACE.md` | core↔backend 契约锁死 | 涉签名改动时同步 |
 | `FRONTEND.md` | 前端架构说明 | 前端结构变化时同步 |
-| `docs/DEPLOY.md` | 本机直跑 + Linux Docker/离线/裸机部署手册 | 部署变化时同步 |
+| `docs/DEPLOY.md` / `新服务器部署手册_内网Debian12.md` | 本机直跑 + Linux Docker/离线/裸机 + Debian 12 内网部署手册 | 部署变化时同步 |
 | `docs/cards/` | 任务卡归档（B1~E45 全套定稿与验收记录） | 每立卡/收卡时归档 |
 | `.workbuddy/memory/`（不入库） | 架构侧 AI 工作日志 | 每日实质工作后追加 |
 
@@ -258,6 +259,6 @@ BidGuard-Agent/
 ## 9. 本文档信息来源
 
 1. `docs/cards/` B1~E45 全部任务卡与验收记录；`派发归档/` 各阶段派发包全文
-2. Git 提交链（`git log --oneline`，当前基线 `3389725`）与已入库验收记录（342 项 pytest + `vue-tsc` + `vite build` 1885 模块）
+2. Git 提交链（`git log --oneline`，当前基线 `aad9966`）与全量验收记录（352 项 pytest 实跑 351 passed / 1 skipped + `vue-tsc` + `vite build` 1886 模块）
 3. `data/corpus/m0_samples/` 三本账 + `语料清单.md`、`data/corpus/sim_bids/_README.md`；`data/corpus/regulations/` 法规种子
 4. `E:\agent\Contract-Review-Agent\HANDOVER_V2.md`（文档骨架参照）
