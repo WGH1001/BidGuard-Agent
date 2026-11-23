@@ -23,7 +23,20 @@ build_review_checklist(file_path: str) -> dict
 # 返回：{'file','source_type','pages','chars','open_date','open_date_source',
 #        'open_date_quote','chapters','marked_clauses','invalid_bid_clauses',
 #        'qualification_hits','compliance_hits','eval_chapter','scoring_hits',
-#        'scoring_tables','required_certificates','blind_bid_info'}
+#        'scoring_tables','required_certificates','blind_bid_info','score_conservation'}
+
+# E47 评分分值守恒与段落价格分确定性辅助（core/tender_extractor.py）：
+detect_declared_scoring_total(tender_text: str) -> Decimal
+extract_prose_price_score(tender_text: str, *, eval_start: Optional[int] = None) -> Optional[dict]
+suppress_parent_rollup_criteria(items, declared_total=Decimal('100.00')) -> tuple[list[dict], list[str]]
+compute_score_conservation(
+    items,
+    declared_total=Decimal('100.00'),
+    *,
+    retry_attempted: bool = False,
+    merged_price_from_prose: bool = False,
+    dropped_rollup_factors=None,
+) -> dict
 extract_blind_bid_requirements(text: str, *, page_ctx: Any = None) -> dict[str, Any]
 # E43：0-Token 正则提取暗标/盲评要求，过滤「非暗标/不采用暗标/是否暗标：否」及逗号混合否定片段，
 #      所有命中均过 verify_quote 与 page_ctx；返回 {'is_blind_bid', 'requirements',
@@ -49,7 +62,9 @@ extract_tender_with_llm(file_path: str, client=None, env: Optional[str] = None,
 # = build_review_checklist 结果 + {'llm_structured': [...], 'llm_usage': {'calls', 'usage'}}（open_date_fallback=True 时正则未命中则触发局部窗 LLM 开标日兜底；E30 新增可选 progress_cb 供 F1 逐条款心跳与 BaseException 取消透传）
 
 extract_scoring_with_llm(file_path: str, client=None, env: Optional[str] = None) -> dict
-# 返回：{'scoring_tables': [...], 'scoring_prose': [...], 'scoring_llm_usage': {...}}
+# 返回：{'scoring_tables': [...], 'scoring_prose': [...], 'scoring_llm_usage': {...}, 'score_conservation': {...}}
+# E47：锁定 temperature=0.0（兼容不支持 temperature 的旧 Mock/网关）、表格与段落双路径自动拼合缺失价格分、
+#      父子汇总行防重计，且仅在 scoring_prose 非空且分值不守恒时执行至多 1 次有界定额重抽；始终诚实告警不凑分
 ```
 
 `marked_clauses` 元素结构（backend 存 `bid_findings` / 喂 F4/F5 时按此取字段）：
@@ -278,6 +293,8 @@ is_inner_model_url_allowed(raw_url: str) -> bool            # RFC1918 私网 IP 
 #   E40：chat() / chat_stream() / embed() 三个总出口统一挂载 privacy_sanitizer（仅脱敏 text/system/tool_calls 文本，
 #        image_url 结构原样保全；total_usage() 累计 privacy_id_masked / privacy_bank_masked；
 #        STRICT_INNER_MODEL_ONLY 开启时拒绝公网 base_url 并禁止回退 demo 云端环境）
+#   E47：LLMClient.chat(..., temperature: Optional[float] = None) 默认 None→0.2，显式传入时透传 float(temperature)；
+#        遇模型/网关拒绝 temperature 参数（_is_temperature_reject，严禁误抢 E22 thinking/vision 判定）自动回退 0.2 重试一次
 ```
 
 ### 1.10 E4 招投标法规库与法条三态真伪核验（RulesAndCertsView / `/api/regulations`）
@@ -493,8 +510,10 @@ collect_scoring_criteria_items(
     tender_parsed_doc: Optional[Any] = None,
 ) -> dict[str, Any]
 # 统一整合 F1 scoring_tables（.docx 100 分表）、scoring_prose 与 PDF 评分片段（复用 bid_composer._extract_pdf_scoring_items(..., include_price=True)
-# 及括号型/三列尾分型 PDF 细则解析）；E44 新增跨行/公式价格分补全（_extract_price_score_from_text）、大类汇总行防重计、
-# 脏前缀剥离（_clean_factor_title 将前导大类拆入 section 字段）与标题优先分类，输出 criteria 列表及 declared_total_max / items_sum / score_scale_warning
+# 及括号型/三列尾分型 PDF 细则解析）；E44 新增跨行/公式价格分补全、大类汇总行防重计、
+# 脏前缀剥离（_clean_factor_title 将前导大类拆入 section 字段）与标题优先分类，输出 criteria 列表及 declared_total_max / items_sum / score_scale_warning；
+# E47 复用 tender_extractor 共享的 detect_declared_scoring_total / extract_prose_price_score / suppress_parent_rollup_criteria，
+# 补强多包段边界隔离（第1包 vs 第2包）、连续评估正文优先于跨包碎片段、稀疏 PDF 片段自动切换段落行解析及成对括号保留
 
 estimate_bid_score(
     tender_path: str | Path,
@@ -618,3 +637,4 @@ export_score_estimate_docx(
 | 2026-11-19 | E44 E42 评分精度精修、Rerank 向量通道与跨页任务通知卡：`core/bid_scorer.py` 补全 PDF 跨行/公式价格分抽取、剥离脏前缀并拆分 `section`、修复标题优先分类、启用 `ocr_images=True` 复用 `.media.ocr.json` 识别 ISO9001 等证照扫描件、新增目录页/投标函清单隔离与 `.docx` 整表（`cell._tc` 去重）章表结构化聚合，并向 `hybrid_retrieve_windows` 透传 `client=client` 激活 L2 精排；`core/price_extractor.py` 新增 `_extract_bid_letter_total` 输出 `BID_LETTER_TOTAL_MISMATCH`（`warning`）；`backend/models.py`/`schemas.py`/`routers/model_config.py`/`worker.py` 新增 `user_model_configs.model_embedding`（14 表不变，方案 A 复用主 URL/Key 与非阻断 `/test` `embedding_ok` 探活）并在 `config/models.yaml` `prod.models` 追加注释占位；前端新增 `stores/notifications.ts`、`App.vue` 顶栏 `<el-popover>`/`<el-badge>` 通知中心与 `ElNotification` 跨页提醒（接线五大耗时任务）及 `ModelSettingsView.vue` 向量精排模型配置（`components.d.ts` 仅增 `ElBadge`/`ElPopover`） | 实现 + 验收 |
 | 2026-11-19 | E45 企业指标库终审工作台、F8 单章专项补写与合规脱敏扩展卡：`core/indicator_library.py` 新增 `list_indicator_lines`/`create_indicator_line`/`upsert_indicator_entry`/`delete_indicator_entry`/`approve_indicator_line`（全字段强制经 `_BID_MONEY_RE` 防造假锁、原子写盘、内容改动自动打回 `pending_human_review`）；`core/bid_composer.py` 新增 `compose_scope='full'\|'section'`、`target_section_topic`、`target_section_guidance`、`density_preset`、`table_density` 与 `tender_scoring_focus`（单章模式跳过整书封面/资质/报价/偏离表，叠加暗标 `blind_bid_mode`、多参考附件与企业指标库注入）；`core/privacy_sanitizer.py` + `core/llm_gateway.py` 新增 `PRIVACY_MASK_CONTACT_ENABLED` 可选 11 位大陆手机号与邮箱等长幂等脱敏（默认 `'0'` 零回归）；`backend/routers/composer.py` + `schemas.py` 新增 6 个 `require_admin` 指标库管理端点并扩展 `/api/composer/generate`；前端 `RulesAndCertsView.vue` 新增第 ④ 页签指标库终审台、`CheckDetailView.vue` Top-5 提分抓手一键带参跳转、`BidComposerView.vue` 新增 WPS 风格单章专项与密度/评分对照栏 | 实现 + 验收 |
 | 2026-11-20 | 第一/二批安全加固与生产运维优化：`backend/main.py` 修复 `/api/files` 跨租户越权（分 `deviation`/`redline`/`score`/`composer`/`similarity`/`deliver` 校验租户与表记录归属）并补全 500 兜底异常 `logger.exception` 堆栈日志；`backend/routers/reports.py` 将 `batch-zip` 隔离落盘至 `output/deliver/batch/{tenant_id}/` 使 `download_url` 恢复可用并新增 `_cleanup_expired_batch_zips` 过期清理；`backend/models.py`/`database.py`/`auth.py`/`routers/auth.py` 新增 `User.token_version`（含 `ensure_users_columns` 老库平滑加列），随改密/重置密码/禁用/角色部门用户名变更自增并即时 `401 TOKEN_REVOKED` 吊销旧令牌；`GET /api/health` 与 `GET /api/auth/health`（`HealthOut.database`）接入 `SELECT 1` 探活（异常返回 `503`）；`backend/utils/uploads.py` 落地 1MB 分块流式上传限流并在超限时立即中止清理；同步 Nginx 安全头/Gzip/静态缓存、前端路由全量懒加载与 `docker-compose.prod.yml` | 实现待验 |
+| 2026-11-23 | E47 段落型非表格评分细则提取精修卡：`core/llm_gateway.py` 为 `LLMClient.chat` 新增 `temperature: Optional[float] = None`（默认 `0.2`）与 `_is_temperature_reject` 自动回退 `0.2`（与 E22 thinking/vision 判定正交隔离）；`core/tender_extractor.py` 新增 `detect_declared_scoring_total`、`extract_prose_price_score`、`suppress_parent_rollup_criteria` 与 `compute_score_conservation`，并接入 `build_review_checklist['score_conservation']`；`core/tender_llm.py` `extract_scoring_with_llm` 锁定 `temperature=0.0`（`_call_scoring_chat` 签名自检兼容旧桩）、表格与段落双路径自动拼合缺失价格分、父子汇总防重计与至多 1 次有界定额重抽（诚实告警不凑分，返还 `score_conservation`）；`core/bid_scorer.py` 共享 `tender_extractor` 三辅助函数，修补多包段边界隔离、连续评估正文优先于跨包碎片段、稀疏片段降级与 `_clean_factor_title` 成对括号保留 | 实现 + 验收 |

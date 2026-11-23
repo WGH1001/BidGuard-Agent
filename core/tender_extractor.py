@@ -18,7 +18,7 @@
     build_review_checklist(file_path) -> dict        # 四类候选汇总（一次成稿）
 """
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Optional
 import re
 
@@ -1111,6 +1111,19 @@ def build_review_checklist(file_path: str) -> dict:
     qualification_hits = _attach_pages(locate_keyword_sections(text, _QUALIFY_KEYS))
     compliance_hits = _attach_pages(locate_keyword_sections(text, _COMPLIANCE_KEYS))
     scoring_tables = extract_scoring_tables(file_path)
+    declared_tot = detect_declared_scoring_total(text)
+    tbl_items, dropped_tbl_rollups = suppress_parent_rollup_criteria(scoring_tables, declared_tot)
+    merged_price_in_tables = any(
+        '价格分（正文提取）' in str(it.get('factor') or '') or it.get('source') == 'prose_price_merged'
+        for it in tbl_items
+    )
+    score_conservation = compute_score_conservation(
+        tbl_items,
+        declared_tot,
+        retry_attempted=False,
+        merged_price_from_prose=merged_price_in_tables,
+        dropped_rollup_factors=dropped_tbl_rollups,
+    )
     required_certificates = extract_required_certificates(
         text,
         qualification_hits=qualification_hits,
@@ -1137,6 +1150,7 @@ def build_review_checklist(file_path: str) -> dict:
         'eval_chapter': eval_chapter,
         'scoring_hits': _attach_pages(locate_keyword_sections(text, ('评分细则', '评分标准', '评分办法'))),
         'scoring_tables': scoring_tables,
+        'score_conservation': score_conservation,
         'required_certificates': required_certificates,
         'blind_bid_info': blind_bid_info,
     }
@@ -1355,6 +1369,307 @@ def extract_scoring_tables(file_path: str) -> list[dict]:
                     break
 
     return items
+
+
+# ── E47 · 评分总分基准、正文价格分抽取、父子汇总抑制与守恒核算 ────────────────
+_QUANT_001 = Decimal('0.01')
+_DEC_ZERO = Decimal('0.00')
+_DEC_HUNDRED = Decimal('100.00')
+
+_DECLARED_TOTAL_RE = re.compile(
+    r'(?:总分(?:为|满分)?|满分(?:为)?|评分总分|合计)\s*(\d{2,3}(?:\.\d{1,2})?)\s*分'
+)
+_PRICE_PROSE_UNIFIED_RE = re.compile(
+    r'(?:'
+    r'(?:价格分(?:值)?|投标报价得分|报价分|价格部分|报价部分|价格评审)[^\n。；;]{0,35}?(?:满分(?:为)?|分值(?:为)?|占|为|[（(]|[:：])?\s*(\d{1,2}(?:\.\d{1,2})?)\s*分'
+    r'|'
+    r'(?:^|\n)\s*(?:\d+\s*\n\s*)?(?:价格|报价)\s*(?:\n\s*)?[（(]\s*(?:满分|分值)?\s*(\d{1,2}(?:\.\d{1,2})?)\s*分\s*[）)]'
+    r'|'
+    r'(?:有效价格得分|价格得分|报价得分|投标报价得分)\s*[=＝]\s*[^\n。；;]{0,65}[×xX\*]\s*(\d{1,2}(?:\.\d{1,2})?)(?:[%％]\s*[×xX\*]\s*100)?'
+    r')'
+)
+_ROLLUP_HEADER_RE = re.compile(
+    r'^(?:[（(]?[一二三四五六七八九十\d]{1,2}[）)、.．\s]*)?'
+    r'(?:技术|商务|服务|资信|政策|综合|投标人综合|项目人员配置|项目方案|综合实力)'
+    r'(?:部分|要求|评分|评审|分|方案|情况|项|能力)?(?:小计|合计|总计|汇总)?$'
+)
+_EXPLICIT_GRAND_TOTAL_NAMES = frozenset({'总分', '合计', '总计', '满分', '评分总分', '综合总分'})
+_CLAUSE_PREFIX_NUM_RE = re.compile(r'^\s*(\d+(?:\.\d+)*)')
+
+
+def _to_score_decimal(val: Any) -> Optional[Decimal]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, Decimal):
+        return val.quantize(_QUANT_001, rounding=ROUND_HALF_UP)
+    s = str(val).strip().replace(',', '')
+    if not s:
+        return None
+    try:
+        return Decimal(s).quantize(_QUANT_001, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError):
+        nums = _SCORE_NUM_RE.findall(s)
+        if not nums:
+            return None
+        try:
+            vals = [Decimal(n) for n in nums]
+            return max(vals).quantize(_QUANT_001, rounding=ROUND_HALF_UP)
+        except (InvalidOperation, ValueError):
+            return None
+
+
+def _item_score_decimal(item: dict[str, Any]) -> Decimal:
+    for key in ('max_score', 'score_max', 'score', 'weight', 'points'):
+        val = _to_score_decimal(item.get(key))
+        if val is not None and val > _DEC_ZERO:
+            return val
+    return _DEC_ZERO
+
+
+def detect_declared_scoring_total(tender_text: str) -> Decimal:
+    """E47：确定性识别招标文件声明的综合评分满分基准（未命中默认 100.00）。"""
+    if not tender_text:
+        return _DEC_HUNDRED
+    m_tot = _DECLARED_TOTAL_RE.search(tender_text)
+    if m_tot:
+        cand = _to_score_decimal(m_tot.group(1))
+        if cand is not None and Decimal('50.00') <= cand <= Decimal('1000.00'):
+            return cand
+    return _DEC_HUNDRED
+
+
+def extract_prose_price_score(
+    tender_text: str,
+    *,
+    eval_start: Optional[int] = None,
+) -> Optional[dict[str, Any]]:
+    """E47：从评标章或全文正文抽取价格分结构化条目（Decimal 分值 + 原文逐字核验）。"""
+    from core.quote_verifier import verify_quote
+
+    if not tender_text:
+        return None
+    segments: list[str] = []
+    if eval_start is not None and 0 <= eval_start < len(tender_text):
+        segments.append(tender_text[eval_start:eval_start + 15000])
+    m_eval = re.search(r'(?:评分细则|评分标准|评分办法|详细评审|综合评审)', tender_text)
+    if m_eval:
+        segments.append(tender_text[m_eval.start():m_eval.start() + 12000])
+    segments.append(tender_text)
+
+    for seg in segments:
+        for m in _PRICE_PROSE_UNIFIED_RE.finditer(seg):
+            raw_num = m.group(1) or m.group(2) or m.group(3)
+            if not raw_num:
+                continue
+            p_sc = _to_score_decimal(raw_num)
+            if p_sc is None or not (_DEC_ZERO < p_sc <= Decimal('60.00')):
+                continue
+            ctx_lo = max(0, m.start() - 10)
+            ctx_hi = min(len(seg), m.end() + 100)
+            rule_snippet = re.sub(r'\s+', ' ', seg[ctx_lo:ctx_hi]).strip()[:240]
+            if not rule_snippet:
+                continue
+            verified = bool(verify_quote(rule_snippet, tender_text))
+            score_str = str(int(p_sc)) if p_sc == int(p_sc) else str(p_sc)
+            return {
+                'section': '价格评审',
+                'factor': '价格分',
+                'score': score_str,
+                'score_max': p_sc,
+                'detail': rule_snippet,
+                'quote_verified': verified,
+                'source': 'prose_price_merged',
+            }
+        for pat in _PROSE_PRICE_SCORE_PATTERNS:
+            for m in pat.finditer(seg):
+                p_sc = _to_score_decimal(m.group(1))
+                if p_sc is None or not (_DEC_ZERO < p_sc <= Decimal('60.00')):
+                    continue
+                ctx_lo = max(0, m.start() - 10)
+                ctx_hi = min(len(seg), m.end() + 100)
+                rule_snippet = re.sub(r'\s+', ' ', seg[ctx_lo:ctx_hi]).strip()[:240]
+                if not rule_snippet:
+                    continue
+                verified = bool(verify_quote(rule_snippet, tender_text))
+                score_str = str(int(p_sc)) if p_sc == int(p_sc) else str(p_sc)
+                return {
+                    'section': '价格评审',
+                    'factor': '价格分',
+                    'score': score_str,
+                    'score_max': p_sc,
+                    'detail': rule_snippet,
+                    'quote_verified': verified,
+                    'source': 'prose_price_merged',
+                }
+    return None
+
+
+def suppress_parent_rollup_criteria(
+    items: list[dict[str, Any]],
+    declared_total: Decimal = _DEC_HUNDRED,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """E47：当分值合计超过声明总分时，确定性识别并剔除大类汇总行与总分行，仅保留叶子评分项。"""
+    if not items:
+        return [], []
+
+    kept = list(items)
+    dropped: list[str] = []
+
+    def _effective_sum(seq: list[dict[str, Any]]) -> Decimal:
+        total = _DEC_ZERO
+        for x in seq:
+            if x.get('quote_verified') is False:
+                continue
+            total = (total + _item_score_decimal(x)).quantize(_QUANT_001, rounding=ROUND_HALF_UP)
+        return total
+
+    # 1. 剔除显式全卷总分行（仅当总和超出声明总分且该行本身等于声明总分时）
+    filtered_grand: list[dict[str, Any]] = []
+    cur_total = _effective_sum(kept)
+    for it in kept:
+        fac_norm = re.sub(r'[\s（()）：:]+', '', str(it.get('factor') or ''))
+        sc = _item_score_decimal(it)
+        if cur_total > declared_total and fac_norm in _EXPLICIT_GRAND_TOTAL_NAMES and sc == declared_total:
+            dropped.append(str(it.get('factor') or fac_norm))
+            cur_total = (cur_total - sc).quantize(_QUANT_001, rounding=ROUND_HALF_UP)
+            continue
+        filtered_grand.append(it)
+    kept = filtered_grand
+
+    # 2. 迭代剔除大类汇总项（其分值精确等于相邻子项或同大类明细之和，且剔除后总分不低于基准）
+    changed = True
+    while changed and _effective_sum(kept) > declared_total:
+        changed = False
+        cur_total = _effective_sum(kept)
+        n = len(kept)
+        drop_idx: Optional[int] = None
+
+        for i, it in enumerate(kept):
+            if it.get('quote_verified') is False:
+                continue
+            sc = _item_score_decimal(it)
+            if sc <= _DEC_ZERO or cur_total - sc < declared_total:
+                continue
+            fac = re.sub(r'\s+', ' ', str(it.get('factor') or '')).strip()
+            fac_clean = re.sub(r'[（(]\s*\d+(?:\.\d+)?\s*分\s*[）)]', '', fac).strip(' ：:、，,。；;')
+            is_rollup_name = bool(_ROLLUP_HEADER_RE.match(fac_clean)) or (
+                any(kw in fac_clean for kw in ('部分', '小计', '合计', '汇总'))
+                and len(fac_clean) <= 16
+            )
+
+            m_pnum = _CLAUSE_PREFIX_NUM_RE.match(fac_clean)
+            parent_prefix = (m_pnum.group(1) + '.') if m_pnum else None
+
+            matched = False
+            # 2a. 向后连续子项之和（至少 2 项）精确等于 sc
+            acc = _DEC_ZERO
+            child_cnt = 0
+            all_prefixed_children = True
+            for j in range(i + 1, n):
+                if kept[j].get('quote_verified') is False:
+                    continue
+                cj = _item_score_decimal(kept[j])
+                if cj <= _DEC_ZERO:
+                    continue
+                acc = (acc + cj).quantize(_QUANT_001, rounding=ROUND_HALF_UP)
+                child_cnt += 1
+                cfac = str(kept[j].get('factor') or '').strip()
+                if not parent_prefix or not cfac.startswith(parent_prefix):
+                    all_prefixed_children = False
+                if acc == sc and (
+                    (is_rollup_name and child_cnt >= 2)
+                    or (parent_prefix is not None and all_prefixed_children and child_cnt >= 2)
+                ):
+                    matched = True
+                    break
+                if acc > sc:
+                    break
+
+            # 2b. 向前连续子项之和（尾部小计行）精确等于 sc
+            if not matched and is_rollup_name:
+                acc_b = _DEC_ZERO
+                cnt_b = 0
+                for k in range(i - 1, -1, -1):
+                    if kept[k].get('quote_verified') is False:
+                        continue
+                    ck = _item_score_decimal(kept[k])
+                    if ck <= _DEC_ZERO:
+                        continue
+                    acc_b = (acc_b + ck).quantize(_QUANT_001, rounding=ROUND_HALF_UP)
+                    cnt_b += 1
+                    if acc_b == sc and cnt_b >= 2:
+                        matched = True
+                        break
+                    if acc_b > sc:
+                        break
+
+            # 2c. 同 section 非自身叶子项之和精确等于 sc（应对 LLM 重排顺序）
+            if not matched and is_rollup_name:
+                sec_i = str(it.get('section') or '').strip()
+                if sec_i:
+                    same_sec_sum = sum(
+                        (
+                            _item_score_decimal(kept[m_idx])
+                            for m_idx in range(n)
+                            if m_idx != i
+                            and kept[m_idx].get('quote_verified') is not False
+                            and str(kept[m_idx].get('section') or '').strip() == sec_i
+                        ),
+                        _DEC_ZERO,
+                    ).quantize(_QUANT_001, rounding=ROUND_HALF_UP)
+                    if same_sec_sum == sc:
+                        matched = True
+
+            if matched:
+                drop_idx = i
+                break
+
+        if drop_idx is not None:
+            removed = kept.pop(drop_idx)
+            dropped.append(str(removed.get('factor') or '').strip())
+            changed = True
+
+    return kept, dropped
+
+
+def compute_score_conservation(
+    items: list[dict[str, Any]],
+    declared_total: Decimal = _DEC_HUNDRED,
+    *,
+    retry_attempted: bool = False,
+    merged_price_from_prose: bool = False,
+    dropped_rollup_factors: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """E47：基于 Decimal(0.01) 核算评分项满分合计与声明总分是否守恒。"""
+    q_total = declared_total.quantize(_QUANT_001, rounding=ROUND_HALF_UP)
+    items_sum = _DEC_ZERO
+    verified_count = 0
+    for it in items or []:
+        if it.get('quote_verified') is False:
+            continue
+        sc = _item_score_decimal(it)
+        if sc > _DEC_ZERO:
+            items_sum = (items_sum + sc).quantize(_QUANT_001, rounding=ROUND_HALF_UP)
+            verified_count += 1
+
+    balanced = bool(verified_count > 0 and items_sum == q_total)
+    warning: Optional[str] = None
+    if verified_count == 0:
+        warning = '未提取到带有效原文分值的评分细则项，请结合招标原表核对。'
+    elif not balanced:
+        warning = (
+            f"提取到的评分项满分合计为 {items_sum} 分，与招标总分基准 {q_total} 分不一致"
+            "（可能存在段落跨窗遗漏、大项小计并存或总分基准非 100），请结合招标原表核对。"
+        )
+    return {
+        'declared_total': str(q_total),
+        'items_sum': str(items_sum),
+        'balanced': balanced,
+        'retry_attempted': bool(retry_attempted),
+        'merged_price_from_prose': bool(merged_price_from_prose),
+        'dropped_rollup_factors': list(dropped_rollup_factors or []),
+        'warning': warning,
+    }
 
 
 # ── E43 · 暗标要求 0-Token 确定性提取器 ─────────────────────────────────────

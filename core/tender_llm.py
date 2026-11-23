@@ -16,6 +16,8 @@
 """
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
+import inspect
 import json
 import os
 import re
@@ -24,11 +26,17 @@ from typing import Callable, Optional
 from core.llm_gateway import get_llm_client
 from core.quote_verifier import verify_quote
 from core.tender_extractor import (
+    _has_price_scoring_item,
+    _item_score_decimal,
     _parse_cn_numeral_int,
     build_review_checklist,
+    compute_score_conservation,
+    detect_declared_scoring_total,
+    extract_prose_price_score,
     extract_scoring_tables,
     locate_keyword_sections,
     locate_chapters,
+    suppress_parent_rollup_criteria,
 )
 
 # 扩窗半径：向前吸附条款编号头，向后吸附断行续写（PDF 表格单元格断行实测
@@ -445,13 +453,96 @@ def _parse_llm_array(content: str) -> list:
         return []
 
 
+_SCORING_RETRY_PROMPT = """你是招标文件评标专家。上轮从评标区段抽取的评分项满分合计为 {observed_sum} 分，与招标总分基准 {declared_total} 分不一致。
+首轮已抽取因素：{current_factors}
+
+请重新严格核对以下原文窗口，仅输出**互不重叠的叶子评分项**（切勿把“技术部分 55 分”等大类汇总分与子项同时输出，并补全遗漏项或表外价格分）：
+
+【原文窗口】
+{window}
+
+每项字段：
+1. factor：评分因素名称；
+2. detail：该评分项的评分标准**原文**——逐字摘录自窗口，严禁改写缩写；
+3. score：分值或分值范围原文；
+4. score_max：最高分值数字（无法确定用 null）；
+5. evidence_material：投标时须提供的证明材料原文（无则空串）；
+6. consequence：veto / deduction / bonus / none。
+
+只输出 JSON 数组，不要任何其他文字。"""
+
+
+def _call_scoring_chat(client, messages: list):
+    """E47：向后兼容调用 chat(..., model_tier='flash', temperature=0.0)，兼容无 temperature 形参的旧测试桩。"""
+    try:
+        sig = inspect.signature(client.chat)
+        params = sig.parameters
+        accepts_temp = 'temperature' in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_temp = False
+
+    if accepts_temp:
+        return client.chat(messages, model_tier='flash', temperature=0.0)
+    return client.chat(messages, model_tier='flash')
+
+
+def _dedup_verified_prose_items(raw_items: list) -> list:
+    deduped = []
+    seen_keys = set()
+    for item in raw_items:
+        key = re.sub(r'\s', '', str(item.get('detail', '')))[:30] \
+            or str(item.get('factor', ''))[:20]
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        deduped.append(item)
+    return deduped
+
+
+def _stitch_prose_price_if_missing(
+    items: list[dict],
+    full_text: str,
+    eval_start: Optional[int],
+) -> tuple[list[dict], bool]:
+    """E47：表内/段落已含评分项但缺少价格分时，从正文确定性拼合价格分。"""
+    if not items:
+        return items, False
+    already_merged = any(
+        '价格分（正文提取）' in str(x.get('factor') or '') or x.get('source') == 'prose_price_merged'
+        for x in items
+    )
+    if _has_price_scoring_item(items):
+        return items, already_merged
+
+    price_hit = extract_prose_price_score(full_text, eval_start=eval_start)
+    if price_hit is None:
+        return items, already_merged
+
+    sc_dec = price_hit['score_max']
+    merged_item = {
+        'section': price_hit['section'],
+        'factor': price_hit['factor'],
+        'detail': price_hit['detail'],
+        'score': price_hit['score'],
+        'score_max': float(sc_dec),
+        'evidence_material': '',
+        'consequence': 'none',
+        'quote_verified': bool(price_hit.get('quote_verified', True)),
+        'source': 'prose_price_merged',
+    }
+    return [merged_item, *items], True
+
+
 def extract_scoring_with_llm(file_path: str, client=None, env: Optional[str] = None) -> dict:
-    """F1 第四张清单：评分细则结构化（表格型 0 Token + 段落型 LLM 兜底）。
+    """F1 第四张清单：评分细则结构化（表格型 0 Token + 段落型 temperature=0 LLM + 守恒校验与有限重抽）。
 
     Returns:
         {'scoring_tables': 表格型解析结果（0 Token，docx 专享）,
          'scoring_prose': LLM 段落式评分项（含 quote_verified 逐项标记）,
-         'scoring_llm_usage': {'calls': int, 'usage': dict}}
+         'scoring_llm_usage': {'calls': int, 'usage': dict},
+         'score_conservation': E47 守恒核算状态与告警}
     """
     from core.parser import parse_document
     from core.tender_extractor import locate_chapters as _lc
@@ -463,6 +554,9 @@ def extract_scoring_with_llm(file_path: str, client=None, env: Optional[str] = N
                  if '评' in c['title'] and '…' not in c['title']
                  and not re.search(r'[.·\t]*\d+\s*$', c['title'])]
     eval_chapter = eval_real[-1] if eval_real else None
+    eval_start = eval_chapter.get('start') if isinstance(eval_chapter, dict) else None
+    declared_total = detect_declared_scoring_total(text)
+
     hits = locate_keyword_sections(text, ('评分细则', '评分标准', '评分办法'))
     windows = _scoring_windows(text, eval_chapter, hits)
 
@@ -472,9 +566,9 @@ def extract_scoring_with_llm(file_path: str, client=None, env: Optional[str] = N
         if client is None:
             client = get_llm_client(env)
         for win in windows:
-            resp = client.chat(
+            resp = _call_scoring_chat(
+                client,
                 [{'role': 'user', 'content': _SCORING_PROMPT.format(window=win)}],
-                model_tier='flash',
             )
             calls += 1
             for item in _parse_llm_array(getattr(resp, 'content', '') or ''):
@@ -488,22 +582,93 @@ def extract_scoring_with_llm(file_path: str, client=None, env: Optional[str] = N
                     item['detail'] = ''            # 溯源不过不采信，清空待人工
                 prose.append(item)
 
-        # 评分项跨窗去重：多个锚点窗可能覆盖同一张评分表（滁州物业实测同一
-        # 明细被相邻窗重复提取，295 分虚高），按 detail 归一化前缀去重
-        deduped = []
-        seen_keys = set()
-        for item in prose:
-            key = re.sub(r'\s', '', str(item.get('detail', '')))[:30] \
-                or str(item.get('factor', ''))[:20]
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            deduped.append(item)
-        prose = deduped
+        # 评分项跨窗去重
+        prose = _dedup_verified_prose_items(prose)
+
+    # E47：表格分 + 正文价格分确定性拼合（含表格/段落两条路径）
+    tables, merged_table_price = _stitch_prose_price_if_missing(tables, text, eval_start)
+    tables, dropped_tbl_rollups = suppress_parent_rollup_criteria(tables, declared_total)
+
+    prose, merged_prose_price = _stitch_prose_price_if_missing(prose, text, eval_start)
+    prose, dropped_prose_rollups = suppress_parent_rollup_criteria(prose, declared_total)
+    merged_price = bool(merged_table_price or merged_prose_price)
+    dropped_rollups = dropped_prose_rollups if prose else dropped_tbl_rollups
+
+    active_items = prose if prose else tables
+    conservation = compute_score_conservation(
+        active_items,
+        declared_total,
+        retry_attempted=False,
+        merged_price_from_prose=merged_price,
+        dropped_rollup_factors=dropped_rollups,
+    )
+
+    # E47：分值≠declared_total 时在 max_retries=1 上限内做一次纠偏重抽（仅针对有段落结果且未守恒的场景）
+    retry_attempted = False
+    tbl_conservation = compute_score_conservation(tables, declared_total) if tables else None
+    tbl_already_balanced = bool(tbl_conservation and tbl_conservation.get('balanced'))
+    if windows and client is not None and prose and not conservation['balanced'] and not tbl_already_balanced:
+        combined_win = '\n---\n'.join(windows)[:7500]
+        factor_brief = '、'.join(
+            f"{it.get('factor', '?')}({it.get('score_max') or it.get('score') or '?'})"
+            for it in prose[:20]
+        ) or '无'
+        retry_prompt = _SCORING_RETRY_PROMPT.format(
+            observed_sum=conservation['items_sum'],
+            declared_total=conservation['declared_total'],
+            current_factors=factor_brief,
+            window=combined_win,
+        )
+        try:
+            retry_resp = _call_scoring_chat(client, [{'role': 'user', 'content': retry_prompt}])
+            calls += 1
+            retry_attempted = True
+            retry_raw = []
+            for item in _parse_llm_array(getattr(retry_resp, 'content', '') or ''):
+                if not isinstance(item, dict):
+                    continue
+                detail = str(item.get('detail', '')).strip()
+                verified = bool(detail) and (
+                    verify_quote(detail, combined_win) or any(verify_quote(detail, w) for w in windows)
+                )
+                item['quote_verified'] = verified
+                if not verified:
+                    item['detail_raw'] = detail
+                    item['detail'] = ''
+                retry_raw.append(item)
+
+            retry_prose = _dedup_verified_prose_items(retry_raw)
+            retry_prose, retry_merged = _stitch_prose_price_if_missing(retry_prose, text, eval_start)
+            retry_prose, retry_dropped = suppress_parent_rollup_criteria(retry_prose, declared_total)
+
+            if retry_prose:
+                first_sum = Decimal(conservation['items_sum'])
+                retry_cons = compute_score_conservation(
+                    retry_prose,
+                    declared_total,
+                    retry_attempted=True,
+                    merged_price_from_prose=bool(merged_table_price or retry_merged),
+                    dropped_rollup_factors=retry_dropped,
+                )
+                retry_sum = Decimal(retry_cons['items_sum'])
+                if (
+                    retry_sum > Decimal('0.00')
+                    and abs(retry_sum - declared_total) < abs(first_sum - declared_total)
+                ):
+                    prose = retry_prose
+                    conservation = retry_cons
+                else:
+                    conservation['retry_attempted'] = True
+            else:
+                conservation['retry_attempted'] = True
+        except Exception:
+            # 外部网关或单测有限队列异常时，保守留存首轮有效成果
+            pass
 
     usage = client.total_usage() if hasattr(client, 'total_usage') and calls else {}
     return {
         'scoring_tables': tables,
         'scoring_prose': prose,
         'scoring_llm_usage': {'calls': calls, 'usage': usage},
+        'score_conservation': conservation,
     }

@@ -41,7 +41,12 @@ from core.response_checker import (
     build_unified_page_context,
     resolve_unified_page,
 )
-from core.tender_extractor import build_review_checklist
+from core.tender_extractor import (
+    build_review_checklist,
+    detect_declared_scoring_total,
+    extract_prose_price_score,
+    suppress_parent_rollup_criteria,
+)
 
 SCORE_DISCLAIMER_TEXT = 'AI 质量自评预估（非最终评委实际打分）'
 
@@ -58,8 +63,8 @@ _SCORE_NUM_RE = re.compile(
     r'(?:满分|分值|最高|得|占)?\s*(?:\d+(?:\.\d+)?\s*[-~—至]\s*)?(\d{1,3}(?:\.\d{1,2})?)\s*分?'
 )
 _PROSE_ITEM_LINE_RE = re.compile(
-    r'^(?:[（(]?[一二三四五六七八九十\d]{1,3}[）)、.．]\s*)?'
-    r'([^\n：:（(。；;]{2,32}?)\s*[（(]\s*(?:满分|分值)?\s*(\d{1,2}(?:\.\d{1,2})?)\s*分\s*[）)]'
+    r'^(?:(?:\d+(?:\.\d+)*|[（(]?[一二三四五六七八九十\d]{1,3}[）)])[、.．]?\s*)?'
+    r'([^\n：:（(。；;]{2,32}?(?:[（(][^（()\n]{1,22}[）)])?)\s*[：:]?\s*[（(]\s*(?:满分|分值)?\s*(\d{1,2}(?:\.\d{1,2})?)\s*分\s*[）)]'
     r'\s*[：:]?\s*(.*)$'
 )
 _PAREN_SCORE_ONLY_RE = re.compile(
@@ -75,18 +80,8 @@ _TABLE_HEADER_STOP_WORDS = (
     '序号', '条款序号', '评分因素', '评审项目', '评审因素', '评价指标',
     '评标因素', '分值', '评分细则', '计分标准', '评审标准', '评标标准',
 )
-_PRICE_PROSE_SCORE_RE = re.compile(
-    r'(?:'
-    r'(?:价格分|投标报价得分|报价分|价格部分|报价部分|价格评审)[^\n。；;]{0,28}?(\d{1,2}(?:\.\d{1,2})?)\s*分'
-    r'|'
-    r'(?:^|\n)\s*(?:\d+\s*\n\s*)?(?:价格|报价)\s*(?:\n\s*)?[（(]\s*(?:满分|分值)?\s*(\d{1,2}(?:\.\d{1,2})?)\s*分\s*[）)]'
-    r'|'
-    r'(?:有效价格得分|价格得分|报价得分)\s*[=＝]\s*[^\n。；;]{0,55}[×xX\*]\s*(\d{1,2}(?:\.\d{1,2})?)'
-    r')'
-)
-_DECLARED_TOTAL_RE = re.compile(
-    r'(?:总分(?:为|满分)?|满分(?:为)?|评分总分|合计)\s*(\d{2,3}(?:\.\d{1,2})?)\s*分'
-)
+_NUMBERED_FACTOR_START_RE = re.compile(r'^\d{1,2}\s*[.、．]\s*[^\d\s].*$')
+_THREE_LEVEL_CRIT_PREFIX_RE = re.compile(r'^\d+\.\d+\.\d+(?:\b|\D)')
 
 # 确定性客观扣分规则：如“每有一项不满足扣 2 分”、“每缺1项扣0.5分”
 _DEDUCTION_PER_ITEM_RE = re.compile(
@@ -188,34 +183,18 @@ def _clean_factor_title(raw_factor: str, section: str = '') -> tuple[str, str]:
         if len(right) >= 2:
             fac = right
 
-    fac = fac.strip(' ：:、，,。；;）)')
+    fac = fac.strip(' ：:、，,。；;')
+    while fac.endswith(('）', ')')) and (fac.count('）') + fac.count(')')) > (fac.count('（') + fac.count('(')):
+        fac = fac[:-1].rstrip()
     return fac, sec or '评分细则'
 
 
 def _extract_price_score_from_text(text: str, eval_start: Optional[int] = None) -> Optional[tuple[Decimal, str]]:
-    """从招标文件评标章或全文抽取价格分满分（兼容跨行 `价格\\n（30 分）` 与 `×30` 计分公式）。"""
-    if not text:
+    """复用 E47 共享提取器从招标文件评标章或全文抽取价格分满分与原文规则片段。"""
+    hit = extract_prose_price_score(text, eval_start=eval_start)
+    if hit is None:
         return None
-    segments: list[str] = []
-    if eval_start is not None and 0 <= eval_start < len(text):
-        segments.append(text[eval_start:eval_start + 15000])
-    m_eval = re.search(r'(?:评分细则|评分标准|评分办法|详细评审|综合评审)', text)
-    if m_eval:
-        segments.append(text[m_eval.start():m_eval.start() + 12000])
-    segments.append(text)
-
-    for seg in segments:
-        for m in _PRICE_PROSE_SCORE_RE.finditer(seg):
-            raw_num = m.group(1) or m.group(2) or m.group(3)
-            if not raw_num:
-                continue
-            p_sc = _to_dec(raw_num, _DEC_ZERO)
-            if _DEC_ZERO < p_sc <= Decimal('60.00'):
-                ctx_lo = max(0, m.start() - 10)
-                ctx_hi = min(len(seg), m.end() + 100)
-                rule_snippet = re.sub(r'\s+', ' ', seg[ctx_lo:ctx_hi]).strip()
-                return p_sc, rule_snippet[:240]
-    return None
+    return hit['score_max'], hit['detail']
 
 
 def _classify_criterion(factor: str, section: str, rule_text: str) -> tuple[CriterionCategory, EvaluationMode]:
@@ -255,8 +234,8 @@ def _classify_criterion(factor: str, section: str, rule_text: str) -> tuple[Crit
 
 def _extract_prose_line_criteria(text: str) -> list[dict[str, Any]]:
     """从 PDF / 段落型评分办法文本中提取两类典型排版评分项：
-    1) 标题带括号分值型（如亳州 PDF：`实施方案（5 分）` 或断行 `技术参数响应\\n情况（51 分）`），自动跳过无正文的大类汇总行（如 `服务方案（85 分）`）；
-    2) 三列表格分值殿后型（如滁州 PDF：`1.需求分析方\\n案` + 多行标准 + 末尾独立行 `0-3 分`）及分值居中型（`价格\\n10 分\\n计分标准...`）。
+    1) 标题带括号分值型（如亳州 PDF、无锡梁溪：跳过大类汇总头并保留可核验条目）；
+    2) 三列表格分值殿后型（如滁州物业 PDF：`1.需求分析方\\n案` + 多行标准 + `0-3 分`，含多分包第1包隔离）。
     """
     out: list[dict[str, Any]] = []
     if not text:
@@ -266,21 +245,34 @@ def _extract_prose_line_criteria(text: str) -> list[dict[str, Any]]:
     start_m = re.search(r'(?:综合评审|评分细则|评分标准|评分规则|详细评审|评标方法和标准)', text)
     work_text = text[start_m.start():] if start_m else text
 
+    # 多分包评分表隔离（如滁州物业含第 1 包 / 第 2 包多套 100 分表，未指定分包时保留第 1 包避免跨包叠加）
+    m_pkg1 = re.search(r'(?:^|\n)\s*第\s*[1一]\s*包[：:\s]', work_text)
+    if m_pkg1:
+        m_pkg2 = re.search(r'\n\s*第\s*[2二3三4四]\s*包[：:\s]', work_text[m_pkg1.end():])
+        if m_pkg2:
+            work_text = work_text[:m_pkg1.end() + m_pkg2.start()]
+
     raw_lines = [ln.strip() for ln in work_text.splitlines() if ln.strip()]
     lines = [ln for ln in raw_lines if not _PAGE_NOISE_LINE_RE.match(ln)]
 
-    # ── 模式 A：标题带 `（X 分）`（支持标题跨 2 行断行 + 自动过滤紧邻子标题的大类总分头）──
-    header_hits: list[tuple[int, int, str, str, str]] = []
+    # ── 模式 A：标题带 `（X 分）`（支持标题跨 2 行断行 + 跳过大类汇总头与三级赋分说明句）──
+    header_hits: list[tuple[int, int, str, str, str, bool]] = []
     i = 0
     while i < len(lines):
         ln = lines[i]
-        # 跳过子项内嵌说明如 "1.项目经理（1 人，满分2 分）" 当其位于大项内部时
+        # 跳过子项内嵌说明如 "1.项目经理（1 人，满分2 分）" 与三级赋分句 "4.1.1...综合打分（3分）。"
         m_one = _PROSE_ITEM_LINE_RE.match(ln)
-        if m_one and not re.search(r'[，,]\s*满分', ln):
+        if (
+            m_one
+            and not re.search(r'[，,]\s*满分', ln)
+            and not _THREE_LEVEL_CRIT_PREFIX_RE.match(ln)
+            and not re.search(r'综合打分\s*[（(]\s*\d+(?:\.\d+)?\s*分\s*[）)]\s*[。；]?\s*$', ln)
+        ):
             f_title = m_one.group(1).strip()
             sc_str = m_one.group(2).strip()
             inline_det = m_one.group(3).strip()
-            header_hits.append((i, i + 1, f_title, sc_str, inline_det))
+            is_grp = f_title in _GROUP_TOTAL_HEADER_NAMES
+            header_hits.append((i, i + 1, f_title, sc_str, inline_det, is_grp))
             i += 1
             continue
         if i + 1 < len(lines):
@@ -293,7 +285,8 @@ def _extract_prose_line_criteria(text: str) -> list[dict[str, Any]]:
             ):
                 f_title = f"{ln}{m_two.group(1).strip()}".strip()
                 sc_str = m_two.group(2).strip()
-                header_hits.append((i, i + 2, f_title, sc_str, ''))
+                is_grp = f_title in _GROUP_TOTAL_HEADER_NAMES
+                header_hits.append((i, i + 2, f_title, sc_str, '', is_grp))
                 i += 2
                 continue
         i += 1
@@ -316,13 +309,13 @@ def _extract_prose_line_criteria(text: str) -> list[dict[str, Any]]:
                 })
                 break
 
-    for h_idx, (st_line, end_line, f_title, sc_str, inline_det) in enumerate(header_hits):
+    for h_idx, (st_line, end_line, f_title, sc_str, inline_det, is_grp) in enumerate(header_hits):
         next_st = header_hits[h_idx + 1][0] if h_idx + 1 < len(header_hits) else min(len(lines), end_line + 18)
         body_lines = [lines[p] for p in range(end_line, next_st) if lines[p]]
         if inline_det:
             body_lines.insert(0, inline_det)
-        # 若两个 `（X 分）` 标题紧挨着且中间无实质规则描述，说明前一个是“服务方案（85分）”这类大类章节头
-        if not body_lines and h_idx + 1 < len(header_hits):
+        # 大类汇总头（如 `资信分\n（44分）` 或 `服务方案（85分）`）仅作 section 分组，不充当叶子评分项
+        if is_grp or (not body_lines and h_idx + 1 < len(header_hits)):
             current_section = f_title
             continue
         out.append({
@@ -354,13 +347,40 @@ def _extract_prose_line_criteria(text: str) -> list[dict[str, Any]]:
         ]
         if not cleaned_seg:
             continue
-        # 若紧邻上一行就是简短标题（如 `价格 \n 10 分`）
-        if len(cleaned_seg[-1]) <= 14 and not any(c in cleaned_seg[-1] for c in ('。', '；', '，', '：')):
+
+        f_title = ''
+        detail_txt = ''
+        # 优先在段落中定位形如 `2.投标人履约` 的明确序号标题行（排除翻页残留在段首的上一项尾部单字 `案` 或规则描述）
+        num_idx: Optional[int] = None
+        for s_i, s_ln in enumerate(cleaned_seg):
+            if (
+                _NUMBERED_FACTOR_START_RE.match(s_ln)
+                and len(s_ln) <= 18
+                and not any(c in s_ln for c in ('。', '；', '，', '：', '得2 分', '得1 分', '不得分'))
+            ):
+                num_idx = s_i
+                break
+
+        if num_idx is not None:
+            title_parts = [cleaned_seg[num_idx]]
+            det_start = num_idx + 1
+            for s_ln in cleaned_seg[num_idx + 1:num_idx + 3]:
+                if (
+                    len(s_ln) <= 8
+                    and not any(c in s_ln for c in ('。', '；', '，', '：', '①', '②', '③', '（1）', '（2）'))
+                    and not s_ln.endswith(('分', '件', '明', '求', '准'))
+                ):
+                    title_parts.append(s_ln)
+                    det_start += 1
+                else:
+                    break
+            f_title = ''.join(title_parts).strip()
+            detail_txt = ' '.join(cleaned_seg[det_start:det_start + 10]).strip()
+        elif len(cleaned_seg[-1]) <= 14 and not any(c in cleaned_seg[-1] for c in ('。', '；', '，', '：')):
             f_title = cleaned_seg[-1]
             detail_txt = ' '.join(cleaned_seg[:-1]) or f_title
         else:
-            # 从段首吸附 1~3 行短标题（如 `2.投标人履约\n能力` 或 `1.需求分析方\n案`）
-            title_parts: list[str] = []
+            title_parts = []
             det_start = 0
             for s_i, s_ln in enumerate(cleaned_seg[:4]):
                 if (
@@ -375,12 +395,24 @@ def _extract_prose_line_criteria(text: str) -> list[dict[str, Any]]:
                     break
             f_title = ''.join(title_parts).strip()
             detail_txt = ' '.join(cleaned_seg[det_start:det_start + 10]).strip()
+
         if len(f_title) >= 2:
             block_items.append({
                 'section': 'PDF综合评分表',
                 'factor': f_title,
                 'score': score_str,
                 'detail': detail_txt or f_title,
+            })
+
+    # 若模式 B 成功抽出评分细则且工作区段外/末尾另列 `价格分（10分）` 等价格项，一并补齐
+    if len(block_items) >= 3 and not any('价格' in str(b.get('factor', '')) or '报价' in str(b.get('factor', '')) for b in block_items):
+        p_hit = extract_prose_price_score(work_text)
+        if p_hit is not None:
+            block_items.append({
+                'section': p_hit['section'],
+                'factor': p_hit['factor'],
+                'score': p_hit['score'],
+                'detail': p_hit['detail'],
             })
 
     return block_items if len(block_items) >= len(out) else out
@@ -436,9 +468,11 @@ def collect_scoring_criteria_items(
             if sh.get('excerpt')
         ]
         eval_ch = checklist.get('eval_chapter')
+        eval_excerpt = ''
         if isinstance(eval_ch, dict) and eval_ch.get('start') is not None and tender_text:
             s_off = max(0, int(eval_ch['start']))
-            excerpts.append(tender_text[s_off:s_off + 15000])
+            eval_excerpt = tender_text[s_off:s_off + 20000]
+            excerpts.append(eval_excerpt)
         elif tender_text:
             excerpts.append(tender_text[:20000])
 
@@ -453,15 +487,37 @@ def collect_scoring_criteria_items(
             })
 
         if len(raw_candidates) < 3:
-            for ex in excerpts:
-                for p_item in _extract_prose_line_criteria(ex):
-                    raw_candidates.append({
+            prose_candidates_fb: list[dict[str, Any]] = []
+            # 若存在完整的评标章节切片，优先单独解析整章文本，避免碎片化的 scoring_hits 跨分包混入第2/第3包条目
+            prose_sources = [eval_excerpt] if eval_excerpt else excerpts
+            extracted_from_eval = False
+            for ex in prose_sources:
+                p_list = _extract_prose_line_criteria(ex)
+                if p_list:
+                    extracted_from_eval = True
+                for p_item in p_list:
+                    prose_candidates_fb.append({
                         'section': p_item['section'],
                         'factor': p_item['factor'],
                         'score_raw': p_item['score'],
                         'detail': p_item['detail'],
                         'source': 'prose_line_extract',
                     })
+            if not extracted_from_eval and eval_excerpt:
+                for ex in excerpts:
+                    if ex == eval_excerpt:
+                        continue
+                    for p_item in _extract_prose_line_criteria(ex):
+                        prose_candidates_fb.append({
+                            'section': p_item['section'],
+                            'factor': p_item['factor'],
+                            'score_raw': p_item['score'],
+                            'detail': p_item['detail'],
+                            'source': 'prose_line_extract',
+                        })
+            if len(prose_candidates_fb) >= 3 and len(pdf_items) < 3:
+                raw_candidates = [c for c in raw_candidates if c.get('source') != 'pdf_scoring_extract']
+            raw_candidates.extend(prose_candidates_fb)
 
     # 清洗、去重、量化 max_score
     criteria: list[dict[str, Any]] = []
@@ -538,13 +594,12 @@ def collect_scoring_criteria_items(
             for idx, it in enumerate(criteria, start=1):
                 it['criterion_id'] = f"crit_{idx}"
 
-    declared_total = _DEC_HUNDRED
-    if tender_text:
-        m_tot = _DECLARED_TOTAL_RE.search(tender_text)
-        if m_tot:
-            cand_tot = _to_dec(m_tot.group(1), _DEC_HUNDRED)
-            if Decimal('50.00') <= cand_tot <= Decimal('1000.00'):
-                declared_total = cand_tot
+    declared_total = detect_declared_scoring_total(tender_text)
+
+    # E47：确定性剔除被大类汇总行重复计入的条目并重排 criterion_id
+    criteria, _dropped_rollups = suppress_parent_rollup_criteria(criteria, declared_total)
+    for idx, it in enumerate(criteria, start=1):
+        it['criterion_id'] = f"crit_{idx}"
 
     items_sum = sum((it['max_score'] for it in criteria), _DEC_ZERO).quantize(_QUANT_001, rounding=ROUND_HALF_UP)
     score_scale_warning: Optional[str] = None

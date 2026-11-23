@@ -5,7 +5,7 @@
     get_llm_client(env=None) -> LLMClient
     build_client_from_user_config(base_url, api_key, model_flash, model_flagship=None, supports_reasoning_effort=False, model_embedding=None, supports_vision=False) -> LLMClient
     encode_image_for_vlm(file_path, max_edge=2048, target_bytes=2*1024*1024) -> dict
-    LLMClient.chat(messages, model_tier='flagship', max_tokens=None) -> LLMResponse
+    LLMClient.chat(messages, model_tier='flagship', max_tokens=None, reasoning_effort=None, temperature=None) -> LLMResponse
     LLMClient.chat_stream(messages, model_tier='flagship', max_tokens=None) -> Iterator[dict]
     LLMClient.embed(texts) -> list[list[float]]
     LLMClient.total_usage() -> dict   # 累计用量
@@ -328,6 +328,21 @@ def _is_thinking_reject(e: Exception) -> bool:
     return has_reject_word
 
 
+def _is_temperature_reject(e: Exception) -> bool:
+    """E47：识别上游网关对 temperature 参数值（如 temperature=0.0）的 400 拒绝。"""
+    msg = str(e or '')
+    if not msg:
+        return False
+    msg_cf = msg.casefold()
+    if 'temperature' not in msg_cf:
+        return False
+    return (
+        any(w in msg_cf for w in _REJECT_SEMANTIC_WORDS_CF)
+        or '1210' in msg_cf
+        or '0.0' in msg_cf
+    )
+
+
 def _is_vision_reject(e: Exception) -> bool:
     """E24 §2.4：精准识别上游网关对多模态视觉输入（image_url）的 400 拒绝。
 
@@ -599,7 +614,7 @@ class LLMClient:
         return cleaned
 
     def chat(self, messages: list, model_tier: str = 'flagship', max_tokens: Optional[int] = None,
-             reasoning_effort: Optional[str] = None) -> LLMResponse:
+             reasoning_effort: Optional[str] = None, temperature: Optional[float] = None) -> LLMResponse:
         """调用模型并返回 LLMResponse（含 token 与成本计量）。
 
         Args:
@@ -608,6 +623,7 @@ class LLMClient:
             max_tokens: 可选生成 token 硬上限（None 时读取 chat_options.max_tokens）。
             reasoning_effort: 可选思考档位覆盖（v2.0.6，'low'|'medium'|'high'）——
                 传入时覆盖 models.yaml chat_options 里的默认值，不传用配置默认。
+            temperature: 可选采样温度覆盖（E47，默认 None 沿用 0.2；传入 0.0 时透传上游并在拒收时自动回退 0.2）。
         """
         model_name = self.models.get(model_tier)
         if not model_name:
@@ -623,7 +639,7 @@ class LLMClient:
             extra_body['reasoning_effort'] = reasoning_effort
         resolved_max_tokens = self._resolve_max_tokens(max_tokens)
 
-        temperature = 0.2
+        effective_temp = float(temperature) if temperature is not None else 0.2
         max_retries = 1
 
         for attempt in range(max_retries + 1):
@@ -632,7 +648,7 @@ class LLMClient:
                     req_kwargs = {
                         'model': model_name,
                         'messages': active_messages,
-                        'temperature': temperature,
+                        'temperature': effective_temp,
                         'extra_body': extra_body,
                     }
                     if resolved_max_tokens is not None:
@@ -650,7 +666,7 @@ class LLMClient:
                     payload = {
                         "model": model_name,
                         "messages": active_messages,
-                        "temperature": temperature,
+                        "temperature": effective_temp,
                         **extra_body
                     }
                     if resolved_max_tokens is not None:
@@ -686,6 +702,10 @@ class LLMClient:
                 elif _is_thinking_reject(e):
                     extra_body = _strip_thinking_params(extra_body)
                     self._mark_effort_unsupported()
+                    if _is_temperature_reject(e):
+                        effective_temp = 0.2
+                elif _is_temperature_reject(e):
+                    effective_temp = 0.2
                 time.sleep(1)
 
         raise RuntimeError("不可达状态")
