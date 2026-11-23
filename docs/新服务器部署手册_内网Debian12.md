@@ -38,8 +38,12 @@ curl -I -m 5 https://mirrors.aliyun.com     # ④ HTTPS 出网通不通
 
 ```bash
 ss -tlnp | grep -E ':(80|8080|8000|5432|15432)\b'   # 8000 与 15432 是否空闲（被占则在 .env 改 APP_PORT / POSTGRES_PORT）
-docker ps -a 2>/dev/null
+docker ps -a --format 'table {{.Names}}\t{{.Ports}}\t{{.Status}}' 2>/dev/null
 ```
+
+同机双开对照核查（与合同审查智能体容器名与端口均已天然错开）：
+- **合同审查智能体**：`contract-review-agent` / `contract-review-postgres` / `contract-review-redis` / `contract-review-nginx`（默认入口 `80`，Postgres `5432`）
+- **智标（BidGuard-Agent）**：`bidguard-app` / `bidguard-postgres` / `bidguard-redis` / `bidguard-nginx`（默认入口 `8000`，Postgres `15432`）
 
 ### 0.4 Docker 现状
 
@@ -50,6 +54,8 @@ docker --version && docker compose version   # 都有输出则跳过第一章第
 ---
 
 ## 一、裸机初始化（全新 Debian 12 必做，约 10 分钟）
+
+> **前置网络条件说明**：本章第 3~5 步依赖机器在初始化阶段临时连通阿里云源或内网 APT 源。**若目标服务器彻底断网（无法访问任何外部/内网 APT 源），请先由运维预装好 Docker Engine >= 20.10 与 `docker-compose-plugin`，或直接从 ESXi 已有 Docker 的模板虚机克隆（见第五章 5.2）**；本离线部署包仅含应用容器镜像，不含 OS 层 `.deb` 安装包。
 
 ```bash
 # 1.【可选】修改 root 密码
@@ -140,6 +146,8 @@ vim .env
 # ── 1. 内网模型网关通道（对应 config/models.yaml 中的 prod）──
 MODEL_ENV=prod
 PRIVATE_API_KEY=<公司内网网关Key>
+# 内网模型硬锁：默认 0 不改变外网/私有配置行为；确有“标书数据绝不出内网”硬要求时改为 1
+STRICT_INNER_MODEL_ONLY=0
 
 # ── 2. 生产安全强制项（配合 docker-compose.prod.yml 生效）──
 AUTH_SECRET=<openssl rand -hex 32 生成的随机串>

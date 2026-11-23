@@ -34,6 +34,7 @@ services:
       - BIDGUARD_OCR_THREADS=${BIDGUARD_OCR_THREADS:-4}
       - SEED_DEMO_DATA=${SEED_DEMO_DATA:-1}
       - SHOW_DEMO_LOGIN=${SHOW_DEMO_LOGIN:-1}
+      - STRICT_INNER_MODEL_ONLY=${STRICT_INNER_MODEL_ONLY:-0}
       - TZ=${TZ:-Asia/Shanghai}
     volumes:
       - app-data:/app/data

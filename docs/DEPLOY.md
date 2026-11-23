@@ -101,7 +101,7 @@ vim .env
 
 ### 3.3 公司生产环境 `.env` 必改安全清单
 
-打开 `.env`，上线到公司内网或公网服务器时**至少确认以下 9 项**：
+打开 `.env`，上线到公司内网或公网服务器时**至少确认以下核心配置项**：
 
 | 变量名 | 生产推荐值 | 说明与避坑警告 |
 |---|---|---|
@@ -115,8 +115,11 @@ vim .env
 | `ENABLE_API_DOCS` | `0` | 关闭 `/docs`、`/redoc` 与 `/openapi.json`，防止接口信息枚举 |
 | `MODEL_ENV` | `prod` | 对应 `config/models.yaml` 内网网关地址（按公司实际地址调整 `config/models.yaml`）；如用各人前端自填 Key，可留默认并在网页端配 |
 | `PRIVATE_API_KEY` | 内网模型密钥 | 与 `MODEL_ENV=prod` 配套使用（也可在网页「私有模型服务配置」按用户单独加密绑定） |
+| `STRICT_INNER_MODEL_ONLY` | `0`（硬隔离需求时置 `1`） | 内网防外泄硬锁：`0` 不改变默认行为；确有“标书数据绝不出内网”要求时置 `1`，网关层拦截公网端点并拒绝 `/model-config` 保存公网地址 |
 | `CORS_ORIGINS` | `http://服务器IP:8000` | 若绑定域名则改为 `https://bidguard.company.com`，多个逗号分隔 |
+| `BIDGUARD_F1_CONCURRENCY` | `8` | F1 招标红线逐条提取线程池并发度（默认 `8`，最高建议 `16`） |
 | `BIDGUARD_F4_CONCURRENCY` | `4`（内网限流可调 `2`） | F4 阶段 B 线程池并发度（默认 `4`；置 `1` 退回纯串行） |
+| `BIDGUARD_OCR_THREADS` | `4` | RapidOCR 单实例 ONNX 线程上限（默认 `4`，防多核宿主机 CPU 打满） |
 
 保存 `.env` 后启动四容器：
 ```bash
@@ -136,7 +139,9 @@ docker compose ps
 
 ## 4. 场景三：公司内网隔离/无外网 Linux 服务器离线迁移
 
-如果公司内网服务器**完全断外网**（无法执行 `npm install`、`pip install` 或拉取 `python:3.12-slim` / `postgres` 镜像），采用**“联网打包机预先 build + `docker save/load` 迁移”**方案：
+如果公司内网服务器**完全断外网**（无法执行 `npm install`、`pip install` 或拉取 `python:3.12-slim` / `postgres` 镜像），采用**“联网打包机预先 build + `docker save/load` 迁移”**方案。
+
+> **一键离线交付包快捷入口**：若已拿到离线发行包 `bidguard-agent-deploy-1.0.0.tar.gz`，内含 4 个容器离线镜像与 `install.sh`（支持 `--port <端口>` / `--prod`）、`ctl.sh`、`uninstall.sh` 一键脚本，解压后直接 `./install.sh` 即可完成导入、初始化与探针验收；Debian 12 内网完整实操详见 [新服务器部署手册_内网Debian12.md](./新服务器部署手册_内网Debian12.md)。
 
 ### 第一步：在有网 Linux 构建机（同 CPU 架构，通常 x86_64/amd64）打包
 

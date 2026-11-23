@@ -563,4 +563,6 @@ def test_nginx_lazy_routes_and_prod_compose_contracts():
     assert any('AUTH_SECRET=${AUTH_SECRET:?' in line for line in app_env_lines)
     assert any('ADMIN_INITIAL_PASSWORD=${ADMIN_INITIAL_PASSWORD:?' in line for line in app_env_lines)
     assert any('POSTGRES_PASSWORD:?' in line for line in app_env_lines)
+    assert 'SEED_DEMO_DATA=${SEED_DEMO_DATA:-0}' in app_env_lines
+    assert 'STRICT_INNER_MODEL_ONLY=${STRICT_INNER_MODEL_ONLY:-0}' in app_env_lines
     assert 'POSTGRES_PASSWORD' in prod_compose['services']['postgres']['environment']
