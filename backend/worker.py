@@ -51,6 +51,7 @@ from core.llm_gateway import (
 from core.parser import parse_document
 from core.price_extractor import run_price_check
 from core.qualification_scanner import (
+    extract_tender_buyer_and_sme_policy,
     parse_cn_date,
     resolve_effective_social_requirement,
     scan_blind_bid_compliance,
@@ -253,8 +254,10 @@ def _enrich_detail_with_page_meta(
 
 
 def resolve_f3_suggestion(f3_item: dict[str, Any]) -> str:
-    """E27 §2.1.2：按 F3 发现的 code 给出针对性整改建议，避免一刀切固定文案。"""
+    """E27 §2.1.2 + E48：按 F3 发现的 code 给出针对性整改建议，避免一刀切固定文案。"""
     code_str = str(f3_item.get('code') or '').strip()
+    if code_str == 'DECLARATION_ENTITY_MISMATCH':
+        return '请核对并修正《中小企业声明函》或《投标函》中“参加___单位的___项目”的采购单位名称，确保填写本项目真实采购人全称（严禁填成投标人自身名称或其他单位）'
     if code_str == 'SOCIAL_MONTH_MISSING':
         return '请按本项目开标日期前的社保窗口期要求，补齐对应月份的单位社保缴纳证明或税务完税凭证扫描件'
     if code_str in ('CERT_EXPIRED', 'CERT_EXPIRING'):
@@ -267,7 +270,7 @@ def resolve_f3_suggestion(f3_item: dict[str, Any]) -> str:
 
 
 def resolve_f4_category_and_suggestion(f4_item: dict[str, Any]) -> tuple[str, str]:
-    """E5 ⑤ & ⑥ + E27 §2.3.2：按 f4_item 的 clause_role、mark 或 clause_no 前缀动态生成 category 与 suggestion。"""
+    """E5 ⑤ & ⑥ + E27 §2.3.2 + E48：按 f4_item 的 code、scope、clause_role、mark 动态生成 category 与 suggestion。"""
     if f4_item.get('clause_role') == 'submission_rule':
         return (
             '封标递交与形式自检提醒',
@@ -288,15 +291,26 @@ def resolve_f4_category_and_suggestion(f4_item: dict[str, Any]) -> tuple[str, st
         cat_label = '★/▲条款响应核验'
         sym_label = '★或▲'
 
-    if code_str == 'CONTRADICTION' and f4_item.get('scope') == 'bid_internal':
-        category = '前后承诺矛盾检测'
-    elif code_str == 'CONTRADICTION' and not combined_prefix:
-        category = '前后承诺矛盾检测'
-    else:
-        category = cat_label
+    if code_str == 'NEED_MANUAL':
+        return (
+            '附条件条款适用性复核',
+            '请结合本项目采购需求清单核实是否触发该条款前提条件（如是否属于政府强制采购节能品目等）；若确不涉及则保持“（无）/不适用”即可，若涉及请补齐有效认证证书',
+        )
+
+    if code_str == 'CONTRADICTION' and (f4_item.get('scope') == 'bid_internal' or not combined_prefix):
+        return (
+            '前后承诺矛盾检测',
+            '请核对并统一投标书前后章节、进度排期表与招标交付期对该项参数的承诺表述，消除自相矛盾',
+        )
+
+    if code_str in ('NEGATIVE_DEVIATION', 'CONTRADICTION'):
+        return (
+            cat_label,
+            f"请在投标书中修正对该 {sym_label} 条款的负偏离参数，并补齐明确正面响应与证明材料",
+        )
 
     suggestion = f"请在投标书中补齐对该 {sym_label} 条款的明确正面响应与证明材料，并统一前后章节承诺参数"
-    return category, suggestion
+    return cat_label, suggestion
 
 
 def resolve_effective_llm_client(session: Session, user_id: Optional[int] = None) -> tuple[Any, str]:
@@ -808,6 +822,8 @@ class BidTaskWorker:
             # E23 §2.1.2：优先级为 任务手填 > 标书原文自动提取 > 正则未命中时 AI 局部窗兜底 > 规则页默认日期 > DEFAULT_FALLBACK_OPEN_DATE
             # 同时写入 open_date_source / open_date_quote 显式来源可观测性，并在手填与标书原文不一致时追加 OPEN_DATE_MISMATCH 预警
             tender_parsed = parse_document(str(tender_abs))
+            if not buyer_name and tender_parsed.text:
+                buyer_name = extract_tender_buyer_and_sme_policy(tender_parsed.text).get('buyer_name') or ''
             blind_bid_info = f1_res.get('blind_bid_info') if isinstance(f1_res, dict) else None
             if not isinstance(blind_bid_info, dict):
                 blind_bid_info = extract_blind_bid_requirements(
@@ -1005,6 +1021,7 @@ class BidTaskWorker:
                     target_buyer=buyer_name,
                     client=client,
                     social_min_count=social_min_count,
+                    tender_text=tender_parsed.text,
                 )
                 or []
             )
@@ -1067,22 +1084,37 @@ class BidTaskWorker:
                     )
                 )
 
-            # (b) F3 证照效期与串名穿帮发现（E15 §2.1：复用统一页码上下文写入 page 与双轨页码详情）
+            # (b) F3 证照效期与串名穿帮发现（E15 §2.1 + E48 声明函实体核对）
             for f3_item in f3_findings:
+                f3_code = str(f3_item.get('code') or 'QUAL_ERROR')
                 f3_offset = f3_item.get('offset')
                 f3_phys_page, f3_footer_page, f3_is_docx = _resolve_unified_page(f3_offset, bid_page_ctx)
                 f3_detail = _enrich_detail_with_page_meta(f3_item, f3_phys_page, f3_footer_page, f3_is_docx)
+                f3_quote_raw = str(f3_item.get('quote') or '')
+                f3_bid_verified = bool(f3_quote_raw and verify_quote(f3_quote_raw, bid_parsed.text))
+                f3_category = '声明函与主体资格核验' if f3_code == 'DECLARATION_ENTITY_MISMATCH' else '证照效期与串名扫描'
+                f3_clause_no = '中小企业声明函 / 投标函' if f3_code == 'DECLARATION_ENTITY_MISMATCH' else '资格证明文件'
+                f3_tender_q = str(f3_item.get('tender_quote') or '').strip()
+                if f3_code == 'DECLARATION_ENTITY_MISMATCH' and f3_tender_q and verify_quote(f3_tender_q, tender_parsed.text):
+                    f3_left_q = f3_tender_q
+                    f3_right_q = f3_quote_raw
+                    f3_q_verified = bool(f3_bid_verified)
+                else:
+                    f3_left_q = f3_quote_raw
+                    f3_right_q = ''
+                    f3_q_verified = bool(f3_code == 'DECLARATION_ENTITY_MISMATCH' and f3_bid_verified)
                 new_findings.append(
                     BidFinding(
                         task_id=task.id,
                         source_module='F3',
-                        code=str(f3_item.get('code') or 'QUAL_ERROR'),
+                        code=f3_code,
                         severity=str(f3_item.get('severity') or 'error'),
-                        category='证照效期与串名扫描',
-                        clause_no='资格证明文件',
-                        quote=str(f3_item.get('quote') or ''),
+                        category=f3_category,
+                        clause_no=f3_clause_no,
+                        quote=f3_left_q,
+                        bid_quote=f3_right_q,
                         quote_offset=f3_offset,
-                        quote_verified=False,
+                        quote_verified=f3_q_verified,
                         page=f3_phys_page,
                         message=str(f3_item.get('message') or ''),
                         suggestion=resolve_f3_suggestion(f3_item),
@@ -1146,11 +1178,19 @@ class BidTaskWorker:
                     )
                 )
 
-            # (c) F4 条款响应核验、缺佐证与标书前后矛盾发现（E5：按条目符号动态生成 category 与 suggestion）
+            # (c) F4 条款响应核验、缺佐证与标书前后矛盾发现（E5 + E48 偏离拆码与附条件降级）
             for f4_item in f4_res.get('findings') or []:
                 code_str = str(f4_item.get('code') or 'MISSING_RESPONSE')
+                if code_str == 'CONTRADICTION' and f4_item.get('scope') == 'tender_vs_bid':
+                    code_str = 'NEGATIVE_DEVIATION'
                 sev_str = str(f4_item.get('severity') or 'error')
-                dyn_category, dyn_suggestion = resolve_f4_category_and_suggestion(f4_item)
+                norm_item = dict(f4_item)
+                norm_item['code'] = code_str
+                dyn_category, dyn_suggestion = resolve_f4_category_and_suggestion(norm_item)
+                f4_consequence = str(
+                    norm_item.get('consequence')
+                    or ('none' if sev_str == 'info' else ('veto' if sev_str == 'error' else 'deduction'))
+                )
                 new_findings.append(
                     BidFinding(
                         task_id=task.id,
@@ -1166,8 +1206,8 @@ class BidTaskWorker:
                         page=f4_item.get('bid_page') if f4_item.get('bid_page') is not None else f4_item.get('tender_page'),
                         message=str(f4_item.get('message') or ''),
                         suggestion=dyn_suggestion,
-                        consequence='none' if sev_str == 'info' else ('veto' if sev_str == 'error' else 'deduction'),
-                        detail_json=f4_item,
+                        consequence=f4_consequence,
+                        detail_json=norm_item,
                     )
                 )
 

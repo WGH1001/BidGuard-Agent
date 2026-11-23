@@ -72,11 +72,15 @@ function moduleLabel(mod: string): string {
   return map[mod] || mod
 }
 
-function codeLabel(code: string): string {
+function codeLabel(code: string, item?: BidFindingOut): string {
+  if (code === 'CONTRADICTION' && item?.detail_json?.scope === 'tender_vs_bid') {
+    return '实质性负偏离'
+  }
   const map: Record<string, string> = {
     CONTRADICTION: '前后承诺矛盾',
     MISSING_RESPONSE: '★条款漏应答',
     NEGATIVE_DEVIATION: '实质性负偏离',
+    DECLARATION_ENTITY_MISMATCH: '声明函单位错填',
     NEED_MANUAL: '待人工复核',
     PRICE_MISMATCH: '报价算术异常',
     PRICE_SUM_MISMATCH: '分项合计不符',
@@ -93,6 +97,31 @@ function codeLabel(code: string): string {
     RADAR_EXCLUSIVE_PARAM: '疑似排他性参数',
   }
   return map[code] || code
+}
+
+function dualQuoteLabels(item: BidFindingOut): { left: string; right: string } {
+  if (item.code === 'DECLARATION_ENTITY_MISMATCH') {
+    return {
+      left: '招标采购人 / 政策依据摘录',
+      right: '我方声明函错填原文摘录',
+    }
+  }
+  if (item.code === 'CONTRADICTION' && item.detail_json?.scope === 'bid_internal') {
+    if (item.detail_json?.has_tender_delivery_quote) {
+      return {
+        left: '招标交付期要求摘录',
+        right: '我方排期表冲突摘录',
+      }
+    }
+    return {
+      left: '我方标书前文基准摘录',
+      right: '我方标书后文冲突摘录',
+    }
+  }
+  return {
+    left: '招标文件要求摘录',
+    right: '我方投标书响应摘录',
+  }
 }
 
 function isDocxEstimatedPage(item: BidFindingOut): boolean {
@@ -210,7 +239,7 @@ async function submitFeedback(item: BidFindingOut, fb: FeedbackType): Promise<vo
             {{ item.severity === 'error' ? '废标红线' : item.severity === 'warning' ? '扣分预警' : '合规提示' }}
           </span>
           <span class="mod-badge">{{ moduleLabel(item.source_module) }}</span>
-          <span class="code-badge">{{ codeLabel(item.code) }}</span>
+          <span class="code-badge">{{ codeLabel(item.code, item) }}</span>
           <span v-if="item.clause_no" class="clause-chip">条款：{{ item.clause_no }}</span>
           <span class="sev-pill" :class="consequenceMeta(item.consequence).cls">
             {{ consequenceMeta(item.consequence).text }}
@@ -231,11 +260,11 @@ async function submitFeedback(item: BidFindingOut, fb: FeedbackType): Promise<vo
 
         <div v-if="item.quote && item.bid_quote" class="dual-quote-grid">
           <div class="dq-box tender-side">
-            <div class="dq-label">招标文件要求 / 前文基准摘录</div>
+            <div class="dq-label">{{ dualQuoteLabels(item).left }}</div>
             <div class="dq-text">“{{ item.quote }}”</div>
           </div>
           <div class="dq-box bid-side">
-            <div class="dq-label">我方投标书响应 / 后文冲突摘录</div>
+            <div class="dq-label">{{ dualQuoteLabels(item).right }}</div>
             <div class="dq-text">“{{ item.bid_quote }}”</div>
           </div>
         </div>

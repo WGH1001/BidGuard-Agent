@@ -99,10 +99,11 @@ _RESPONSE_CHECK_PROMPT = """你是招投标合规审查专家。下面给出招�
 {bid_window}
 
 判定规则：
-1. status 只能取以下三个值之一：
+1. status 只能取以下四个值之一：
    - "RESPONSE_OK"：投标窗口对该条要求作出了正面响应且无参数冲突/负偏离；
    - "MISSING_RESPONSE"：投标窗口完全未提及该条要求的内容（漏应答）；
-   - "CONTRADICTION"：投标响应参数与招标要求冲突/负偏离（如招标要求质保3年，投标写质保2年；或要求并发≥5000，投标写3000）；
+   - "NEGATIVE_DEVIATION"：投标响应参数与招标要求实质冲突/负偏离（如招标要求质保3年，投标写质保2年；或要求并发≥5000，投标写3000）；
+   - "NEED_MANUAL"：招标条款为“如采购的产品属于强制采购的/如为进口产品/如为联合体”等附前提条件条款，且投标文件明确声明“（无）/不适用/不涉及”，需人工核实本项目标的是否触发该前提；
 2. tender_quote：从【招标要求原文窗口】中逐字抄录的核心要求原句（严禁改写）；
 3. bid_quote：从【投标响应原文窗口】中逐字抄录的对应响应原句（若为 MISSING_RESPONSE 则填 ""，严禁改写或编造）；
 4. reason：30 字以内的判定理由。
@@ -750,13 +751,304 @@ def _extract_total_price_mentions(text: str) -> list[dict]:
     return mentions
 
 
+_CONDITIONAL_REQ_RE = re.compile(
+    r'(?:^|[、，。；\s])(?:[一二三四五六七八九十\d]+[、.．]\s*)?'
+    r'(?:如|若|当|倘若)(?:采购的?(?:产品|货物|服务|标的)|本项目|投标人|所投产品|供应商)?'
+    r'[^，。；\n]{0,25}?(?:属于|涉及|采用|为|包含|存在)'
+    r'[^，。；\n]{0,30}?(?:强制采购|优先采购|进口产品|联合体|分包|分支机构|监狱|戒毒|残疾人|节能产品|环境标志)'
+)
+
+_NOT_APPLICABLE_BID_LINE_RE = re.compile(
+    r'(?:[（(]\s*(?:无|不适用|不涉及|未涉及|无此项)\s*[）)]|[：:]\s*(?:无|不适用|不涉及)\s*$)'
+)
+
+_TENDER_DELIVERY_RE = re.compile(
+    r'(?:交付|交货|完工|完成|合同履行)(?:时间|期限|期)?\s*[：:]\s*'
+    r'([^\n。]{2,60}?(?:[。\n]|$))'
+)
+
+_DELIVERY_SPAN_RE = re.compile(
+    r'(?:自?合同签订(?:生效)?(?:之日起|后)?\s*)?'
+    r'(\d{1,4}|[零一二三四五六七八九十两]{1,3})\s*'
+    r'(个?\s*月|日|天|个?\s*日历日|个?\s*自然日|个?\s*工作日)内?'
+)
+
+_SCHEDULE_T_PLUS_RE = re.compile(
+    r'(?<![A-Za-z0-9])T\s*\+\s*(\d{1,4})'
+    r'(?:\s*(?:日|天|个?\s*日历日|个?\s*自然日|个?\s*工作日))?(?:\s*内)?'
+    r'(?![A-Za-z0-9:]|\s*(?:分钟|分|小时|h|H|min|秒)|\s*日?\s*\d{1,2}\s*[:：]\s*\d{2})'
+)
+
+_SCHEDULE_EXCLUDE_FIN_RE = re.compile(r'(?:清算|结算|分账|商户资金|资金到账|银行监管户|到账)')
+
+
+def _conditional_topic_keywords(req_text: str) -> tuple[str, ...]:
+    t = req_text or ''
+    if any(k in t for k in ('强制采购', '优先采购', '节能', '环境标志', '认证证书')):
+        return ('节能', '环境标志', '强制采购', '认证', '证明材料')
+    if '进口' in t:
+        return ('进口',)
+    if '联合体' in t:
+        return ('联合体',)
+    if '分包' in t:
+        return ('分包',)
+    if any(k in t for k in ('监狱', '戒毒')):
+        return ('监狱', '戒毒')
+    if '残疾人' in t:
+        return ('残疾人',)
+    return ('证明材料', '声明函', '不适用')
+
+
+def _find_conditional_not_applicable_line(req_text: str, bid_quote: str, bid_window: str) -> str:
+    """E48 判断是否属于“附条件生效招标条款 + 投标书明确声明（无）/不适用”，命中则返回对应投标声明行。"""
+    if not _CONDITIONAL_REQ_RE.search(req_text or ''):
+        return ''
+    bq = (bid_quote or '').strip()
+    if bq and _NOT_APPLICABLE_BID_LINE_RE.search(bq):
+        return bq
+    topics = _conditional_topic_keywords(req_text)
+    for ln in (bid_window or '').splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if any(tp in s for tp in topics) and _NOT_APPLICABLE_BID_LINE_RE.search(s):
+            return s
+    return ''
+
+
+def _is_conditional_not_applicable(req_text: str, bid_quote: str, bid_window: str) -> bool:
+    return bool(_find_conditional_not_applicable_line(req_text, bid_quote, bid_window))
+
+
+def _extract_tender_delivery_days(tender_text: str) -> Optional[dict[str, Any]]:
+    """0-Token 提取招标文件明确规定的交付/完工/履行上限天数（如“3个月内”->90天）。"""
+    if not tender_text:
+        return None
+    for m in _TENDER_DELIVERY_RE.finditer(tender_text):
+        body = m.group(1)
+        dm = _DELIVERY_SPAN_RE.search(body)
+        if not dm:
+            continue
+        val = _cn_to_int(dm.group(1))
+        if val is None or val <= 0:
+            continue
+        unit = dm.group(2).replace(' ', '')
+        days = val * 30 if '月' in unit else val
+        if not (5 <= days <= 1095):
+            continue
+        raw_q = tender_text[m.start():m.end()].strip()
+        if not verify_quote(raw_q, tender_text):
+            raw_q = body.strip()
+        return {
+            'max_days': days,
+            'display': f"{val}{unit}（按 T+{days} 天折算）" if '月' in unit else f"T+{days} 天",
+            'quote': raw_q if verify_quote(raw_q, tender_text) else '',
+            'start': m.start(),
+            'end': m.end(),
+        }
+    return None
+
+
+def _is_valid_t_plus_match(text: str, m: re.Match[str], spans_excluded: Optional[list[dict[str, int]]] = None) -> bool:
+    pos = m.start()
+    if _is_toc_region(text, pos) or _is_in_media_ocr_or_historical_contract(text, pos, spans_excluded):
+        return False
+    pre = text[max(0, pos - 12):pos].upper()
+    if re.search(r'(?:GMT|UTC)\s*$', pre):
+        return False
+    ctx = text[max(0, pos - 35):min(len(text), m.end() + 35)]
+    if _SCHEDULE_EXCLUDE_FIN_RE.search(ctx):
+        return False
+    if re.search(r'\d{1,2}\s*[:：]\s*\d{2}', ctx):
+        return False
+    return True
+
+
+def _check_schedule_t_plus_contradictions(
+    bid_text: str,
+    tender_text: str = '',
+    bid_ctx: Optional[dict[str, Any]] = None,
+    tender_ctx: Optional[dict[str, Any]] = None,
+    bid_media_ocr_spans: Optional[list[dict[str, int]]] = None,
+) -> list[dict]:
+    """E48 进度/里程碑表 T+n 数字横向一致性核查 + 与招标交付期（如 3 个月 -> T+90）跨书交叉比对。"""
+    if not bid_text:
+        return []
+
+    raw_nodes: list[dict[str, Any]] = []
+    for m in _SCHEDULE_T_PLUS_RE.finditer(bid_text):
+        if not _is_valid_t_plus_match(bid_text, m, bid_media_ocr_spans):
+            continue
+        days = int(m.group(1))
+        if not (1 <= days <= 1095):
+            continue
+        # 检查是否处于区间表达 T+a—T+b 中（同一小片段内是合理区间起止，不当作横向冲突）
+        line_lo = bid_text.rfind('\n', 0, m.start()) + 1
+        line_hi = bid_text.find('\n', m.end())
+        if line_hi < 0:
+            line_hi = len(bid_text)
+        line_str = bid_text[line_lo:line_hi].strip()
+        raw_nodes.append({
+            'days': days,
+            'token': m.group(0).strip(),
+            'start': m.start(),
+            'end': m.end(),
+            'line_lo': line_lo,
+            'line_hi': line_hi,
+            'line_str': line_str,
+        })
+
+    if not raw_nodes:
+        return []
+
+    tender_delivery = _extract_tender_delivery_days(tender_text) if tender_text else None
+    b_ctx = bid_ctx or {'kind': 'none', 'pdf_spans': [], 'docx_spans': []}
+    t_ctx = tender_ctx or {'kind': 'none', 'pdf_spans': [], 'docx_spans': []}
+
+    findings: list[dict] = []
+    covered_offsets: list[int] = []
+
+    # 1. 同里程碑行横向相邻 T+n 冲突检查（仅限同一行无区间符或“里程碑描述句 + 独立时间列单元格”配对）
+    _BARE_TIME_CELL_RE = re.compile(
+        r'^(?:计划起止时间[：:]?\s*)?T\s*\+\s*\d+(?:\s*(?:[—\-–~至到]\s*T\s*\+\s*\d+))?'
+        r'\s*(?:日|天|个?\s*日历日|个?\s*自然日|个?\s*工作日)?(?:\s*内)?[。；]?$'
+    )
+    for idx_n in range(len(raw_nodes) - 1):
+        cur = raw_nodes[idx_n]
+        nxt = raw_nodes[idx_n + 1]
+        if nxt['start'] - cur['end'] > 60:
+            continue
+        between = bid_text[cur['end']:nxt['start']]
+        if re.search(r'[—\-–~至到]', between) and '\n' not in between:
+            continue
+        if cur['days'] == nxt['days']:
+            continue
+        same_line = (cur['line_lo'] == nxt['line_lo'])
+        if not same_line:
+            # 跨行时必须是“带句义描述 cell + 紧随的纯时间列 cell”，绝不把两个独立里程碑段落（如 T+5—T+5 与 设备到货...T+10—T+15）误配对
+            if not _BARE_TIME_CELL_RE.match(nxt['line_str']):
+                continue
+            if _BARE_TIME_CELL_RE.match(cur['line_str']):
+                continue
+        pair_slice = bid_text[cur['line_lo']:nxt['line_hi']].strip()
+        if not any(k in pair_slice for k in ('验收', '终验', '初验', '交付', '上线', '完成', '调试', '部署', '实施')):
+            continue
+        mid_lines = [ln.strip() for ln in between.splitlines() if ln.strip()]
+        if any(re.fullmatch(r'\d{1,2}', ln) for ln in mid_lines):
+            continue
+
+        max_node = cur if cur['days'] > nxt['days'] else nxt
+        min_node = nxt if cur['days'] > nxt['days'] else cur
+        if any(abs(max_node['start'] - co) < 120 for co in covered_offsets):
+            continue
+        covered_offsets.append(max_node['start'])
+
+        b_q = pair_slice if verify_quote(pair_slice, bid_text) else max_node['line_str']
+        if not verify_quote(b_q, bid_text):
+            b_q = max_node['token']
+        b_verified = bool(b_q and verify_quote(b_q, bid_text))
+
+        exceeds_tender = bool(tender_delivery and max_node['days'] > tender_delivery['max_days'])
+        if exceeds_tender and tender_delivery and tender_delivery.get('quote'):
+            t_q = tender_delivery['quote']
+            t_verified = verify_quote(t_q, tender_text)
+            t_p, t_fp, t_dx = _resolve_unified_page(tender_delivery['start'], t_ctx)
+            has_tender_q = True
+            msg = (
+                f"排期里程碑矛盾且超招标交付期：投标进度表同一里程碑行出现 "
+                f"{max_node['token']}（{max_node['days']}天）与 {min_node['token']}（{min_node['days']}天）横向不一致，"
+                f"且 {max_node['token']} 超出招标文件要求的{tender_delivery['display']}"
+            )
+        else:
+            t_q = min_node['line_str'] if verify_quote(min_node['line_str'], bid_text) else min_node['token']
+            t_verified = verify_quote(t_q, bid_text)
+            t_p, t_fp, t_dx = _resolve_unified_page(min_node['start'], b_ctx)
+            has_tender_q = False
+            msg = (
+                f"进度计划表横向时间矛盾：同一里程碑条目描述为 {max_node['token']}（{max_node['days']}天），"
+                f"同行时间列却标注为 {min_node['token']}（{min_node['days']}天）"
+            )
+
+        p2, fp2, dx2 = _resolve_unified_page(max_node['start'], b_ctx)
+        findings.append({
+            'code': 'CONTRADICTION',
+            'severity': 'error',
+            'scope': 'bid_internal',
+            'param': 'schedule_t_plus',
+            'has_tender_delivery_quote': has_tender_q,
+            'message': msg,
+            'tender_quote': t_q if t_verified else '',
+            'bid_quote': b_q if b_verified else '',
+            'quote_verified': bool(t_verified and b_verified),
+            'tender_start': tender_delivery['start'] if has_tender_q and tender_delivery else min_node['start'],
+            'tender_end': tender_delivery['end'] if has_tender_q and tender_delivery else min_node['end'],
+            'tender_page': t_p,
+            'tender_footer_page': t_fp,
+            'tender_is_docx': t_dx,
+            'bid_start': max_node['start'],
+            'bid_end': max_node['end'],
+            'bid_page': p2,
+            'bid_footer_page': fp2,
+            'bid_is_docx': dx2,
+            'footer_page': fp2 if p2 is not None else t_fp,
+            'is_docx_page': dx2 if p2 is not None else t_dx,
+        })
+
+    # 2. 纯跨书交付期上限超期检查（仅当招标明示交付期且未被上述同行矛盾覆盖时触发）
+    if tender_delivery and tender_delivery.get('quote'):
+        limit_days = int(tender_delivery['max_days'])
+        for node in raw_nodes:
+            if node['days'] <= limit_days:
+                continue
+            if any(abs(node['start'] - co) < 120 for co in covered_offsets):
+                continue
+            covered_offsets.append(node['start'])
+            b_q = node['line_str'] if verify_quote(node['line_str'], bid_text) else node['token']
+            t_q = tender_delivery['quote']
+            b_ok = bool(b_q and verify_quote(b_q, bid_text))
+            t_ok = bool(t_q and verify_quote(t_q, tender_text))
+            p2, fp2, dx2 = _resolve_unified_page(node['start'], b_ctx)
+            tp, tfp, tdx = _resolve_unified_page(tender_delivery['start'], t_ctx)
+            findings.append({
+                'code': 'CONTRADICTION',
+                'severity': 'error',
+                'scope': 'bid_internal',
+                'param': 'schedule_t_plus',
+                'has_tender_delivery_quote': True,
+                'message': (
+                    f"投标实施排期超出招标交付期限：招标要求{tender_delivery['display']}，"
+                    f"投标书排期出现 {node['token']}（{node['days']}天 > {limit_days}天）"
+                ),
+                'tender_quote': t_q if t_ok else '',
+                'bid_quote': b_q if b_ok else '',
+                'quote_verified': bool(t_ok and b_ok),
+                'tender_start': tender_delivery['start'],
+                'tender_end': tender_delivery['end'],
+                'tender_page': tp,
+                'tender_footer_page': tfp,
+                'tender_is_docx': tdx,
+                'bid_start': node['start'],
+                'bid_end': node['end'],
+                'bid_page': p2,
+                'bid_footer_page': fp2,
+                'bid_is_docx': dx2,
+                'footer_page': fp2 if p2 is not None else tfp,
+                'is_docx_page': dx2 if p2 is not None else tdx,
+            })
+
+    return findings
+
+
 def check_bid_self_contradictions(
     bid_text: str,
     bid_path: Optional[str | Path] = None,
     client=None,
     bid_media_ocr_spans: Optional[list[dict[str, int]]] = None,
+    *,
+    tender_text: str = '',
+    tender_path: Optional[str | Path] = None,
 ) -> list[dict]:
-    """扫描投标书内部前后承诺矛盾（质保期、总报价、响应时间、质保金比例 + LLM 语义冲突）。"""
+    """扫描投标书内部前后承诺矛盾（质保期、总报价、响应时间、质保金比例、E48 进度 T+n 交叉比对 + LLM 语义冲突）。"""
     findings: list[dict] = []
     if not bid_text or not bid_text.strip():
         return findings
@@ -863,6 +1155,16 @@ def check_bid_self_contradictions(
                         'footer_page': fp2 if p2 is not None else fp1,
                         'is_docx_page': is_dx2 if p2 is not None else is_dx1,
                     })
+
+    findings.extend(
+        _check_schedule_t_plus_contradictions(
+            bid_text=bid_text,
+            tender_text=tender_text,
+            bid_ctx=bid_ctx,
+            tender_ctx=_build_unified_page_context(tender_path) if tender_path else None,
+            bid_media_ocr_spans=bid_media_ocr_spans,
+        )
+    )
 
     return findings
 
@@ -996,7 +1298,7 @@ def _evaluate_single_llm_req(
         return idx, rec_fb, f_fb
 
     status = (parsed or {}).get('status', 'RESPONSE_OK')
-    if status not in ('RESPONSE_OK', 'MISSING_RESPONSE', 'CONTRADICTION'):
+    if status not in ('RESPONSE_OK', 'MISSING_RESPONSE', 'CONTRADICTION', 'NEGATIVE_DEVIATION', 'NEED_MANUAL'):
         status = 'RESPONSE_OK'
 
     llm_t_quote = str((parsed or {}).get('tender_quote', '')).strip()
@@ -1015,6 +1317,23 @@ def _evaluate_single_llm_req(
     else:
         b_ok = bool(llm_b_quote) and verify_quote(llm_b_quote, bid_text)
         final_b_quote = llm_b_quote if b_ok else ''
+        if status == 'NEED_MANUAL' and not final_b_quote and default_bid_quote and verify_quote(default_bid_quote, bid_text):
+            final_b_quote = default_bid_quote
+            b_ok = True
+
+    na_line_llm = _find_conditional_not_applicable_line(
+        expanded_req_text,
+        final_b_quote or default_bid_quote,
+        bid_window,
+    )
+    if na_line_llm and (status != 'RESPONSE_OK' or (bid_text and tender_text and bid_text != tender_text)):
+        status = 'NEED_MANUAL'
+        if verify_quote(na_line_llm, bid_text):
+            final_b_quote = na_line_llm
+            b_ok = True
+        elif not final_b_quote and default_bid_quote and verify_quote(default_bid_quote, bid_text):
+            final_b_quote = default_bid_quote
+            b_ok = True
 
     quote_verified = (t_ok and b_ok)
     if status == 'MISSING_RESPONSE':
@@ -1074,10 +1393,40 @@ def _evaluate_single_llm_req(
     }
 
     finding_item: Optional[dict[str, Any]] = None
-    if status in ('MISSING_RESPONSE', 'CONTRADICTION'):
+    if status == 'NEED_MANUAL':
+        finding_item = {
+            'code': 'NEED_MANUAL',
+            'severity': 'warning',
+            'consequence': 'none',
+            'scope': 'tender_vs_bid',
+            'req_index': idx,
+            'mark': req.get('mark', ''),
+            'clause_no': req.get('clause_no', ''),
+            'message': (
+                '附条件条款待人工确认：招标条款以“属于强制采购/特定情形”等为前提，'
+                '投标文件声明为“（无）/不适用”；若本项目不涉及该强制标的则不构成废标'
+            ),
+            'tender_quote': final_t_quote,
+            'bid_quote': final_b_quote,
+            'quote_verified': quote_verified,
+            'tender_start': r_start,
+            'tender_end': r_end,
+            'tender_page': t_page,
+            'tender_footer_page': t_footer,
+            'tender_is_docx': t_is_docx,
+            'bid_start': b_real_start,
+            'bid_end': b_real_end,
+            'bid_page': b_real_page,
+            'bid_footer_page': b_real_footer,
+            'bid_is_docx': b_real_is_docx,
+            'footer_page': b_real_footer if b_real_page is not None else t_footer,
+            'is_docx_page': b_real_is_docx if b_real_page is not None else t_is_docx,
+        }
+    elif status in ('MISSING_RESPONSE', 'CONTRADICTION', 'NEGATIVE_DEVIATION'):
         finding_item = {
             'code': status,
             'severity': 'error',
+            'scope': 'tender_vs_bid',
             'req_index': idx,
             'mark': req.get('mark', ''),
             'clause_no': req.get('clause_no', ''),
@@ -1286,10 +1635,49 @@ def check_star_responses(
                 )
 
         if client is None:
-            if det_contradiction:
+            na_line = (
+                _find_conditional_not_applicable_line(expanded_req_text, default_bid_quote, bid_window)
+                if (not det_contradiction and bid_text and tender_text and bid_text != tender_text)
+                else ''
+            )
+            if na_line:
+                na_quote = na_line if verify_quote(na_line, bid_text) else default_bid_quote
+                f_nm = {
+                    'code': 'NEED_MANUAL',
+                    'severity': 'warning',
+                    'consequence': 'none',
+                    'scope': 'tender_vs_bid',
+                    'req_index': idx,
+                    'mark': req.get('mark', ''),
+                    'clause_no': req.get('clause_no', ''),
+                    'message': (
+                        '附条件条款待人工确认：招标条款以“属于强制采购/特定情形”等为前提，'
+                        '投标文件声明为“（无）/不适用”；若本项目不涉及该强制标的则不构成废标'
+                    ),
+                    'tender_quote': raw_req_quote,
+                    'bid_quote': na_quote,
+                    'quote_verified': bool(raw_req_quote and na_quote),
+                    'tender_start': r_start,
+                    'tender_end': r_end,
+                    'tender_page': t_page,
+                    'tender_footer_page': t_footer,
+                    'tender_is_docx': t_is_docx,
+                    'bid_start': loc['start'],
+                    'bid_end': loc['end'],
+                    'bid_page': b_page,
+                    'bid_footer_page': b_footer,
+                    'bid_is_docx': b_is_docx,
+                    'footer_page': b_footer if b_page is not None else t_footer,
+                    'is_docx_page': b_is_docx if b_page is not None else t_is_docx,
+                    'llm_status': 'skipped',
+                }
+                findings_by_idx[idx] = f_nm
+                results_by_idx[idx] = {**f_nm, 'status': 'NEED_MANUAL'}
+            elif det_contradiction:
                 f_item = {
                     'code': 'CONTRADICTION',
                     'severity': 'error',
+                    'scope': 'tender_vs_bid',
                     'req_index': idx,
                     'mark': req.get('mark', ''),
                     'clause_no': req.get('clause_no', ''),
@@ -1566,6 +1954,8 @@ def run_response_check(
         bid_path=bid_path,
         client=client,
         bid_media_ocr_spans=bid_media_spans,
+        tender_text=tender_doc.text,
+        tender_path=tender_path,
     )
 
     all_findings = list(star_out['findings']) + list(internal_contradictions)

@@ -579,6 +579,7 @@ function vetoCodeLabel(code: string): string {
     MISSING_RESPONSE: '★条款漏应答',
     CONTRADICTION: '前后承诺矛盾',
     NEGATIVE_DEVIATION: '实质性负偏离',
+    DECLARATION_ENTITY_MISMATCH: '声明函单位错填',
     PRICE_MISMATCH: '报价算术异常',
     PRICE_CAP_EXCEEDED: '超最高限价',
     CERT_EXPIRED: '证照已过期',

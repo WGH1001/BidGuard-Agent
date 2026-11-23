@@ -117,8 +117,13 @@ scan_qualifications(text: str, open_date: str,
                     forbidden_names: list = None,
                     target_buyer: str = '', *,
                     client: Any = None,
-                    social_min_count: Optional[int] = None) -> list
+                    social_min_count: Optional[int] = None,
+                    tender_text: str = '') -> list
+extract_tender_buyer_and_sme_policy(tender_text: str) -> dict[str, Any]
+extract_bidder_company_name(bid_text: str) -> str
 # E27：开标日/年限动态推导失效默认社保月；局部社保窗保底 + 可选 client 语义鉴别（强制过 verify_quote）
+# E48：新增声明函“参加___的___采购活动”采购单位实体核对（DECLARATION_ENTITY_MISMATCH），
+#      自填投标人自身恒判 error，错填第三方且命中专门面向中小企业升级 error（否则 warning），透传 quote_verified
 # text = 投标文件全文（parse_document(...).text）；open_date 形如 "2026-11-04"
 # 返回 findings 列表（格式同 F2）；开标日不可解析时返回
 # [{'code': 'INVALID_OPEN_DATE', 'severity': 'error', 'message': ...}]
@@ -150,9 +155,12 @@ run_response_check(tender_path: str | Path, bid_path: str | Path,
 # E27：check_bid_self_contradictions 支持同句复合质保合并与未填模板下划线提示，L651 client.chat 异常单条降级不中断流水线
 # E29：透传 ParsedDoc.media_ocr_spans；F4 定位与自相矛盾跳过目录页（\t页码）、内嵌历史合同/审计图片 OCR 区间，
 #      并遍历全部出现位置对《技术偏离表》/正面响应窗口评分择优（短标题顺延截取连续响应句）
-# 返回：{'findings': [...],            # MISSING_RESPONSE + CONTRADICTION + MISSING_EVIDENCE 汇总
+# E48：新增附条件生效条款（如“如采购的产品属于强制采购的…” + 投标“（无）/不适用”）诚实降级为 NEED_MANUAL (warning)；
+#      check_bid_self_contradictions(..., tender_text='', tender_path=None) 扩展进度/里程碑 T+n 横向及与招标交付期（如 3个月->T+90）交叉比对（排除 GMT+/分钟小时/钟点/清算），
+#      并用 scope='tender_vs_bid'|'bid_internal' 拆分双书负偏离与内部前后矛盾（worker 落库映射 NEGATIVE_DEVIATION / CONTRADICTION）
+# 返回：{'findings': [...],            # MISSING_RESPONSE + NEGATIVE_DEVIATION + CONTRADICTION + NEED_MANUAL + MISSING_EVIDENCE
 #        'star_results': [...],        # 每条 ★/▲ 要求核验详情（含 RESPONSE_OK）
-#        'self_contradictions': [...], # 投标书内部矛盾
+#        'self_contradictions': [...], # 投标书内部矛盾（含排期 T+n 交叉矛盾）
 #        'alignment_summary': {'total_requirements','aligned_hits','hit_rate',...}}
 # requirements 传 None 时内部自动跑 build_review_checklist（重复解析，后端应复用 F1 结果传入）
 # E19 起：阶段 A 严格单线程按序定位与写入向量缓存；阶段 B 仅 client.chat 进线程池并发
@@ -638,3 +646,4 @@ export_score_estimate_docx(
 | 2026-11-19 | E45 企业指标库终审工作台、F8 单章专项补写与合规脱敏扩展卡：`core/indicator_library.py` 新增 `list_indicator_lines`/`create_indicator_line`/`upsert_indicator_entry`/`delete_indicator_entry`/`approve_indicator_line`（全字段强制经 `_BID_MONEY_RE` 防造假锁、原子写盘、内容改动自动打回 `pending_human_review`）；`core/bid_composer.py` 新增 `compose_scope='full'\|'section'`、`target_section_topic`、`target_section_guidance`、`density_preset`、`table_density` 与 `tender_scoring_focus`（单章模式跳过整书封面/资质/报价/偏离表，叠加暗标 `blind_bid_mode`、多参考附件与企业指标库注入）；`core/privacy_sanitizer.py` + `core/llm_gateway.py` 新增 `PRIVACY_MASK_CONTACT_ENABLED` 可选 11 位大陆手机号与邮箱等长幂等脱敏（默认 `'0'` 零回归）；`backend/routers/composer.py` + `schemas.py` 新增 6 个 `require_admin` 指标库管理端点并扩展 `/api/composer/generate`；前端 `RulesAndCertsView.vue` 新增第 ④ 页签指标库终审台、`CheckDetailView.vue` Top-5 提分抓手一键带参跳转、`BidComposerView.vue` 新增 WPS 风格单章专项与密度/评分对照栏 | 实现 + 验收 |
 | 2026-11-20 | 第一/二批安全加固与生产运维优化：`backend/main.py` 修复 `/api/files` 跨租户越权（分 `deviation`/`redline`/`score`/`composer`/`similarity`/`deliver` 校验租户与表记录归属）并补全 500 兜底异常 `logger.exception` 堆栈日志；`backend/routers/reports.py` 将 `batch-zip` 隔离落盘至 `output/deliver/batch/{tenant_id}/` 使 `download_url` 恢复可用并新增 `_cleanup_expired_batch_zips` 过期清理；`backend/models.py`/`database.py`/`auth.py`/`routers/auth.py` 新增 `User.token_version`（含 `ensure_users_columns` 老库平滑加列），随改密/重置密码/禁用/角色部门用户名变更自增并即时 `401 TOKEN_REVOKED` 吊销旧令牌；`GET /api/health` 与 `GET /api/auth/health`（`HealthOut.database`）接入 `SELECT 1` 探活（异常返回 `503`）；`backend/utils/uploads.py` 落地 1MB 分块流式上传限流并在超限时立即中止清理；同步 Nginx 安全头/Gzip/静态缓存、前端路由全量懒加载与 `docker-compose.prod.yml` | 实现待验 |
 | 2026-11-23 | E47 段落型非表格评分细则提取精修卡：`core/llm_gateway.py` 为 `LLMClient.chat` 新增 `temperature: Optional[float] = None`（默认 `0.2`）与 `_is_temperature_reject` 自动回退 `0.2`（与 E22 thinking/vision 判定正交隔离）；`core/tender_extractor.py` 新增 `detect_declared_scoring_total`、`extract_prose_price_score`、`suppress_parent_rollup_criteria` 与 `compute_score_conservation`，并接入 `build_review_checklist['score_conservation']`；`core/tender_llm.py` `extract_scoring_with_llm` 锁定 `temperature=0.0`（`_call_scoring_chat` 签名自检兼容旧桩）、表格与段落双路径自动拼合缺失价格分、父子汇总防重计与至多 1 次有界定额重抽（诚实告警不凑分，返还 `score_conservation`）；`core/bid_scorer.py` 共享 `tender_extractor` 三辅助函数，修补多包段边界隔离、连续评估正文优先于跨包碎片段、稀疏片段降级与 `_clean_factor_title` 成对括号保留 | 实现 + 验收 |
+| 2026-11-23 | E48 F3/F4 废标真雷扩展与附条件条款降级及偏离拆码卡：`core/qualification_scanner.py` 新增 `extract_tender_buyer_and_sme_policy`、`extract_bidder_company_name` 与 `_scan_declaration_entity_mismatch` 产出 `DECLARATION_ENTITY_MISMATCH`（自填投标人恒判 `error`，错填第三方命中专门面向中小企业升级 `error`）；`core/response_checker.py` 新增附条件条款 `NEED_MANUAL`（`warning`）诚实降级、进度/里程碑表 `T+n` 横向及跨招标交付期交叉比对（`CONTRADICTION`，排除时区/分钟/钟点/清算）与 `scope` 拆分；`core/deviation_exporter.py` 兼容 `NEGATIVE_DEVIATION`/`NEED_MANUAL`；`backend/worker.py` 规范落库拆码并分流 `resolve_f3_suggestion`/`resolve_f4_category_and_suggestion`；`frontend/src/components/RiskCard.vue` + `CheckDetailView.vue` + `core/bid_scorer.py` 更新标签与双栏摘录框标题 | 实现 + 验收 |

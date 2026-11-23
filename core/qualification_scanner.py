@@ -31,7 +31,8 @@ from core.quote_verifier import verify_quote
 
 __all__ = ['scan_qualifications', 'parse_cn_date', 'parse_month',
            'collect_covered_months', 'resolve_effective_social_requirement',
-           'match_required_certificates_with_ledger', 'LONG_TERM_SENTINEL_DATE', 'PLACEHOLDER_RE']
+           'match_required_certificates_with_ledger', 'extract_tender_buyer_and_sme_policy',
+           'extract_bidder_company_name', 'LONG_TERM_SENTINEL_DATE', 'PLACEHOLDER_RE']
 
 LONG_TERM_SENTINEL_DATE = date(9999, 12, 31)
 _DAYS_NEAR_WARN = 30
@@ -509,6 +510,301 @@ def _scan_placeholder(text: str) -> list:
     return findings
 
 
+# ── 防线 5：E48 声明函 / 投标函采购单位实体错填核对 ─────────────────────
+
+_ORG_SKIP_PREFIXES = (
+    '详见', '见投标人须知', '见前附表', '见上表', '见下表',
+)
+_ORG_SKIP_EXACT = ('名称', '地址', '联系方式', '电话', '无', '无。')
+
+_DECL_ENTITY_RE = re.compile(
+    r'(?:本公司|本单位|我公司|我单位|我方)(?:[\s（(]*联合体[\s）)]*)?'
+    r'[^。；\n]{0,55}?参加\s*([^\n。，,；;]{2,70}?)\s*的\s*'
+    r'([^\n。，,；;]{2,90}?)\s*(?:政府)?采购活动'
+)
+
+
+def _strip_unmatched_edge_parens(s: str) -> str:
+    s = (s or '').strip()
+    if s.startswith(('（', '(')) and s.endswith(('）', ')')):
+        return s
+    while s.endswith(('）', ')')) and (s.count('（') + s.count('(')) < (s.count('）') + s.count(')')):
+        s = s[:-1].strip()
+    while s.startswith(('（', '(')) and (s.count('（') + s.count('(')) > (s.count('）') + s.count(')')):
+        s = s[1:].strip()
+    return s
+
+
+def _clean_org_candidate(raw: str) -> str:
+    s = (raw or '').strip()
+    s = re.split(r'[\t|｜\r\n]|(?:地\s*址|联系|法定代表|邮编|传真|项目编号|电话|银行|账号)\s*[：:]', s)[0]
+    s = s.strip(' ：:，,。；;“”"\'[]【】')
+    s = _strip_unmatched_edge_parens(s)
+    return s.strip()
+
+
+def _norm_org_compare(raw: str) -> str:
+    s = (raw or '').strip()
+    s = re.sub(r'[（(](?:本级|机关|局机关|院本部)[）)]', '', s)
+    s = s.replace('中国共产党', '中共')
+    return re.sub(r'[\s（）()【】\[\]“”"\'，,。；;：:\-_—/]+', '', s)
+
+
+def extract_tender_buyer_and_sme_policy(tender_text: str) -> dict[str, Any]:
+    """0-Token 提取招标文件中的真实采购人名称、代理机构名称及是否专门面向中小企业。"""
+    text = tender_text or ''
+    head = text[:30000]
+    buyer_name = ''
+    buyer_quote = ''
+    agency_name = ''
+
+    # 1a. 行内格式：采购人：XXX / 招标人名称：XXX
+    for m in re.finditer(
+        r'(?:采\s*购\s*人|招\s*标\s*人|采购单位)(?:\s*名称|\s*信息)?\s*[：:]\s*([^\n\r|｜]{2,80})',
+        head,
+    ):
+        raw_val = m.group(1).strip()
+        if any(k in raw_val for k in ('指依法', '国家机关', '事业单位', '团体组织', '是指')):
+            continue
+        cand = _clean_org_candidate(raw_val)
+        if not cand or len(cand) < 2:
+            continue
+        if cand in _ORG_SKIP_EXACT or any(cand.startswith(p) for p in _ORG_SKIP_PREFIXES):
+            continue
+        if re.search(r'^[_×Xx\s]+$', cand):
+            continue
+        buyer_name = cand
+        q = text[max(0, m.start()):min(len(text), m.end())].strip()
+        if verify_quote(q, text):
+            buyer_quote = q
+        break
+
+    # 1b. 多行联系方式块格式：1.采购人 \n 名 称：XXX
+    if not buyer_name:
+        for m in re.finditer(
+            r'(?:^|\n)\s*(?:[0-9一二三四五六七八九十]+[、.．]?\s*)?(?:采\s*购\s*人|招\s*标\s*人)'
+            r'(?:信息)?\s*[\r\n]+\s*名\s*称\s*[：:]\s*([^\n\r|｜]{2,80})',
+            head,
+        ):
+            cand = _clean_org_candidate(m.group(1))
+            if (
+                cand
+                and len(cand) >= 2
+                and cand not in _ORG_SKIP_EXACT
+                and not any(cand.startswith(p) for p in _ORG_SKIP_PREFIXES)
+            ):
+                buyer_name = cand
+                q = m.group(0).strip()
+                if verify_quote(q, text):
+                    buyer_quote = q
+                break
+
+    # 2. 采购代理机构
+    for m in re.finditer(
+        r'(?:政府)?采购代理机构(?:\s*名称)?\s*[：:]\s*([^\n\r|｜]{2,80})',
+        head,
+    ):
+        raw_val = m.group(1).strip()
+        if any(k in raw_val for k in ('受采购人委托', '是指', '指依法')):
+            continue
+        cand = _clean_org_candidate(raw_val)
+        if (
+            cand
+            and len(cand) >= 2
+            and cand not in _ORG_SKIP_EXACT
+            and not any(cand.startswith(p) for p in _ORG_SKIP_PREFIXES)
+        ):
+            agency_name = cand
+            break
+
+    # 3. 是否专门面向中小企业（严格排除“非专门面向”“不专门面向”“若本项目不专门面向”）
+    is_sme_dedicated = False
+    sme_quote = ''
+    sme_patterns = (
+        re.compile(
+            r'(?<![非不未])专门面向中小(?:微)?企业(?:或小型、微型企业)?(?:、?监狱企业[^。\n]{0,20})?采购(?:\s*[：:]\s*是|\s*[。\n]|$)'
+        ),
+        re.compile(
+            r'(?<!不)是否专门面向中小(?:微)?企业[^\n。]{0,40}[：:]\s*是'
+        ),
+        re.compile(
+            r'(?<!不)专门面向中小(?:微)?企业的采购合同[^\n。]{0,25}[■☑√]\s*是'
+        ),
+        re.compile(
+            r'本项目(?<![非不未])专门面向中小(?:微)?企业'
+        ),
+    )
+    for pat in sme_patterns:
+        for m in pat.finditer(text[:60000]):
+            pre_ctx = text[max(0, m.start() - 18):m.start()]
+            if re.search(r'(?:非|不|无|未|若本项目不)$', pre_ctx.strip()):
+                continue
+            lo = text.rfind('\n', 0, m.start()) + 1
+            hi = text.find('\n', m.end())
+            if hi < 0:
+                hi = min(len(text), m.end() + 40)
+            sent = text[lo:hi].strip()
+            if re.search(r'(?:非专门面向|不专门面向|未专门面向)', sent):
+                continue
+            is_sme_dedicated = True
+            if verify_quote(sent, text):
+                sme_quote = sent
+            break
+        if is_sme_dedicated:
+            break
+
+    return {
+        'buyer_name': buyer_name,
+        'buyer_quote': buyer_quote,
+        'agency_name': agency_name,
+        'is_sme_dedicated': is_sme_dedicated,
+        'sme_quote': sme_quote,
+    }
+
+
+def extract_bidder_company_name(bid_text: str) -> str:
+    """0-Token 从投标文件落款/投标函/基本情况表提取投标人自身企业名称。"""
+    text = bid_text or ''
+    head = text[:80000]
+    patterns = (
+        r'(?:投标人|供应商|企业)(?:名称)?\s*[（(]\s*(?:公章|盖章)\s*[）)]\s*[：:]?\s*([^\s\n\r|｜，,。；;]{4,55})',
+        r'投\s*标\s*人\s*公\s*章\s*[：:]\s*([^\s\n\r|｜，,。；;]{4,55})',
+        r'代表投标人\s*[（(]\s*([^，,、）)\n\r]{4,55})',
+        r'制造商为\s*([^\s\n\r，,。；;|｜]{4,55})',
+    )
+    for raw_pat in patterns:
+        for m in re.finditer(raw_pat, head):
+            cand = _clean_org_candidate(m.group(1))
+            if not cand or len(cand) < 4:
+                continue
+            if re.search(r'^(?:日期|年|月|日|盖章|公章|单位|无|请填写|[_×Xx]+)$', cand):
+                continue
+            if any(w in cand for w in ('请填写', '___', 'XXX')):
+                continue
+            return cand
+    return ''
+
+
+def _is_org_match(unit: str, ref_org: str) -> bool:
+    u_norm = _norm_org_compare(unit)
+    r_norm = _norm_org_compare(ref_org)
+    if not u_norm or not r_norm:
+        return False
+    if u_norm == r_norm:
+        return True
+    if len(r_norm) >= 4 and r_norm in u_norm:
+        return True
+    if len(u_norm) >= 4 and u_norm in r_norm:
+        return True
+    return False
+
+
+def _scan_declaration_entity_mismatch(
+    text: str,
+    target_buyer: str = '',
+    tender_text: str = '',
+) -> list[dict[str, Any]]:
+    """E48 声明函（中小企业/残疾人/监狱/投标函）“参加___单位的___项目”采购单位实体核对（0 Token）。"""
+    if not text:
+        return []
+
+    policy = extract_tender_buyer_and_sme_policy(tender_text) if tender_text else {
+        'buyer_name': '', 'buyer_quote': '', 'agency_name': '',
+        'is_sme_dedicated': False, 'sme_quote': '',
+    }
+    effective_buyer = (target_buyer or '').strip() or policy.get('buyer_name', '')
+    agency_name = policy.get('agency_name', '')
+    is_sme_dedicated = bool(policy.get('is_sme_dedicated'))
+    tender_evidence = policy.get('sme_quote') or policy.get('buyer_quote') or ''
+
+    bidder_name = extract_bidder_company_name(text)
+
+    findings: list[dict[str, Any]] = []
+    seen_offsets: set[int] = set()
+
+    for m in _DECL_ENTITY_RE.finditer(text):
+        pos = m.start()
+        if any(abs(pos - s) < 25 for s in seen_offsets):
+            continue
+
+        # 排除目录索引行与“（不适用）”模板声明小节
+        line_start = text.rfind('\n', 0, pos) + 1
+        line_end = text.find('\n', pos)
+        if line_end < 0:
+            line_end = len(text)
+        cur_line = text[line_start:line_end]
+        if re.search(r'(?:\t|\.{3,}|…{2,})\s*\d{1,4}\s*$', cur_line):
+            continue
+
+        pre_head = text[max(0, pos - 220):pos]
+        if re.search(r'声明函[）)】\]]?\s*[（(]\s*不适用\s*[）)]', pre_head):
+            continue
+
+        unit_raw = m.group(1).strip()
+        unit_clean = _clean_org_candidate(unit_raw)
+        unit_norm = _norm_org_compare(unit_clean)
+
+        # 跳过空模板槽位或非具体机构泛指短语
+        if not unit_norm or len(unit_norm) < 2:
+            continue
+        if re.search(r'^[_×Xx\s]+$', unit_raw):
+            continue
+        if unit_norm in ('单位', '单位名称', '采购人', '招标人', '采购单位', '甲方', '某单位', '请填写'):
+            continue
+        if any(tok in unit_norm for tok in ('请填写', '该采购项目', '本次采购', '本项目', '政府采购活动')):
+            continue
+
+        is_self_filled = bool(bidder_name and _is_org_match(unit_clean, bidder_name))
+        matches_buyer = bool(effective_buyer and _is_org_match(unit_clean, effective_buyer))
+        matches_agency = bool(agency_name and _is_org_match(unit_clean, agency_name))
+
+        # 若单位栏已包含真实采购人名称，即使 bidder_name 与项目有字面交集也不误判
+        if matches_buyer:
+            continue
+        if matches_agency and not is_self_filled:
+            continue
+        if not is_self_filled and not effective_buyer:
+            continue
+
+        seen_offsets.add(pos)
+        quote_raw = text[pos:m.end()].strip()
+        if not verify_quote(quote_raw, text):
+            quote_raw = text[max(0, pos - 20):min(len(text), m.end() + 20)].strip()
+        quote_verified = bool(quote_raw and verify_quote(quote_raw, text))
+
+        if is_self_filled:
+            sev = 'error'
+            sme_note = '（本项目专门面向中小企业采购，声明函填写错误构成废标红线）' if is_sme_dedicated else ''
+            msg = (
+                f'声明函采购单位自填错误：声明函“参加___采购活动”的采购单位栏误填为投标人自身'
+                f'“{unit_clean}”，应填写本项目采购人'
+                f'{f"“{effective_buyer}”" if effective_buyer else "全称"}{sme_note}'
+            )
+        else:
+            sev = 'error' if is_sme_dedicated else 'warning'
+            sme_note = '（本项目专门面向中小企业采购，须严格核对声明函抬头与采购人一致）' if is_sme_dedicated else '（非专门面向中小企业项目，建议人工终核）'
+            msg = (
+                f'声明函采购单位疑与本项目不一致：声明函填写“{unit_clean}”，'
+                f'与招标采购人“{effective_buyer}”不符{sme_note}'
+            )
+
+        findings.append({
+            'code': 'DECLARATION_ENTITY_MISMATCH',
+            'severity': sev,
+            'message': msg,
+            'quote': quote_raw,
+            'tender_quote': tender_evidence,
+            'quote_verified': quote_verified,
+            'offset': pos,
+            'declared_unit': unit_clean,
+            'expected_buyer': effective_buyer,
+            'bidder_name': bidder_name,
+            'is_sme_dedicated': is_sme_dedicated,
+        })
+
+    return findings
+
+
 # ── 主入口 ──────────────────────────────────────────────────────────────
 
 def scan_qualifications(text: str,
@@ -518,8 +814,9 @@ def scan_qualifications(text: str,
                         target_buyer: str = '',
                         *,
                         client: Any = None,
-                        social_min_count: Optional[int] = None) -> list:
-    """F3 四大防线主入口（默认 0 Token 确定性局部窗，可选传入 client 对模糊社保窗做受控语义鉴别）。
+                        social_min_count: Optional[int] = None,
+                        tender_text: str = '') -> list:
+    """F3 五防线主入口（默认 0 Token 确定性局部窗，可选传入 client 对模糊社保窗做受控语义鉴别）。
 
     Args:
         text: 投标文件全文（parser 展平文本）。
@@ -529,6 +826,7 @@ def scan_qualifications(text: str,
         target_buyer: 本次真实招标方名称（可选，防禁用词配置自伤）。
         client: 可选 LLM 客户端（仅对模糊候选窗口做语义核实并强制过 verify_quote，日期差与集合覆盖 100% Python 计算）。
         social_min_count: 可选，候选月份窗口内最少需覆盖的月数（如“近半年任意一个月”传 1）。
+        tender_text: 可选招标文件全文（E48 用于声明函采购单位与中小企业政策比对）。
 
     Returns:
         findings 列表（格式同 F2），空列表 = 全部通过。
@@ -548,6 +846,7 @@ def scan_qualifications(text: str,
     )
     findings += _scan_forbidden(text, forbidden_names or [], target_buyer or '')
     findings += _scan_placeholder(text)
+    findings += _scan_declaration_entity_mismatch(text, target_buyer or '', tender_text or '')
     return findings
 
 

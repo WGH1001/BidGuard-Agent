@@ -90,13 +90,16 @@ def _format_clause_no(req: dict, star_res: dict) -> str:
 
 
 def _format_deviation_label(status: str, req: dict) -> tuple[str, bool]:
-    """根据 F4 的三态结果映射偏离情况文案与是否为负偏离。"""
+    """根据 F4 的四态结果映射偏离情况文案与是否为负偏离。"""
     if status == 'MISSING_RESPONSE':
         base = '负偏离（漏应答）'
         is_neg = True
-    elif status == 'CONTRADICTION':
+    elif status in ('CONTRADICTION', 'NEGATIVE_DEVIATION'):
         base = '负偏离（响应冲突）'
         is_neg = True
+    elif status == 'NEED_MANUAL':
+        base = '待人工核实前提适用性'
+        is_neg = False
     else:
         base = '无偏离'
         is_neg = False
@@ -244,9 +247,11 @@ def export_deviation_table(
         if status == 'MISSING_RESPONSE':
             bid_display = _MISSING_RESPONSE_PLACEHOLDER
             missing_count += 1
-        elif status == 'CONTRADICTION':
+        elif status in ('CONTRADICTION', 'NEGATIVE_DEVIATION'):
             bid_display = bid_q if bid_q else _MISSING_RESPONSE_PLACEHOLDER
             contra_count += 1
+        elif status == 'NEED_MANUAL':
+            bid_display = bid_q if bid_q else '待人工核实前提条件是否适用'
         else:
             bid_display = bid_q if bid_q else '完全响应招标文件要求'
 
