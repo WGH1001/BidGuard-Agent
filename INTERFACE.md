@@ -401,23 +401,39 @@ compose_bid_blueprint(
     blind_rules: Optional[list[str]] = None,        # _BLIND_RULE_KEYS 子集，默认 6 项全启
     blind_custom_words: Optional[list[str]] = None,
     bidder_hints: Optional[list[str]] = None,
+    compose_scope: str = 'full',
+    target_section_topic: Optional[str] = None,
+    target_section_guidance: Optional[str] = None,
+    density_preset: str = 'standard',
+    table_density: str = 'rich',
+    template_docx_path: Optional[str | Path] = None,
     progress_cb: Optional[Callable[[int, str], None]] = None,
     cancel_check: Optional[Callable[[], None]] = None,
 ) -> BidBlueprint
-# E38/E39/E41/E43/E45 接线契约：① 报价栏强制 `[待人工填报金额...]`；② _UNGROUNDED_MONEY_RE / _UNGROUNDED_CONTRACT_RE 防金额/合同幻觉；
+# E38/E39/E41/E43/E45/E46 接线契约：① 报价栏强制 `[待人工填报金额...]`；② _UNGROUNDED_MONEY_RE / _UNGROUNDED_CONTRACT_RE 防金额/合同幻觉；
 # ③ _plan_chapters_with_llm 覆盖率兜底守卫 + 剥离 eval_rule/评分细则串行与目录/投标须知程序噪音，
 #    _draft_chapter_with_llm 并发单章最多 3 次尝试自动重试 + 剥离重复章标题首行 + 表行放宽至 36；_draft_deviation_with_llm 分批 12 条覆盖全量待核对偏离行；
 #    第二部分同名证书按角色合并去重；
 # ④ E41：传入显式 knowledge_provider（如 IndicatorLibraryProvider）时，在 skeleton_v1 与 knowledge_draft_v2 模式下均可激活参考片段注入，
 #    透传 is_indicator_ref/scoring_ref 与自定义 notice 且跳过招标原文强制回引重对齐，并在 stats 记录 biz_line / use_indicator_library / indicator_matched_topics；
 # ⑤ E43：blind_bid_mode=True 时注入暗标 Prompt 铁律并执行保守 _apply_blind_bid_sanitization（含 reference_snippets 的 snippet/raw_quote/notice，仅确定性替换机构提示/自定义屏蔽词/手机邮箱，非明确历史业绩与外部编号不强改而入人工清单），并在 hide_logo_media 时隐去第二部分证照扫描图；
-# ⑥ E45：compose_scope='section' 时跳过整书封面/资格附页/报价表/整书偏离表，仅构建 [sec_section_anchor, sec_scoring, sec_appendix] 点对点专项方案并透出 tender_scoring_focus，支持 knowledge_paths 多参考附件与 IndicatorLibraryProvider 协同注入、density_preset 篇幅缩放及 table_density='none' 纯文字模式
+# ⑥ E45：compose_scope='section' 时跳过整书封面/资格附页/报价表/整书偏离表，仅构建 [sec_section_anchor, sec_scoring, sec_appendix] 点对点专项方案并透出 tender_scoring_focus，支持 knowledge_paths 多参考附件与 IndicatorLibraryProvider 协同注入、density_preset 篇幅缩放及 table_density='none' 纯文字模式；
+# ⑦ E46：template_docx_path 非空且 blind_bid_mode=True 或 compose_scope='section' 时在核心与路由双端硬互斥拦截（422 BLIND_BID_TEMPLATE_CONFLICT / SECTION_COMPOSE_TEMPLATE_UNSUPPORTED）
 
-export_composed_bid_docx(blueprint: BidBlueprint | dict[str, Any], output_path: str | Path) -> Path
+inspect_docx_template(template_path: str | Path) -> dict[str, Any]
+# E46：0-OCR 扫描企业 `.docx` 母版正文、cell._tc 去重表格与全部 Section 6 类页眉/页脚，返回 placeholders_detected / standard_meta_placeholders / content_anchors / unknown_placeholders / has_header_footer
+
+export_composed_bid_docx(
+    blueprint: BidBlueprint | dict[str, Any],
+    output_path: str | Path,
+    *,
+    template_docx_path: Optional[str | Path] = None,
+) -> Path
 # 按 skill_layout 动态渲染独立居中封面（gov_clean/navy_business/tech_modern）、原生 Heading 1/2/3 与可选 TOC 域、
 # XML 表格列宽与单元格边距；E39 起第二部分输出「2.0 资格总览索引表 + 2.1~2.N 逐项独立附页（自动嵌台账 PNG/JPG 原件扫描图，PDF 示装订框，缺失示 A4 全幅粘贴框）」；
 # E43：blind_bid_mode=True 时强制素颜输出（去装饰封面、清空页眉页脚、blind_toc_forbidden 时跳过 TOC \o、隐去 word/media/、并调用 _strip_docx_ooxml_special_styles 剥离 word/document.xml 与 word/styles.xml 全部 w:shd/b/i/u/highlight 并强制纯黑 000000）；
 # E45：compose_scope='section' 时跳过整书封面与目录页，输出轻量专项章节抬头并同样兼容暗标素颜剥离；
+# E46：template_docx_path 非空时基于企业母版跨 <w:r> Run 拆分保样替换 {{project_name}}/{{project_code}}/{{buyer_name}}/{{open_date}}（缺失回退 `[待人工填报：...]` 无裸花括号），支持 {{BIDGUARD_BODY}}/{{BIDGUARD_PRICE}}/{{BIDGUARD_DEVIATION}}/{{BIDGUARD_CERTS}} 原位防重插（缺省文末分页追加）；
 # 依据 append_checklist_at_end 控制是否将内部待核对清单附于文末
 
 # core/redline.py —— 原位无损修订 Clean 定稿导出
@@ -611,6 +627,7 @@ export_score_estimate_docx(
 - E44 E42 评分精度精修、Rerank 向量通道与跨页任务通知：`backend/models.py` 为 `UserModelConfig` 新增 `model_embedding = Column(String(128), nullable=True)` 及老库平滑迁移 `ensure_user_model_configs_e44_columns`（保持 14 表不变，方案 A 同源复用主 `Base URL`/`API Key` 与 E40 内网/脱敏边界）；`backend/schemas.py` 扩展 `ModelConfigUpsertRequest`/`ModelConfigOut` 的 `model_embedding` 与 `ModelConfigTestOut` 的 `embedding_ok`/`embedding_message`；`backend/routers/model_config.py` 持久化 `model_embedding` 并在 `POST /api/model-config/test` 增加非阻断 `client.embed(['ping'])` 探活（失败不阻塞 Chat 主连通 `ok`）；`backend/worker.py::resolve_effective_llm_client` 注入 `model_embedding` 激活 F4/F7/E42 L2 混合检索精排；`core/price_extractor.py` 新增 `_extract_bid_letter_total` 并在《投标函》总价与《开标一览表》`bid_total` 不一致时输出 `BID_LETTER_TOTAL_MISMATCH`（`warning`）；
 - E45 企业指标库终审台、F8 单章专项补写与合规脱敏扩展：`backend/routers/composer.py` 新增 6 个指标库管理端点 `GET/POST /api/composer/indicators/lines`、`POST /api/composer/indicators/entries`、`PUT/DELETE /api/composer/indicators/entries/{indicator_id}`、`POST /api/composer/indicators/approve`（写操作与签批均要求 `require_admin`、记 `AuditLog`、强制经 `_BID_MONEY_RE` 防造假锁，保持 14 表不变）；`POST /api/composer/generate` 与 `ComposeDraftSummaryOut` 新增 `compose_scope`（`'full' | 'section'`）、`target_section_topic`、`target_section_guidance`、`density_preset`（`'concise' | 'standard' | 'detailed'`）、`table_density`（`'rich' | 'moderate' | 'none'`）；`PrivacyStatsOut` 新增 `@model_serializer` 按需序列化 `phone_masked`/`email_masked`（`PRIVACY_MASK_CONTACT_ENABLED` 默认关闭时保持 2 键零回归，开启时输出 4 键，`LLMClient.total_usage()` 同步记录 `privacy_phone_masked`/`privacy_email_masked`）；
 - E49 F1/F4 极速防卡死与双书传反拦截：`POST /api/checks` 新增可选 `ignore_role_check: bool = Form(default=False)`，上传期以 `ocr_images=False` 一次性解析并复用于传反检测与脱敏计数；命中双侧强倒挂立即回滚事务、清理上传临时目录并返回 `HTTP 422 (detail.code='ROLE_REVERSED', tender_filename, bid_filename, tender_detected_role, bid_detected_role, tender_evidence, bid_evidence, ...)`；前端 `checksApi.create` 增加可选 `ignoreRoleCheck?: boolean`，`CheckTaskList.vue` 经现有 `ElMessageBox.confirm` 提供「一键互换并创建」与「仍按原顺序强制创建」；`backend/worker.py` 为 `_on_f4_progress` 补齐 5 秒节流 `_emit_stage` 心跳并落库 F1 `>3000` 字 `NEED_MANUAL` 告警（`source_module='F1'`）；`core/hybrid_retriever.py` 对 L2 Embedding 启用 `batch_size=32` 分片调用；
+- E46 企业自有 `.docx` 母版上传与样式套打：`backend/schemas.py` 新增 `ComposerTemplateOut`/`ComposerTemplateListOut` 并扩展 `ComposeDraftSummaryOut`（`template_id`/`template_name`）；`backend/routers/composer.py` 新增 `GET /api/composer/templates`、`POST /api/composer/templates`（1MB 分块流式限流 50MB、ZIP `PK\x03\x04` 魔数校验、0-OCR `inspect_docx_template` 扫描、租户目录 `data/composer_templates/{tenant_id}/` + `manifest.json` 原子落盘并禁止外泄宿主路径）与 `DELETE /api/composer/templates/{template_id}`（跨租户 404）；`POST /api/composer/generate` 新增 `template_id` 并置入双端硬互斥守卫（与 `blind_bid_mode=True` 返回 `422 BLIND_BID_TEMPLATE_CONFLICT`、与 `compose_scope='section'` 返回 `422 SECTION_COMPOSE_TEMPLATE_UNSUPPORTED`）；
 - 其余鉴权、多租户隔离、SSE 进度流、文件存储布局与统一错误格式约定保持不变。
 
 ---
@@ -659,3 +676,4 @@ export_score_estimate_docx(
 | 2026-11-23 | E47 段落型非表格评分细则提取精修卡：`core/llm_gateway.py` 为 `LLMClient.chat` 新增 `temperature: Optional[float] = None`（默认 `0.2`）与 `_is_temperature_reject` 自动回退 `0.2`（与 E22 thinking/vision 判定正交隔离）；`core/tender_extractor.py` 新增 `detect_declared_scoring_total`、`extract_prose_price_score`、`suppress_parent_rollup_criteria` 与 `compute_score_conservation`，并接入 `build_review_checklist['score_conservation']`；`core/tender_llm.py` `extract_scoring_with_llm` 锁定 `temperature=0.0`（`_call_scoring_chat` 签名自检兼容旧桩）、表格与段落双路径自动拼合缺失价格分、父子汇总防重计与至多 1 次有界定额重抽（诚实告警不凑分，返还 `score_conservation`）；`core/bid_scorer.py` 共享 `tender_extractor` 三辅助函数，修补多包段边界隔离、连续评估正文优先于跨包碎片段、稀疏片段降级与 `_clean_factor_title` 成对括号保留 | 实现 + 验收 |
 | 2026-11-23 | E48 F3/F4 废标真雷扩展与附条件条款降级及偏离拆码卡：`core/qualification_scanner.py` 新增 `extract_tender_buyer_and_sme_policy`、`extract_bidder_company_name` 与 `_scan_declaration_entity_mismatch` 产出 `DECLARATION_ENTITY_MISMATCH`（自填投标人恒判 `error`，错填第三方命中专门面向中小企业升级 `error`）；`core/response_checker.py` 新增附条件条款 `NEED_MANUAL`（`warning`）诚实降级、进度/里程碑表 `T+n` 横向及跨招标交付期交叉比对（`CONTRADICTION`，排除时区/分钟/钟点/清算）与 `scope` 拆分；`core/deviation_exporter.py` 兼容 `NEGATIVE_DEVIATION`/`NEED_MANUAL`；`backend/worker.py` 规范落库拆码并分流 `resolve_f3_suggestion`/`resolve_f4_category_and_suggestion`；`frontend/src/components/RiskCard.vue` + `CheckDetailView.vue` + `core/bid_scorer.py` 更新标签与双栏摘录框标题 | 实现 + 验收 |
 | 2026-11-24 | E49 F1/F4 极速防卡死与双书传反拦截卡：`core/tender_extractor.py` 对 `Pattern C` 超长块按子节头/换行句号收口 `<=1800` 字并新增 0-Token `detect_tender_bid_role` / `check_tender_bid_role_swap`（前 25,000 字剥离招标空白格式章）；`core/tender_llm.py` 判定窗 `<=2000` 字囊括全部后果句、`>=800` 字免默写直留原文、单条 `except Exception` 降级透传 `BaseException`、`>3000` 字标 `need_manual`；`core/llm_gateway.py` 扩展 `chat(..., timeout, max_retries, retry_on_timeout)` 与 `embed(..., timeout=15.0)`（隔离 E40 三出口并保 E22/E24/E47 400 自愈）；`core/response_checker.py` 压缩去重 Prompt 且必保 E48 前提条件句、长条款直留 `raw_req_quote`、默认 `BIDGUARD_F4_CONCURRENCY=8`、F1/F4 统一读取 `BIDGUARD_BATCH_LLM_TIMEOUT`（默认 `45.0s` + `retry_on_timeout=False`）；`core/hybrid_retriever.py` 增加 `batch_size=32` 向量分片；`backend/worker.py` 补 `_on_f4_progress` 5 秒心跳与 F1 `NEED_MANUAL` 落库；`backend/routers/checks.py` 新增 `ignore_role_check` 与 `422 ROLE_REVERSED`；前端 `types.ts`/`index.ts`/`CheckTaskList.vue` 接入一键互换（零模板新组件） | 实现 + 验收 |
+| 2026-11-24 | E46 F8 企业自有 `.docx` 母版上传与样式套打卡：`core/bid_composer.py` 新增 `inspect_docx_template`（正文/`cell._tc` 表格/6 类页眉页脚 0-OCR 占位符扫描）、`_replace_placeholders_in_paragraph` 跨 `<w:r>` 保样替换与 `[待人工填报：...]` 缺省兜底、`_render_blueprint_section` 与 `_export_with_company_template`（`{{BIDGUARD_*}}` 原位防重插 + 无锚点文末分页追加 + 缺失样式兜底）及 `blind_bid_mode` / `compose_scope='section'` 互斥守卫；`backend/schemas.py` + `backend/routers/composer.py` 新增 `/api/composer/templates` CRUD（流式 50MB 限流/`PK\x03\x04` 校验/租户目录隔离/`manifest.json` 原子写盘）与 `/generate` `template_id` 双端 `422` 硬互斥；前端 `types.ts`/`index.ts`/`BidComposerView.vue` 完成母版管理与互斥联动（零新增 Element Plus 组件） | 实现 + 验收 |

@@ -1227,12 +1227,31 @@ export interface ComposeBlueprintData {
   blind_rules?: string[]
 }
 
+export interface ComposerTemplateOut {
+  template_id: string
+  name: string
+  original_filename: string
+  placeholders_detected: string[]
+  unknown_placeholders: string[]
+  has_header_footer: boolean
+  uploaded_by?: string | null
+  created_at?: string | null
+  size_bytes: number
+}
+
+export interface ComposerTemplateListOut {
+  total: number
+  items: ComposerTemplateOut[]
+}
+
 export interface ComposeDraftSummaryOut {
   id: number
   tenant_id: number
   user_id?: number | null
   skill_id?: number | null
   skill_name?: string
+  template_id?: string | null
+  template_name?: string | null
   biz_line?: string
   use_indicator_library?: boolean
   blind_bid_mode?: boolean

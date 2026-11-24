@@ -1083,16 +1083,23 @@ def compose_bid_blueprint(
     target_section_guidance: Optional[str] = None,
     density_preset: str = 'standard',
     table_density: str = 'rich',
+    template_docx_path: Optional[str | Path] = None,
     progress_cb: Optional[Callable[[int, str], None]] = None,
     cancel_check: Optional[Callable[[], None]] = None,
 ) -> BidBlueprint:
-    """E37 + E38 + E43 + E45：生成受写作 Skill 与可选 AI 驱动的统一投标蓝图 IR（支持暗标防废标双模式与单章专项补写）。"""
+    """E37 + E38 + E43 + E45 + E46：生成受写作 Skill 与可选 AI 驱动的统一投标蓝图 IR（支持暗标双模式、单章补写与企业母版前置冲突守卫）。"""
     if compose_mode not in ('skeleton_v1', 'knowledge_draft_v2'):
         raise ValueError(f"不支持的编制模式 compose_mode={compose_mode!r}")
 
     scope_clean = str(compose_scope or 'full').strip().lower()
     if scope_clean not in ('full', 'section'):
         raise ValueError(f"不支持的生成范围 compose_scope={compose_scope!r}（仅支持 'full' 或 'section'）")
+
+    if template_docx_path is not None and str(template_docx_path).strip():
+        if bool(blind_bid_mode):
+            raise ValueError('BLIND_BID_TEMPLATE_CONFLICT: 开启暗标素颜模式时严禁套用企业 Word 母版')
+        if scope_clean == 'section':
+            raise ValueError('SECTION_COMPOSE_TEMPLATE_UNSUPPORTED: 单章节专项补写不支持套用全书企业 Word 母版')
 
     density_clean = str(density_preset or 'standard').strip().lower()
     if density_clean not in ('concise', 'standard', 'detailed'):
@@ -2118,6 +2125,14 @@ def _add_styled_paragraph(
         run.font.highlight_color = WD_COLOR_INDEX.YELLOW
 
 
+def _apply_table_grid_style(tbl) -> None:
+    """对部分极简企业 Word 母版可能缺失 Table Grid 样式做安全回退，避免渲染崩溃。"""
+    try:
+        tbl.style = 'Table Grid'
+    except Exception:
+        pass
+
+
 def _add_doc_heading(
     doc: Document,
     text: str,
@@ -2127,21 +2142,757 @@ def _add_doc_heading(
     accent_rgb: RGBColor,
     plain_blind: bool = False,
 ) -> None:
-    h = doc.add_heading('', level=level)
+    style_name = f"Heading {level}"
+    if style_name in doc.styles:
+        h = doc.add_heading('', level=level)
+    else:
+        h = doc.add_paragraph()
     _apply_para_spacing(h, line_spacing=1.2, space_before=10 if level == 1 else 6, space_after=4)
     r = h.add_run(text)
     sz = 15.0 if level == 1 else (12.5 if level == 2 else 11.5)
     _set_run_font(r, name_zh=heading_font_zh, size_pt=sz, bold=not plain_blind, color=accent_rgb, plain_blind=plain_blind)
 
 
+# ── E46 · 企业自有 `.docx` 母版占位符扫描、跨 Run 保样替换与锚点防重插引擎 ──
+
+_TEMPLATE_PLACEHOLDER_RE = re.compile(r'\{\{\s*([A-Za-z0-9_]+)\s*\}\}')
+
+_TEMPLATE_META_FALLBACKS: dict[str, str] = {
+    'project_name': '[待人工填报：项目名称]',
+    'project_code': '[待人工填报：项目编号]',
+    'buyer_name': '[待人工填报：采购人名称]',
+    'open_date': '[待人工填报：开标日期]',
+}
+
+_TEMPLATE_CONTENT_ANCHORS: dict[str, str] = {
+    'BIDGUARD_BODY': 'body',
+    'BIDGUARD_PRICE': 'price',
+    'BIDGUARD_DEVIATION': 'deviation',
+    'BIDGUARD_CERTS': 'certs',
+}
+
+_SLOT_TYPE_TO_TEMPLATE_ANCHOR: dict[str, str] = {
+    'price_placeholder': 'price',
+    'deviation_table': 'deviation',
+    'qualification_checklist': 'certs',
+}
+
+
+def _collect_template_container_paragraphs(
+    container: Any,
+    out_paras: list[Any],
+    seen_p: set[Any],
+    seen_tc: set[Any],
+) -> None:
+    """按文档顺序收集容器内段落与表格单元格段落（严格 cell._tc 去重，严禁 id()）。"""
+    for p in getattr(container, 'paragraphs', None) or []:
+        if p._p not in seen_p:
+            seen_p.add(p._p)
+            out_paras.append(p)
+    for tbl in getattr(container, 'tables', None) or []:
+        for row in getattr(tbl, 'rows', None) or []:
+            for cell in getattr(row, 'cells', None) or []:
+                if cell._tc in seen_tc:
+                    continue
+                seen_tc.add(cell._tc)
+                _collect_template_container_paragraphs(cell, out_paras, seen_p, seen_tc)
+
+
+def _iter_docx_template_paragraphs(doc: Document) -> tuple[list[Any], bool]:
+    """收集正文、去重表格及全部 Section 页眉/页脚段落，并探测是否存在页眉/页脚内容。"""
+    body_paras: list[Any] = []
+    hf_paras: list[Any] = []
+    seen_p: set[Any] = set()
+    seen_tc: set[Any] = set()
+    _collect_template_container_paragraphs(doc, body_paras, seen_p, seen_tc)
+
+    has_header_footer = False
+    for sec in getattr(doc, 'sections', None) or []:
+        for attr in (
+            'header',
+            'footer',
+            'first_page_header',
+            'first_page_footer',
+            'even_page_header',
+            'even_page_footer',
+        ):
+            hf = getattr(sec, attr, None)
+            if hf is None:
+                continue
+            before_cnt = len(hf_paras)
+            _collect_template_container_paragraphs(hf, hf_paras, seen_p, seen_tc)
+            if any((p.text or '').strip() for p in hf_paras[before_cnt:]):
+                has_header_footer = True
+            elif any((p.text or '').strip() for p in (getattr(hf, 'paragraphs', None) or [])):
+                has_header_footer = True
+            else:
+                for tbl in getattr(hf, 'tables', None) or []:
+                    for row in getattr(tbl, 'rows', None) or []:
+                        if any((c.text or '').strip() for c in (getattr(row, 'cells', None) or [])):
+                            has_header_footer = True
+                            break
+                    if has_header_footer:
+                        break
+    return body_paras + hf_paras, has_header_footer
+
+
+def _set_xml_run_text(r_el, new_text: str) -> None:
+    """保留 <w:rPr> 等非文本子元素，将 <w:r> 内全部 <w:t> 替换为单个新 <w:t>。"""
+    for old_t in r_el.findall(qn('w:t')):
+        r_el.remove(old_t)
+    t_el = OxmlElement('w:t')
+    if new_text and (new_text[0].isspace() or new_text[-1].isspace()):
+        t_el.set(qn('xml:space'), 'preserve')
+    t_el.text = new_text
+    r_el.append(t_el)
+
+
+def _replace_placeholders_in_paragraph(paragraph: Any, mapping: dict[str, str]) -> int:
+    """跨 <w:r> Run 序列保样替换占位符：保留首个命中 Run 的 w:rPr 样式并精准裁切其余跨越 Run。"""
+    if not mapping:
+        return 0
+    replaced_count = 0
+    cursor = 0
+    while True:
+        runs = paragraph._p.findall(qn('w:r'))
+        spans: list[tuple[int, int, Any, str]] = []
+        parts: list[str] = []
+        offset = 0
+        for r_el in runs:
+            r_txt = ''.join((t.text or '') for t in r_el.findall(qn('w:t')))
+            if r_txt:
+                end_off = offset + len(r_txt)
+                spans.append((offset, end_off, r_el, r_txt))
+                parts.append(r_txt)
+                offset = end_off
+        full_text = ''.join(parts)
+        if not full_text or cursor >= len(full_text):
+            break
+
+        hit = None
+        for m in _TEMPLATE_PLACEHOLDER_RE.finditer(full_text, cursor):
+            if m.group(1) in mapping:
+                hit = m
+                break
+        if hit is None:
+            break
+
+        key = hit.group(1)
+        replacement = str(mapping[key])
+        m_start, m_end = hit.start(), hit.end()
+
+        first_i = next((i for i, (s, e, _, _) in enumerate(spans) if s <= m_start < e), None)
+        last_i = next((i for i, (s, e, _, _) in enumerate(spans) if s < m_end <= e), None)
+        if first_i is None or last_i is None:
+            cursor = m_end
+            continue
+
+        f_s, _, f_r, f_txt = spans[first_i]
+        l_s, _, l_r, l_txt = spans[last_i]
+        prefix = f_txt[:m_start - f_s]
+        suffix = l_txt[m_end - l_s:]
+
+        if first_i == last_i:
+            _set_xml_run_text(f_r, f"{prefix}{replacement}{suffix}")
+        else:
+            _set_xml_run_text(f_r, f"{prefix}{replacement}")
+            for mid_i in range(first_i + 1, last_i):
+                _set_xml_run_text(spans[mid_i][2], '')
+            _set_xml_run_text(l_r, suffix)
+
+        replaced_count += 1
+        cursor = m_start + len(replacement)
+
+    return replaced_count
+
+
+def _resolve_template_meta_value(key: str, raw_val: Any) -> str:
+    s = str(raw_val or '').strip()
+    if not s or s in ('—', '-', '未识别', '待核对', '待人工核对', '[待人工核对]') or s.startswith('[待人工'):
+        return _TEMPLATE_META_FALLBACKS[key]
+    return s
+
+
+def inspect_docx_template(template_path: str | Path) -> dict[str, Any]:
+    """E46：0-OCR 扫描企业 `.docx` 母版中的标准元数据占位符、内容锚点与页眉/页脚存在性。"""
+    p = Path(template_path)
+    doc = Document(str(p))
+    all_paras, has_header_footer = _iter_docx_template_paragraphs(doc)
+    detected: list[str] = []
+    meta_found: list[str] = []
+    anchors_found: list[str] = []
+    unknown_found: list[str] = []
+    seen_norm: set[str] = set()
+
+    for para in all_paras:
+        txt = para.text or ''
+        for m in _TEMPLATE_PLACEHOLDER_RE.finditer(txt):
+            key = m.group(1)
+            norm = f"{{{{{key}}}}}"
+            if norm not in seen_norm:
+                seen_norm.add(norm)
+                detected.append(norm)
+                if key in _TEMPLATE_META_FALLBACKS:
+                    meta_found.append(norm)
+                elif key in _TEMPLATE_CONTENT_ANCHORS:
+                    anchors_found.append(norm)
+                else:
+                    unknown_found.append(norm)
+
+    return {
+        'placeholders_detected': detected,
+        'standard_meta_placeholders': meta_found,
+        'content_anchors': anchors_found,
+        'unknown_placeholders': unknown_found,
+        'has_header_footer': bool(has_header_footer),
+    }
+
+
+def _render_blueprint_section(
+    doc: Document,
+    sec_data: dict[str, Any],
+    *,
+    font_zh: str,
+    heading_font: str,
+    font_size: float,
+    line_spacing: float,
+    accent_rgb: RGBColor,
+    hdr_bg: str,
+    is_blind: bool,
+    hide_media: bool,
+) -> None:
+    """将单个 BlueprintSection 渲染追加至目标 Document（供默认排版与母版套打复用）。"""
+    def _run(run, *, name_zh: str = font_zh, size_pt: float = 10.5, bold: bool = False, color: Optional[RGBColor] = None) -> None:
+        _set_run_font(run, name_zh=name_zh, size_pt=size_pt, bold=bold, color=color, plain_blind=is_blind)
+
+    def _shade(cell, fill_hex: str) -> None:
+        if not is_blind:
+            _shade_cell(cell, fill_hex)
+
+    slot_type = sec_data.get('slot_type')
+    _add_doc_heading(
+        doc,
+        str(sec_data.get('title') or ''),
+        level=1,
+        heading_font_zh=heading_font,
+        accent_rgb=accent_rgb,
+        plain_blind=is_blind,
+    )
+    blocks = sec_data.get('content_blocks') or []
+
+    if slot_type in ('cover_and_letter', 'price_placeholder'):
+        kv_rows = [b for b in blocks if b.get('kind') in ('meta', 'placeholder', 'price_row')]
+        if kv_rows:
+            tbl = doc.add_table(rows=1, cols=2)
+            _apply_table_grid_style(tbl)
+            tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+            headers_kv = ('响应项目 / 条款', '拟响应内容与核对占位')
+            for i, h_txt in enumerate(headers_kv):
+                c = tbl.rows[0].cells[i]
+                _style_table_cell(c, width_in=2.1 if i == 0 else 4.2)
+                _shade(c, hdr_bg)
+                r = c.paragraphs[0].add_run(h_txt)
+                _run(r, name_zh=heading_font, size_pt=10, bold=True, color=_COLOR_NAVY)
+            for item in kv_rows:
+                rc = tbl.add_row().cells
+                _style_table_cell(rc[0], width_in=2.1)
+                _style_table_cell(rc[1], width_in=4.2)
+                r0 = rc[0].paragraphs[0].add_run(str(item.get('label') or ''))
+                _run(r0, name_zh=font_zh, size_pt=10, bold=True, color=_COLOR_NAVY)
+                r1 = rc[1].paragraphs[0].add_run(str(item.get('value') or ''))
+                is_hl = bool(item.get('highlight')) and not is_blind
+                _run(r1, name_zh=font_zh, size_pt=10, bold=is_hl, color=_COLOR_RED if is_hl else _COLOR_NAVY)
+                if is_hl:
+                    r1.font.highlight_color = WD_COLOR_INDEX.YELLOW
+        for b in blocks:
+            if b.get('kind') == 'paragraph':
+                _add_styled_paragraph(
+                    doc,
+                    str(b.get('text') or ''),
+                    font_zh=font_zh,
+                    color=_COLOR_AMBER if b.get('highlight') else _COLOR_NAVY,
+                    highlight_manual=bool(b.get('highlight')),
+                    font_size=font_size,
+                    line_spacing=line_spacing,
+                    first_line_indent_pt=22.0,
+                    plain_blind=is_blind,
+                )
+
+    elif slot_type == 'qualification_checklist':
+        cert_rows = [b for b in blocks if b.get('kind') == 'cert_row']
+        if cert_rows:
+            _add_styled_paragraph(
+                doc,
+                (
+                    '以下为本项目所需资格与资质证明总览索引（暗标模式已按规则隐去证照原件扫描图与 Logo 标识）。'
+                    if hide_media
+                    else '以下为本项目所需资格与资质证明总览索引；每项证明材料的独立附页（原件扫描图或标准粘贴装订框）紧随索引表按序号逐一单列，确保满足 A4 全幅清晰审阅要求。'
+                ),
+                font_zh=font_zh,
+                color=_COLOR_MUTED,
+                font_size=9.5,
+                plain_blind=is_blind,
+            )
+            _add_doc_heading(
+                doc,
+                '2.0 资格与资质证明文件总览索引表',
+                level=2,
+                heading_font_zh=heading_font,
+                accent_rgb=accent_rgb,
+                plain_blind=is_blind,
+            )
+            tbl = doc.add_table(rows=1, cols=6)
+            _apply_table_grid_style(tbl)
+            tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+            col_w = (0.45, 1.4, 0.95, 1.65, 0.95, 0.9)
+            headers = ('序号', '招标所需证照/资质', '要求角色', '台账核对结果', '有效期/证号', '附页 / 原件')
+            for i, h in enumerate(headers):
+                c = tbl.rows[0].cells[i]
+                _style_table_cell(c, width_in=col_w[i])
+                _shade(c, hdr_bg)
+                r = c.paragraphs[0].add_run(h)
+                _run(r, name_zh=heading_font, size_pt=9.0, bold=True, color=_COLOR_NAVY)
+
+            resolved_imgs: dict[int, Optional[Path]] = {}
+            for idx, b in enumerate(cert_rows, start=1):
+                img_p = None if hide_media else _resolve_embeddable_image_path(b.get('attachment_path'))
+                resolved_imgs[idx] = img_p
+                role_txt = str(
+                    b.get('role_label')
+                    or _format_cert_roles_label(b.get('requirement_roles'), str(b.get('requirement_level') or 'bonus'))
+                )
+                rc = tbl.add_row().cells
+                for i in range(6):
+                    _style_table_cell(rc[i], width_in=col_w[i])
+                _run(rc[0].paragraphs[0].add_run(str(idx)), name_zh=font_zh, size_pt=9.0)
+                _run(rc[1].paragraphs[0].add_run(str(b.get('cert_name') or '')), name_zh=font_zh, size_pt=9.0)
+                _run(rc[2].paragraphs[0].add_run(role_txt), name_zh=font_zh, size_pt=9.0)
+                st = str(b.get('ledger_status') or '')
+                r_st = rc[3].paragraphs[0].add_run(str(b.get('display_status') or ''))
+                col_st = _COLOR_GREEN if st == 'valid' else (_COLOR_RED if st in ('expired', 'not_in_ledger') else _COLOR_AMBER)
+                _run(r_st, name_zh=font_zh, size_pt=8.8, bold=(st != 'valid'), color=col_st)
+                _run(rc[4].paragraphs[0].add_run(f"{b.get('valid_until') or '—'}\n{b.get('cert_no') or ''}".strip()), name_zh=font_zh, size_pt=8.8)
+                att_flag = '暗标隐图' if hide_media else ('已嵌图' if img_p is not None else ('PDF原件' if b.get('has_attachment') else '待粘贴'))
+                _run(rc[5].paragraphs[0].add_run(f"见 2.{idx}\n({att_flag})"), name_zh=font_zh, size_pt=8.8)
+
+            for idx, b in enumerate(cert_rows, start=1):
+                c_title = str(b.get('cert_name') or '证明文件')
+                role_txt = str(
+                    b.get('role_label')
+                    or _format_cert_roles_label(b.get('requirement_roles'), str(b.get('requirement_level') or 'bonus'))
+                )
+                _add_doc_heading(
+                    doc,
+                    f"2.{idx} {c_title}",
+                    level=2,
+                    heading_font_zh=heading_font,
+                    accent_rgb=accent_rgb,
+                    plain_blind=is_blind,
+                )
+                _add_styled_paragraph(
+                    doc,
+                    f"要求角色：{role_txt} ｜ 台账核对：{b.get('display_status') or '待核对'}",
+                    font_zh=font_zh,
+                    color=_COLOR_MUTED,
+                    font_size=9.5,
+                    plain_blind=is_blind,
+                )
+                img_p = resolved_imgs.get(idx)
+                inserted_pic = False
+                if img_p is not None and not hide_media:
+                    try:
+                        p_pic = doc.add_paragraph()
+                        p_pic.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                        _apply_para_spacing(p_pic, space_before=6, space_after=4)
+                        p_pic.add_run().add_picture(str(img_p), width=Inches(5.4))
+                        _add_styled_paragraph(
+                            doc,
+                            f"【台账自动关联原件扫描图：{b.get('attachment_name') or img_p.name}】",
+                            font_zh=font_zh,
+                            color=_COLOR_GREEN,
+                            font_size=9.0,
+                            plain_blind=is_blind,
+                        )
+                        inserted_pic = True
+                    except Exception:
+                        inserted_pic = False
+
+                if not inserted_pic:
+                    if hide_media:
+                        _add_styled_paragraph(
+                            doc,
+                            f"[暗标模式纯文字清单占位：{c_title} — 已按暗标规则隐去扫描件图片与企业印章图标]",
+                            font_zh=font_zh,
+                            font_size=9.5,
+                            plain_blind=is_blind,
+                        )
+                    else:
+                        box_tbl = doc.add_table(rows=1, cols=1)
+                        _apply_table_grid_style(box_tbl)
+                        box_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+                        cell = box_tbl.rows[0].cells[0]
+                        if b.get('has_attachment'):
+                            _style_table_cell(cell, pad_v_dxa=260, pad_h_dxa=180, width_in=6.2)
+                            _shade(cell, 'F8FAFC')
+                            p_box = cell.paragraphs[0]
+                            p_box.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                            _run(
+                                p_box.add_run(
+                                    f"【已关联企业台账原件：{b.get('attachment_name') or '已上传附件'}】\n"
+                                    f"本证照非图片格式（如 PDF 原件），请打印导出后按 2.{idx} 位置随正本加盖公章装订。"
+                                ),
+                                name_zh=font_zh,
+                                size_pt=9.5,
+                                color=_COLOR_NAVY,
+                            )
+                        else:
+                            _style_table_cell(cell, pad_v_dxa=380, pad_h_dxa=180, width_in=6.2)
+                            p_box = cell.paragraphs[0]
+                            p_box.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                            _run(
+                                p_box.add_run(
+                                    f"【{c_title} 原件扫描件 / 复印件粘贴区（附页 2.{idx}）】\n\n"
+                                    f"[待人工补充：请在此处整页粘贴有效期内清晰彩色扫描件或复印件并加盖投标人公章]"
+                                ),
+                                name_zh=font_zh,
+                                size_pt=10.0,
+                                bold=True,
+                                color=_COLOR_AMBER,
+                            )
+        else:
+            _add_styled_paragraph(doc, '[待人工补充：未提取到明确资格证照，请核对招标文件原文]', font_zh=font_zh, highlight_manual=True, plain_blind=is_blind)
+
+    elif slot_type == 'deviation_table':
+        dev_rows = [b for b in blocks if b.get('kind') == 'deviation_row']
+        if dev_rows:
+            tbl = doc.add_table(rows=1, cols=5)
+            _apply_table_grid_style(tbl)
+            tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+            col_w = (0.55, 0.95, 2.2, 1.75, 0.85)
+            for i, h in enumerate(('序号', '条款号', '招标实质性要求', '我方响应（初稿）', '偏离状态')):
+                c = tbl.rows[0].cells[i]
+                _style_table_cell(c, width_in=col_w[i])
+                _shade(c, hdr_bg)
+                _run(c.paragraphs[0].add_run(h), name_zh=heading_font, size_pt=9.5, bold=True, color=_COLOR_NAVY)
+            for b in dev_rows:
+                rc = tbl.add_row().cells
+                for i in range(5):
+                    _style_table_cell(rc[i], width_in=col_w[i])
+                _run(rc[0].paragraphs[0].add_run(str(b.get('seq') or '')), name_zh=font_zh, size_pt=9.0)
+                _run(rc[1].paragraphs[0].add_run(str(b.get('clause_no') or '')), name_zh=font_zh, size_pt=9.0)
+                _run(rc[2].paragraphs[0].add_run(str(b.get('tender_requirement') or '')), name_zh=font_zh, size_pt=9.0)
+                r_resp = rc[3].paragraphs[0].add_run(str(b.get('bid_response') or ''))
+                is_hl = bool(b.get('highlight')) and '[AI草稿' not in str(b.get('bid_response') or '') and not is_blind
+                _run(r_resp, name_zh=font_zh, size_pt=9.0, bold=is_hl, color=_COLOR_AMBER if is_hl else _COLOR_NAVY)
+                if is_hl:
+                    r_resp.font.highlight_color = WD_COLOR_INDEX.YELLOW
+                _run(rc[4].paragraphs[0].add_run(str(b.get('deviation') or '')), name_zh=font_zh, size_pt=9.0)
+        else:
+            _add_styled_paragraph(doc, '[待人工补充：请结合第四章技术与商务要求核填偏离表]', font_zh=font_zh, highlight_manual=True, plain_blind=is_blind)
+
+    elif slot_type == 'scoring_response_outline':
+        for b in blocks:
+            if b.get('kind') == 'ai_chapter':
+                _add_doc_heading(
+                    doc,
+                    f"{b.get('chapter_no', '')} {b.get('title', '')}".strip(),
+                    level=2,
+                    heading_font_zh=heading_font,
+                    accent_rgb=accent_rgb,
+                    plain_blind=is_blind,
+                )
+                covered = b.get('covered_topics') or []
+                if covered:
+                    _add_styled_paragraph(
+                        doc,
+                        f"【评分点映射】{'；'.join(str(x) for x in covered[:5])}",
+                        font_zh=font_zh,
+                        color=_COLOR_MUTED,
+                        font_size=9.0,
+                        plain_blind=is_blind,
+                    )
+                for para_txt in _strip_duplicate_leading_title(
+                    list(b.get('paragraphs') or []),
+                    str(b.get('chapter_no') or ''),
+                    str(b.get('title') or ''),
+                ):
+                    _add_styled_paragraph(
+                        doc,
+                        str(para_txt),
+                        font_zh=font_zh,
+                        font_size=font_size,
+                        line_spacing=line_spacing,
+                        first_line_indent_pt=22.0,
+                        color=_COLOR_NAVY,
+                        plain_blind=is_blind,
+                    )
+                ai_tbl = b.get('table')
+                if isinstance(ai_tbl, dict) and ai_tbl.get('headers') and ai_tbl.get('rows'):
+                    if ai_tbl.get('title'):
+                        _add_styled_paragraph(
+                            doc,
+                            f"表：{ai_tbl['title']}",
+                            font_zh=heading_font,
+                            bold=True,
+                            font_size=10.0,
+                            color=accent_rgb,
+                            plain_blind=is_blind,
+                        )
+                    hdrs = list(ai_tbl['headers'])
+                    t_doc = doc.add_table(rows=1, cols=len(hdrs))
+                    _apply_table_grid_style(t_doc)
+                    t_doc.alignment = WD_TABLE_ALIGNMENT.CENTER
+                    col_unit = round(6.2 / max(1, len(hdrs)), 2)
+                    for idx, ht in enumerate(hdrs):
+                        c = t_doc.rows[0].cells[idx]
+                        _style_table_cell(c, width_in=col_unit)
+                        _shade(c, hdr_bg)
+                        _run(c.paragraphs[0].add_run(str(ht)), name_zh=heading_font, size_pt=9.5, bold=True, color=_COLOR_NAVY)
+                    for r_vals in ai_tbl['rows']:
+                        rc = t_doc.add_row().cells
+                        for idx, val in enumerate(r_vals[:len(hdrs)]):
+                            _style_table_cell(rc[idx], width_in=col_unit)
+                            _run(rc[idx].paragraphs[0].add_run(str(val)), name_zh=font_zh, size_pt=9.5, color=_COLOR_NAVY)
+                for sn in b.get('reference_snippets') or []:
+                    tbl = doc.add_table(rows=1, cols=1)
+                    _apply_table_grid_style(tbl)
+                    cell = tbl.rows[0].cells[0]
+                    _style_table_cell(cell, width_in=6.2)
+                    _shade(cell, 'F8FAFC')
+                    _run(cell.paragraphs[0].add_run(str(sn.get('notice') or '') + '\n'), name_zh=font_zh, size_pt=9.0, bold=True, color=_COLOR_AMBER)
+                    _run(cell.add_paragraph().add_run(str(sn.get('snippet') or '')), name_zh=font_zh, size_pt=9.0, color=_COLOR_MUTED)
+                continue
+
+            if b.get('kind') != 'scoring_topic':
+                continue
+            _add_doc_heading(
+                doc,
+                f"{b.get('title')}（{b.get('score_points')}）",
+                level=2,
+                heading_font_zh=heading_font,
+                accent_rgb=accent_rgb,
+                plain_blind=is_blind,
+            )
+            if b.get('tender_quote'):
+                _add_styled_paragraph(
+                    doc,
+                    f"招标依据：{b.get('tender_quote')}",
+                    font_zh=font_zh,
+                    color=_COLOR_MUTED,
+                    font_size=9.5,
+                    plain_blind=is_blind,
+                )
+            for line in b.get('sub_outline') or []:
+                _add_styled_paragraph(
+                    doc,
+                    f"  {line}",
+                    font_zh=font_zh,
+                    highlight_manual='[待人工补充' in line,
+                    font_size=font_size,
+                    line_spacing=line_spacing,
+                    plain_blind=is_blind,
+                )
+            for sn in b.get('reference_snippets') or []:
+                tbl = doc.add_table(rows=1, cols=1)
+                _apply_table_grid_style(tbl)
+                cell = tbl.rows[0].cells[0]
+                _style_table_cell(cell, width_in=6.2)
+                _shade(cell, 'F8FAFC')
+                p_notice = cell.paragraphs[0]
+                _run(p_notice.add_run(str(sn.get('notice') or '') + '\n'), name_zh=font_zh, size_pt=9.0, bold=True, color=_COLOR_AMBER)
+                p_snip = cell.add_paragraph()
+                _run(p_snip.add_run(str(sn.get('snippet') or '')), name_zh=font_zh, size_pt=9.0, color=_COLOR_MUTED)
+
+    elif slot_type == 'cert_ledger_appendix':
+        for b in blocks:
+            if b.get('kind') == 'manual_summary':
+                items = b.get('items') or []
+                _add_styled_paragraph(
+                    doc,
+                    f"共 {len(items)} 项待人工补充/核对确认：",
+                    font_zh=heading_font,
+                    bold=True,
+                    color=_COLOR_RED if items else _COLOR_GREEN,
+                    plain_blind=is_blind,
+                )
+                for idx, mi in enumerate(items, start=1):
+                    _add_styled_paragraph(
+                        doc,
+                        f"{idx}. [{mi.get('field')}] {mi.get('reason')}（建议：{mi.get('hint')}）",
+                        font_zh=font_zh,
+                        highlight_manual=True,
+                        font_size=9.0,
+                        plain_blind=is_blind,
+                    )
+        ledger_rows = [b for b in blocks if b.get('kind') == 'ledger_appendix_row']
+        if ledger_rows:
+            tbl = doc.add_table(rows=1, cols=4)
+            _apply_table_grid_style(tbl)
+            tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+            for i, h in enumerate(('企业台账证照', '证号', '效期类型', '原件附件')):
+                c = tbl.rows[0].cells[i]
+                _style_table_cell(c, width_in=1.55)
+                _shade(c, hdr_bg)
+                _run(c.paragraphs[0].add_run(h), name_zh=heading_font, size_pt=9.5, bold=True)
+            for lr in ledger_rows:
+                rc = tbl.add_row().cells
+                _run(rc[0].paragraphs[0].add_run(str(lr.get('cert_name') or '')), name_zh=font_zh, size_pt=9.0)
+                _run(rc[1].paragraphs[0].add_run(str(lr.get('cert_no') or '')), name_zh=font_zh, size_pt=9.0)
+                _run(rc[2].paragraphs[0].add_run(str(lr.get('valid_until') or '')), name_zh=font_zh, size_pt=9.0)
+                _run(rc[3].paragraphs[0].add_run(str(lr.get('attachment_name') or '')), name_zh=font_zh, size_pt=9.0)
+
+
+def _export_with_company_template(
+    *,
+    bp: dict[str, Any],
+    template_docx_path: str | Path,
+    layout: dict[str, Any],
+    font_zh: str,
+    heading_font: str,
+    font_size: float,
+    line_spacing: float,
+    accent_rgb: RGBColor,
+    hdr_bg: str,
+    output_path: str | Path,
+) -> Path:
+    """E46：基于企业自有 `.docx` 母版套打生成投标初稿（跨 Run 保样替换 + 锚点防重插 + 缺字槽位兜底）。"""
+    tpl_p = Path(template_docx_path)
+    if not tpl_p.is_file():
+        raise FileNotFoundError(f"企业 Word 母版文件不存在：{template_docx_path}")
+
+    doc = Document(str(tpl_p))
+    meta_mapping = {
+        'project_name': _resolve_template_meta_value('project_name', bp.get('project_name')),
+        'project_code': _resolve_template_meta_value('project_code', bp.get('project_code')),
+        'buyer_name': _resolve_template_meta_value('buyer_name', bp.get('buyer_name')),
+        'open_date': _resolve_template_meta_value('open_date', bp.get('open_date')),
+    }
+
+    all_paras, _ = _iter_docx_template_paragraphs(doc)
+    for para in all_paras:
+        _replace_placeholders_in_paragraph(para, meta_mapping)
+
+    include_appendix = bool(layout.get('append_checklist_at_end'))
+    visible_sections = [
+        sec for sec in (bp.get('sections') or [])
+        if not (sec.get('slot_type') == 'cert_ledger_appendix' and not include_appendix)
+    ]
+
+    # 仅正文段落与单元格可作为内容插入锚点，收集模板中存在哪些内容锚点
+    body_paras: list[Any] = []
+    seen_p: set[Any] = set()
+    seen_tc: set[Any] = set()
+    _collect_template_container_paragraphs(doc, body_paras, seen_p, seen_tc)
+
+    anchor_paras: list[tuple[Any, list[str]]] = []
+    found_anchor_keys: set[str] = set()
+    for para in body_paras:
+        txt = para.text or ''
+        keys_in_p: list[str] = []
+        for m in _TEMPLATE_PLACEHOLDER_RE.finditer(txt):
+            anchor_key = _TEMPLATE_CONTENT_ANCHORS.get(m.group(1))
+            if anchor_key:
+                keys_in_p.append(anchor_key)
+                found_anchor_keys.add(anchor_key)
+        if keys_in_p:
+            anchor_paras.append((para, keys_in_p))
+
+    present_dedicated = {'price', 'deviation', 'certs'} & found_anchor_keys
+    inserted_blocks: set[str] = set()
+    body_el = doc.element.body
+    clear_map = {k: '' for k in _TEMPLATE_CONTENT_ANCHORS}
+
+    def _sections_for_anchor(anchor_key: str) -> list[dict[str, Any]]:
+        if anchor_key == 'body':
+            return [
+                sec for sec in visible_sections
+                if _SLOT_TYPE_TO_TEMPLATE_ANCHOR.get(str(sec.get('slot_type') or '')) not in present_dedicated
+            ]
+        return [
+            sec for sec in visible_sections
+            if _SLOT_TYPE_TO_TEMPLATE_ANCHOR.get(str(sec.get('slot_type') or '')) == anchor_key
+        ]
+
+    for anchor_p, keys_in_p in anchor_paras:
+        parent_el = anchor_p._p.getparent()
+        for anchor_key in keys_in_p:
+            if anchor_key in inserted_blocks:
+                continue
+            inserted_blocks.add(anchor_key)
+            target_secs = _sections_for_anchor(anchor_key)
+            if not target_secs:
+                continue
+
+            has_trailing_sect = len(body_el) > 0 and body_el[-1].tag == qn('w:sectPr')
+            insert_start_idx = len(body_el) - (1 if has_trailing_sect else 0)
+            for sec_data in target_secs:
+                _render_blueprint_section(
+                    doc,
+                    sec_data,
+                    font_zh=font_zh,
+                    heading_font=heading_font,
+                    font_size=font_size,
+                    line_spacing=line_spacing,
+                    accent_rgb=accent_rgb,
+                    hdr_bg=hdr_bg,
+                    is_blind=False,
+                    hide_media=False,
+                )
+            insert_end_idx = len(body_el) - (1 if has_trailing_sect else 0)
+            new_elems = list(body_el)[insert_start_idx:insert_end_idx]
+            if parent_el is not None:
+                for el in new_elems:
+                    anchor_p._p.addprevious(el)
+
+        _replace_placeholders_in_paragraph(anchor_p, clear_map)
+        if (
+            parent_el is body_el
+            and not (anchor_p.text or '').strip()
+            and anchor_p._p.find('.//' + qn('w:drawing')) is None
+            and anchor_p._p.find('.//' + qn('w:pict')) is None
+        ):
+            body_el.remove(anchor_p._p)
+
+    if not found_anchor_keys and visible_sections:
+        if body_paras and any((p.text or '').strip() for p in body_paras):
+            doc.add_page_break()
+        for sec_data in visible_sections:
+            _render_blueprint_section(
+                doc,
+                sec_data,
+                font_zh=font_zh,
+                heading_font=heading_font,
+                font_size=font_size,
+                line_spacing=line_spacing,
+                accent_rgb=accent_rgb,
+                hdr_bg=hdr_bg,
+                is_blind=False,
+                hide_media=False,
+            )
+
+    out_p = Path(output_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(str(out_p))
+    return out_p
+
+
 def export_composed_bid_docx(
     blueprint: BidBlueprint | dict[str, Any],
     output_path: str | Path,
+    *,
+    template_docx_path: Optional[str | Path] = None,
 ) -> Path:
-    """按 Skill `skill_layout` 规范渲染独立封面 + 原生目录/标题 + 洁净标书正文 `.docx`（支持 E43 暗标素颜导出）。"""
+    """按 Skill `skill_layout` 规范渲染独立封面 + 原生目录/标题 + 洁净标书正文 `.docx`（支持 E43 暗标素颜与 E46 企业母版套打）。"""
     bp = blueprint.to_dict() if isinstance(blueprint, BidBlueprint) else dict(blueprint)
     is_blind = bool(bp.get('blind_bid_mode'))
     is_section_scope = str(bp.get('compose_scope') or (bp.get('stats') or {}).get('compose_scope') or 'full') == 'section'
+
+    if template_docx_path is not None and str(template_docx_path).strip():
+        if is_blind:
+            raise ValueError('BLIND_BID_TEMPLATE_CONFLICT: 开启暗标素颜模式时严禁套用企业 Word 母版')
+        if is_section_scope:
+            raise ValueError('SECTION_COMPOSE_TEMPLATE_UNSUPPORTED: 单章节专项补写不支持套用全书企业 Word 母版')
+
     target_sec_topic = str(bp.get('target_section_topic') or (bp.get('stats') or {}).get('target_section_topic') or '专项章节')
     blind_rules_set = set(bp.get('blind_rules') or (_BLIND_RULE_KEYS if is_blind else ()))
     blind_toc_forbidden = bool((bp.get('stats') or {}).get('blind_toc_forbidden')) if is_blind else False
@@ -2163,6 +2914,20 @@ def export_composed_bid_docx(
     accent_rgb = _COLOR_BLACK if is_blind else _hex_to_rgb(str(layout['accent_color_hex']))
     hdr_bg = str(layout['table_header_bg'])
     cover_style = str(layout['cover_style'])
+
+    if template_docx_path is not None and str(template_docx_path).strip():
+        return _export_with_company_template(
+            bp=bp,
+            template_docx_path=template_docx_path,
+            layout=layout,
+            font_zh=font_zh,
+            heading_font=heading_font,
+            font_size=font_size,
+            line_spacing=line_spacing,
+            accent_rgb=accent_rgb,
+            hdr_bg=hdr_bg,
+            output_path=output_path,
+        )
 
     def _run(run, *, name_zh: str = font_zh, size_pt: float = 10.5, bold: bool = False, color: Optional[RGBColor] = None) -> None:
         _set_run_font(run, name_zh=name_zh, size_pt=size_pt, bold=bold, color=color, plain_blind=is_blind)
@@ -2329,377 +3094,18 @@ def export_composed_bid_docx(
         slot_type = sec_data.get('slot_type')
         if slot_type == 'cert_ledger_appendix' and not layout.get('append_checklist_at_end'):
             continue
-
-        _add_doc_heading(
+        _render_blueprint_section(
             doc,
-            str(sec_data.get('title') or ''),
-            level=1,
-            heading_font_zh=heading_font,
+            sec_data,
+            font_zh=font_zh,
+            heading_font=heading_font,
+            font_size=font_size,
+            line_spacing=line_spacing,
             accent_rgb=accent_rgb,
-            plain_blind=is_blind,
+            hdr_bg=hdr_bg,
+            is_blind=is_blind,
+            hide_media=hide_media,
         )
-        blocks = sec_data.get('content_blocks') or []
-
-        if slot_type in ('cover_and_letter', 'price_placeholder'):
-            kv_rows = [b for b in blocks if b.get('kind') in ('meta', 'placeholder', 'price_row')]
-            if kv_rows:
-                tbl = doc.add_table(rows=1, cols=2)
-                tbl.style = 'Table Grid'
-                tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-                headers_kv = ('响应项目 / 条款', '拟响应内容与核对占位')
-                for i, h_txt in enumerate(headers_kv):
-                    c = tbl.rows[0].cells[i]
-                    _style_table_cell(c, width_in=2.1 if i == 0 else 4.2)
-                    _shade(c, hdr_bg)
-                    r = c.paragraphs[0].add_run(h_txt)
-                    _run(r, name_zh=heading_font, size_pt=10, bold=True, color=_COLOR_NAVY)
-                for item in kv_rows:
-                    rc = tbl.add_row().cells
-                    _style_table_cell(rc[0], width_in=2.1)
-                    _style_table_cell(rc[1], width_in=4.2)
-                    r0 = rc[0].paragraphs[0].add_run(str(item.get('label') or ''))
-                    _run(r0, name_zh=font_zh, size_pt=10, bold=True, color=_COLOR_NAVY)
-                    r1 = rc[1].paragraphs[0].add_run(str(item.get('value') or ''))
-                    is_hl = bool(item.get('highlight')) and not is_blind
-                    _run(r1, name_zh=font_zh, size_pt=10, bold=is_hl, color=_COLOR_RED if is_hl else _COLOR_NAVY)
-                    if is_hl:
-                        r1.font.highlight_color = WD_COLOR_INDEX.YELLOW
-            for b in blocks:
-                if b.get('kind') == 'paragraph':
-                    _add_styled_paragraph(
-                        doc,
-                        str(b.get('text') or ''),
-                        font_zh=font_zh,
-                        color=_COLOR_AMBER if b.get('highlight') else _COLOR_NAVY,
-                        highlight_manual=bool(b.get('highlight')),
-                        font_size=font_size,
-                        line_spacing=line_spacing,
-                        first_line_indent_pt=22.0,
-                        plain_blind=is_blind,
-                    )
-
-        elif slot_type == 'qualification_checklist':
-            cert_rows = [b for b in blocks if b.get('kind') == 'cert_row']
-            if cert_rows:
-                _add_styled_paragraph(
-                    doc,
-                    (
-                        '以下为本项目所需资格与资质证明总览索引（暗标模式已按规则隐去证照原件扫描图与 Logo 标识）。'
-                        if hide_media
-                        else '以下为本项目所需资格与资质证明总览索引；每项证明材料的独立附页（原件扫描图或标准粘贴装订框）紧随索引表按序号逐一单列，确保满足 A4 全幅清晰审阅要求。'
-                    ),
-                    font_zh=font_zh,
-                    color=_COLOR_MUTED,
-                    font_size=9.5,
-                    plain_blind=is_blind,
-                )
-                _add_doc_heading(
-                    doc,
-                    '2.0 资格与资质证明文件总览索引表',
-                    level=2,
-                    heading_font_zh=heading_font,
-                    accent_rgb=accent_rgb,
-                    plain_blind=is_blind,
-                )
-                tbl = doc.add_table(rows=1, cols=6)
-                tbl.style = 'Table Grid'
-                tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-                col_w = (0.45, 1.4, 0.95, 1.65, 0.95, 0.9)
-                headers = ('序号', '招标所需证照/资质', '要求角色', '台账核对结果', '有效期/证号', '附页 / 原件')
-                for i, h in enumerate(headers):
-                    c = tbl.rows[0].cells[i]
-                    _style_table_cell(c, width_in=col_w[i])
-                    _shade(c, hdr_bg)
-                    r = c.paragraphs[0].add_run(h)
-                    _run(r, name_zh=heading_font, size_pt=9.0, bold=True, color=_COLOR_NAVY)
-
-                resolved_imgs: dict[int, Optional[Path]] = {}
-                for idx, b in enumerate(cert_rows, start=1):
-                    img_p = None if hide_media else _resolve_embeddable_image_path(b.get('attachment_path'))
-                    resolved_imgs[idx] = img_p
-                    role_txt = str(
-                        b.get('role_label')
-                        or _format_cert_roles_label(b.get('requirement_roles'), str(b.get('requirement_level') or 'bonus'))
-                    )
-                    rc = tbl.add_row().cells
-                    for i in range(6):
-                        _style_table_cell(rc[i], width_in=col_w[i])
-                    _run(rc[0].paragraphs[0].add_run(str(idx)), name_zh=font_zh, size_pt=9.0)
-                    _run(rc[1].paragraphs[0].add_run(str(b.get('cert_name') or '')), name_zh=font_zh, size_pt=9.0)
-                    _run(rc[2].paragraphs[0].add_run(role_txt), name_zh=font_zh, size_pt=9.0)
-                    st = str(b.get('ledger_status') or '')
-                    r_st = rc[3].paragraphs[0].add_run(str(b.get('display_status') or ''))
-                    col_st = _COLOR_GREEN if st == 'valid' else (_COLOR_RED if st in ('expired', 'not_in_ledger') else _COLOR_AMBER)
-                    _run(r_st, name_zh=font_zh, size_pt=8.8, bold=(st != 'valid'), color=col_st)
-                    _run(rc[4].paragraphs[0].add_run(f"{b.get('valid_until') or '—'}\n{b.get('cert_no') or ''}".strip()), name_zh=font_zh, size_pt=8.8)
-                    att_flag = '暗标隐图' if hide_media else ('已嵌图' if img_p is not None else ('PDF原件' if b.get('has_attachment') else '待粘贴'))
-                    _run(rc[5].paragraphs[0].add_run(f"见 2.{idx}\n({att_flag})"), name_zh=font_zh, size_pt=8.8)
-
-                for idx, b in enumerate(cert_rows, start=1):
-                    c_title = str(b.get('cert_name') or '证明文件')
-                    role_txt = str(
-                        b.get('role_label')
-                        or _format_cert_roles_label(b.get('requirement_roles'), str(b.get('requirement_level') or 'bonus'))
-                    )
-                    _add_doc_heading(
-                        doc,
-                        f"2.{idx} {c_title}",
-                        level=2,
-                        heading_font_zh=heading_font,
-                        accent_rgb=accent_rgb,
-                        plain_blind=is_blind,
-                    )
-                    _add_styled_paragraph(
-                        doc,
-                        f"要求角色：{role_txt} ｜ 台账核对：{b.get('display_status') or '待核对'}",
-                        font_zh=font_zh,
-                        color=_COLOR_MUTED,
-                        font_size=9.5,
-                        plain_blind=is_blind,
-                    )
-                    img_p = resolved_imgs.get(idx)
-                    inserted_pic = False
-                    if img_p is not None and not hide_media:
-                        try:
-                            p_pic = doc.add_paragraph()
-                            p_pic.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                            _apply_para_spacing(p_pic, space_before=6, space_after=4)
-                            p_pic.add_run().add_picture(str(img_p), width=Inches(5.4))
-                            _add_styled_paragraph(
-                                doc,
-                                f"【台账自动关联原件扫描图：{b.get('attachment_name') or img_p.name}】",
-                                font_zh=font_zh,
-                                color=_COLOR_GREEN,
-                                font_size=9.0,
-                                plain_blind=is_blind,
-                            )
-                            inserted_pic = True
-                        except Exception:
-                            inserted_pic = False
-
-                    if not inserted_pic:
-                        if hide_media:
-                            _add_styled_paragraph(
-                                doc,
-                                f"[暗标模式纯文字清单占位：{c_title} — 已按暗标规则隐去扫描件图片与企业印章图标]",
-                                font_zh=font_zh,
-                                font_size=9.5,
-                                plain_blind=is_blind,
-                            )
-                        else:
-                            box_tbl = doc.add_table(rows=1, cols=1)
-                            box_tbl.style = 'Table Grid'
-                            box_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-                            cell = box_tbl.rows[0].cells[0]
-                            if b.get('has_attachment'):
-                                _style_table_cell(cell, pad_v_dxa=260, pad_h_dxa=180, width_in=6.2)
-                                _shade(cell, 'F8FAFC')
-                                p_box = cell.paragraphs[0]
-                                p_box.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                                _run(
-                                    p_box.add_run(
-                                        f"【已关联企业台账原件：{b.get('attachment_name') or '已上传附件'}】\n"
-                                        f"本证照非图片格式（如 PDF 原件），请打印导出后按 2.{idx} 位置随正本加盖公章装订。"
-                                    ),
-                                    name_zh=font_zh,
-                                    size_pt=9.5,
-                                    color=_COLOR_NAVY,
-                                )
-                            else:
-                                _style_table_cell(cell, pad_v_dxa=380, pad_h_dxa=180, width_in=6.2)
-                                p_box = cell.paragraphs[0]
-                                p_box.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                                _run(
-                                    p_box.add_run(
-                                        f"【{c_title} 原件扫描件 / 复印件粘贴区（附页 2.{idx}）】\n\n"
-                                        f"[待人工补充：请在此处整页粘贴有效期内清晰彩色扫描件或复印件并加盖投标人公章]"
-                                    ),
-                                    name_zh=font_zh,
-                                    size_pt=10.0,
-                                    bold=True,
-                                    color=_COLOR_AMBER,
-                                )
-            else:
-                _add_styled_paragraph(doc, '[待人工补充：未提取到明确资格证照，请核对招标文件原文]', font_zh=font_zh, highlight_manual=True, plain_blind=is_blind)
-
-        elif slot_type == 'deviation_table':
-            dev_rows = [b for b in blocks if b.get('kind') == 'deviation_row']
-            if dev_rows:
-                tbl = doc.add_table(rows=1, cols=5)
-                tbl.style = 'Table Grid'
-                tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-                col_w = (0.55, 0.95, 2.2, 1.75, 0.85)
-                for i, h in enumerate(('序号', '条款号', '招标实质性要求', '我方响应（初稿）', '偏离状态')):
-                    c = tbl.rows[0].cells[i]
-                    _style_table_cell(c, width_in=col_w[i])
-                    _shade(c, hdr_bg)
-                    _run(c.paragraphs[0].add_run(h), name_zh=heading_font, size_pt=9.5, bold=True, color=_COLOR_NAVY)
-                for b in dev_rows:
-                    rc = tbl.add_row().cells
-                    for i in range(5):
-                        _style_table_cell(rc[i], width_in=col_w[i])
-                    _run(rc[0].paragraphs[0].add_run(str(b.get('seq') or '')), name_zh=font_zh, size_pt=9.0)
-                    _run(rc[1].paragraphs[0].add_run(str(b.get('clause_no') or '')), name_zh=font_zh, size_pt=9.0)
-                    _run(rc[2].paragraphs[0].add_run(str(b.get('tender_requirement') or '')), name_zh=font_zh, size_pt=9.0)
-                    r_resp = rc[3].paragraphs[0].add_run(str(b.get('bid_response') or ''))
-                    is_hl = bool(b.get('highlight')) and '[AI草稿' not in str(b.get('bid_response') or '') and not is_blind
-                    _run(r_resp, name_zh=font_zh, size_pt=9.0, bold=is_hl, color=_COLOR_AMBER if is_hl else _COLOR_NAVY)
-                    if is_hl:
-                        r_resp.font.highlight_color = WD_COLOR_INDEX.YELLOW
-                    _run(rc[4].paragraphs[0].add_run(str(b.get('deviation') or '')), name_zh=font_zh, size_pt=9.0)
-            else:
-                _add_styled_paragraph(doc, '[待人工补充：请结合第四章技术与商务要求核填偏离表]', font_zh=font_zh, highlight_manual=True, plain_blind=is_blind)
-
-        elif slot_type == 'scoring_response_outline':
-            for b in blocks:
-                if b.get('kind') == 'ai_chapter':
-                    _add_doc_heading(
-                        doc,
-                        f"{b.get('chapter_no', '')} {b.get('title', '')}".strip(),
-                        level=2,
-                        heading_font_zh=heading_font,
-                        accent_rgb=accent_rgb,
-                        plain_blind=is_blind,
-                    )
-                    covered = b.get('covered_topics') or []
-                    if covered:
-                        _add_styled_paragraph(
-                            doc,
-                            f"【评分点映射】{'；'.join(str(x) for x in covered[:5])}",
-                            font_zh=font_zh,
-                            color=_COLOR_MUTED,
-                            font_size=9.0,
-                            plain_blind=is_blind,
-                        )
-                    for para_txt in _strip_duplicate_leading_title(
-                        list(b.get('paragraphs') or []),
-                        str(b.get('chapter_no') or ''),
-                        str(b.get('title') or ''),
-                    ):
-                        _add_styled_paragraph(
-                            doc,
-                            str(para_txt),
-                            font_zh=font_zh,
-                            font_size=font_size,
-                            line_spacing=line_spacing,
-                            first_line_indent_pt=22.0,
-                            color=_COLOR_NAVY,
-                            plain_blind=is_blind,
-                        )
-                    ai_tbl = b.get('table')
-                    if isinstance(ai_tbl, dict) and ai_tbl.get('headers') and ai_tbl.get('rows'):
-                        if ai_tbl.get('title'):
-                            _add_styled_paragraph(
-                                doc,
-                                f"表：{ai_tbl['title']}",
-                                font_zh=heading_font,
-                                bold=True,
-                                font_size=10.0,
-                                color=accent_rgb,
-                                plain_blind=is_blind,
-                            )
-                        hdrs = list(ai_tbl['headers'])
-                        t_doc = doc.add_table(rows=1, cols=len(hdrs))
-                        t_doc.style = 'Table Grid'
-                        t_doc.alignment = WD_TABLE_ALIGNMENT.CENTER
-                        col_unit = round(6.2 / max(1, len(hdrs)), 2)
-                        for idx, ht in enumerate(hdrs):
-                            c = t_doc.rows[0].cells[idx]
-                            _style_table_cell(c, width_in=col_unit)
-                            _shade(c, hdr_bg)
-                            _run(c.paragraphs[0].add_run(str(ht)), name_zh=heading_font, size_pt=9.5, bold=True, color=_COLOR_NAVY)
-                        for r_vals in ai_tbl['rows']:
-                            rc = t_doc.add_row().cells
-                            for idx, val in enumerate(r_vals[:len(hdrs)]):
-                                _style_table_cell(rc[idx], width_in=col_unit)
-                                _run(rc[idx].paragraphs[0].add_run(str(val)), name_zh=font_zh, size_pt=9.5, color=_COLOR_NAVY)
-                    for sn in b.get('reference_snippets') or []:
-                        tbl = doc.add_table(rows=1, cols=1)
-                        tbl.style = 'Table Grid'
-                        cell = tbl.rows[0].cells[0]
-                        _style_table_cell(cell, width_in=6.2)
-                        _shade(cell, 'F8FAFC')
-                        _run(cell.paragraphs[0].add_run(str(sn.get('notice') or '') + '\n'), name_zh=font_zh, size_pt=9.0, bold=True, color=_COLOR_AMBER)
-                        _run(cell.add_paragraph().add_run(str(sn.get('snippet') or '')), name_zh=font_zh, size_pt=9.0, color=_COLOR_MUTED)
-                    continue
-
-                if b.get('kind') != 'scoring_topic':
-                    continue
-                _add_doc_heading(
-                    doc,
-                    f"{b.get('title')}（{b.get('score_points')}）",
-                    level=2,
-                    heading_font_zh=heading_font,
-                    accent_rgb=accent_rgb,
-                    plain_blind=is_blind,
-                )
-                if b.get('tender_quote'):
-                    _add_styled_paragraph(
-                        doc,
-                        f"招标依据：{b.get('tender_quote')}",
-                        font_zh=font_zh,
-                        color=_COLOR_MUTED,
-                        font_size=9.5,
-                        plain_blind=is_blind,
-                    )
-                for line in b.get('sub_outline') or []:
-                    _add_styled_paragraph(
-                        doc,
-                        f"  {line}",
-                        font_zh=font_zh,
-                        highlight_manual='[待人工补充' in line,
-                        font_size=font_size,
-                        line_spacing=line_spacing,
-                        plain_blind=is_blind,
-                    )
-                for sn in b.get('reference_snippets') or []:
-                    tbl = doc.add_table(rows=1, cols=1)
-                    tbl.style = 'Table Grid'
-                    cell = tbl.rows[0].cells[0]
-                    _style_table_cell(cell, width_in=6.2)
-                    _shade(cell, 'F8FAFC')
-                    p_notice = cell.paragraphs[0]
-                    _run(p_notice.add_run(str(sn.get('notice') or '') + '\n'), name_zh=font_zh, size_pt=9.0, bold=True, color=_COLOR_AMBER)
-                    p_snip = cell.add_paragraph()
-                    _run(p_snip.add_run(str(sn.get('snippet') or '')), name_zh=font_zh, size_pt=9.0, color=_COLOR_MUTED)
-
-        elif slot_type == 'cert_ledger_appendix':
-            for b in blocks:
-                if b.get('kind') == 'manual_summary':
-                    items = b.get('items') or []
-                    _add_styled_paragraph(
-                        doc,
-                        f"共 {len(items)} 项待人工补充/核对确认：",
-                        font_zh=heading_font,
-                        bold=True,
-                        color=_COLOR_RED if items else _COLOR_GREEN,
-                        plain_blind=is_blind,
-                    )
-                    for idx, mi in enumerate(items, start=1):
-                        _add_styled_paragraph(
-                            doc,
-                            f"{idx}. [{mi.get('field')}] {mi.get('reason')}（建议：{mi.get('hint')}）",
-                            font_zh=font_zh,
-                            highlight_manual=True,
-                            font_size=9.0,
-                            plain_blind=is_blind,
-                        )
-            ledger_rows = [b for b in blocks if b.get('kind') == 'ledger_appendix_row']
-            if ledger_rows:
-                tbl = doc.add_table(rows=1, cols=4)
-                tbl.style = 'Table Grid'
-                tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-                for i, h in enumerate(('企业台账证照', '证号', '效期类型', '原件附件')):
-                    c = tbl.rows[0].cells[i]
-                    _style_table_cell(c, width_in=1.55)
-                    _shade(c, hdr_bg)
-                    _run(c.paragraphs[0].add_run(h), name_zh=heading_font, size_pt=9.5, bold=True)
-                for lr in ledger_rows:
-                    rc = tbl.add_row().cells
-                    _run(rc[0].paragraphs[0].add_run(str(lr.get('cert_name') or '')), name_zh=font_zh, size_pt=9.0)
-                    _run(rc[1].paragraphs[0].add_run(str(lr.get('cert_no') or '')), name_zh=font_zh, size_pt=9.0)
-                    _run(rc[2].paragraphs[0].add_run(str(lr.get('valid_until') or '')), name_zh=font_zh, size_pt=9.0)
-                    _run(rc[3].paragraphs[0].add_run(str(lr.get('attachment_name') or '')), name_zh=font_zh, size_pt=9.0)
 
     if is_blind:
         _strip_docx_ooxml_special_styles(doc)

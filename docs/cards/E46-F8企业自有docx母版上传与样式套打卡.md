@@ -1,6 +1,6 @@
 # E46 · F8 企业自有 `.docx` 母版上传与样式套打卡
 
-> 状态：**已立卡待派发（二期计划卡）** ｜ 代码基线：`0454233`（E49 已入库基线，以当前工作区最新文件为准，严禁凭旧快照覆盖 `types.ts`/`index.ts`/`BidComposerView.vue` 等已演进内容） ｜ 串行约束：**涉及 `types.ts`/`index.ts`/`schemas.py`/`BidComposerView.vue`/`components.d.ts`，须独立串行实施**
+> 状态：**已验收完成（二期交付卡）** ｜ 代码基线：`ecb0175`（基于 E49 `0454233` 与卡片基线 `ecb0175` 实施并全绿验收） ｜ 串行约束：**涉及 `types.ts`/`index.ts`/`schemas.py`/`BidComposerView.vue`/`components.d.ts`，已先于 E50 独立串行完成**
 > 架构来源：依据 `HANDOVER.md` §5.14（2026-11-18 架构边界裁决）由 E38「Skill 版式约束 + AI 动态控制」演进为二期**企业自有 `.docx` 母版套打**能力。
 
 ---
@@ -101,3 +101,15 @@
 - `frontend/src/api/types.ts`、`frontend/src/api/index.ts`、`frontend/src/views/BidComposerView.vue`、`frontend/src/components.d.ts`
 - `tests/test_e46_composer_template_docx.py`（新增）
 - 文档：`HANDOVER.md`、`INTERFACE.md`、`FRONTEND.md`、`docs/cards/E46-F8企业自有docx母版上传与样式套打卡.md`
+
+---
+
+## 5. 验收记录（2026-11-24 实测）
+
+1. **专项离线测试（`tests/test_e46_composer_template_docx.py`）**：`3 passed`（`4.53s`）：
+   - 跨 `<w:r>` 保样替换（`{{` + `project_` + `name}}` 首 Run 红色微软雅黑保留）、纵向合并表格 `cell._tc` 去重与 Section 页眉/页脚全覆盖，`{{`/`}}` 零残留，双 `{{BIDGUARD_BODY}}` 防重插仅生成一次正文；
+   - `project_code=''` / `open_date=None` / `buyer_name=''` 回退 `[待人工填报：...]`，分块锚点（`CERTS` / `PRICE` / `DEVIATION` / `BODY`）按位单次插入，无锚点母版文末分页追加，core 层互斥抛 `BLIND_BID_TEMPLATE_CONFLICT` / `SECTION_COMPOSE_TEMPLATE_UNSUPPORTED`；
+   - API 端点全链路验证：ZIP 魔数拒收 `422 INVALID_TEMPLATE_DOCX`、1MB 分块流式超限 `422 FILE_TOO_LARGE`、上传/列表/删除与母版套打生成下载成功且无宿主绝对路径外泄、跨租户引用/删除返回 `404 TEMPLATE_NOT_FOUND`、暗标/单章与母版并发提交立即拦截 `422`。
+2. **全量回归与前端构建**：
+   - 全量 `.venv\Scripts\python.exe -m pytest tests/ -q --tb=short`：**`371 passed, 1 skipped`（共 372 项 / 55 个 `test_*.py`，耗时 `576.79s`）**，唯一 skipped 为依赖外部路径的 E41 环境门禁探针，E37/E38/E39/E41/E43/E45 零回归；
+   - 前端 `npm --prefix frontend run build`：`vue-tsc --noEmit && vite build` **`1886` 模块、`9.74s` 零错误完成**，`git diff frontend/src/components.d.ts` 为空。

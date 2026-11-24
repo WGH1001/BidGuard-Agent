@@ -897,12 +897,31 @@ class IndicatorApproveRequest(BaseModel):
     review_note: Optional[str] = Field(default=None, max_length=500)
 
 
+class ComposerTemplateOut(BaseModel):
+    template_id: str
+    name: str
+    original_filename: str
+    placeholders_detected: list[str] = Field(default_factory=list)
+    unknown_placeholders: list[str] = Field(default_factory=list)
+    has_header_footer: bool = False
+    uploaded_by: Optional[str] = None
+    created_at: Optional[str] = None
+    size_bytes: int = 0
+
+
+class ComposerTemplateListOut(BaseModel):
+    total: int = 0
+    items: list[ComposerTemplateOut] = Field(default_factory=list)
+
+
 class ComposeDraftSummaryOut(BaseModel):
     id: int
     tenant_id: int
     user_id: Optional[int] = None
     skill_id: Optional[int] = None
     skill_name: str = ''
+    template_id: Optional[str] = None
+    template_name: Optional[str] = None
     biz_line: str = 'general'
     use_indicator_library: bool = False
     blind_bid_mode: bool = False

@@ -29,6 +29,8 @@ import type {
   ComposerSkillListOut,
   ComposerSkillOut,
   ComposerSkillUpsertPayload,
+  ComposerTemplateListOut,
+  ComposerTemplateOut,
   DashboardStatsOut,
   DeliverIncludeKey,
   DeviationExportOut,
@@ -724,6 +726,22 @@ export const composerApi = {
       headers: { 'Content-Type': 'multipart/form-data' },
     })
   },
+  listTemplates(): Promise<ComposerTemplateListOut> {
+    return get<ComposerTemplateListOut>('/composer/templates')
+  },
+  uploadTemplate(file: File, name?: string): Promise<ComposerTemplateOut> {
+    const fd = new FormData()
+    fd.append('file', file, file.name)
+    if (name && name.trim()) {
+      fd.append('name', name.trim())
+    }
+    return post<ComposerTemplateOut>('/composer/templates', fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    })
+  },
+  deleteTemplate(templateId: string): Promise<OkResponse> {
+    return del<OkResponse>(`/composer/templates/${encodeURIComponent(templateId)}`)
+  },
   generate(payload: {
     tenderFile?: File | null
     taskId?: number | null
@@ -737,6 +755,7 @@ export const composerApi = {
     title?: string
     packageNo?: number | null
     skillId?: number | null
+    templateId?: string | null
     useAi?: boolean
     useIndicatorLibrary?: boolean
     blindBidMode?: boolean
@@ -772,6 +791,9 @@ export const composerApi = {
     }
     if (typeof payload.skillId === 'number' && payload.skillId > 0) {
       fd.append('skill_id', String(payload.skillId))
+    }
+    if (payload.templateId && payload.templateId.trim()) {
+      fd.append('template_id', payload.templateId.trim())
     }
     fd.append('use_ai', payload.useAi !== false ? 'true' : 'false')
     fd.append('use_indicator_library', payload.useIndicatorLibrary ? 'true' : 'false')

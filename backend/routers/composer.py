@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+import re
 import shutil
+import threading
 from typing import Any, Optional
+import uuid
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
@@ -28,6 +32,8 @@ from backend.schemas import (
     ComposerSkillListOut,
     ComposerSkillOut,
     ComposerSkillUpsertRequest,
+    ComposerTemplateListOut,
+    ComposerTemplateOut,
     ComposeDraftDetailOut,
     ComposeDraftListOut,
     ComposeDraftSummaryOut,
@@ -55,6 +61,7 @@ from core.bid_composer import (
     _normalize_custom_words,
     compose_bid_blueprint,
     export_composed_bid_docx,
+    inspect_docx_template,
 )
 from core.composer_skills import (
     BUILTIN_WRITING_SKILLS,
@@ -81,9 +88,13 @@ _ALLOWED_EXTS = {'.docx', '.pdf', '.txt'}
 _ALLOWED_SKILL_EXTS = {'.md', '.markdown', '.txt', '.json'}
 _MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100MB
 _MAX_SKILL_BYTES = 256 * 1024          # 256KB
+_MAX_TEMPLATE_BYTES = 50 * 1024 * 1024 # 50MB
 _COMPOSER_UPLOADS_ROOT = (PROJECT_ROOT / 'data' / 'uploads' / 'composer').resolve()
+_COMPOSER_TEMPLATES_ROOT = (PROJECT_ROOT / 'data' / 'composer_templates').resolve()
 _COMPOSER_OUTPUT_ROOT = (PROJECT_ROOT / 'output' / 'composer').resolve()
 _DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+_TEMPLATE_MANIFEST_LOCK = threading.Lock()
+_SAFE_STEM_RE = re.compile(r'[^0-9A-Za-z\u4e00-\u9fff_-]+')
 
 
 def _utc_now() -> datetime:
@@ -213,6 +224,8 @@ def _to_summary_out(row: BidComposeDraft) -> ComposeDraftSummaryOut:
         user_id=row.user_id,
         skill_id=row.skill_id,
         skill_name=str(stats.get('skill_name') or bp.get('skill_name') or ''),
+        template_id=(stats.get('template_id') or bp.get('template_id')),
+        template_name=(stats.get('template_name') or bp.get('template_name')),
         biz_line=normalize_skill_biz_line(stats.get('biz_line') or 'general'),
         use_indicator_library=bool(stats.get('use_indicator_library', False)),
         blind_bid_mode=bool(bp.get('blind_bid_mode') or stats.get('blind_bid_applied', False)),
@@ -738,6 +751,234 @@ def _parse_blind_json_list(raw_json: Optional[str], field_name: str) -> Optional
     return [str(x).strip() for x in parsed if str(x or '').strip()]
 
 
+def _tenant_templates_dir(tenant_id: int) -> Path:
+    t_dir = (_COMPOSER_TEMPLATES_ROOT / str(int(tenant_id))).resolve()
+    if not t_dir.is_relative_to(_COMPOSER_TEMPLATES_ROOT):
+        raise HTTPException(status_code=422, detail={'code': 'PATH_TRAVERSAL', 'message': '非法母版目录'})
+    return t_dir
+
+
+def _read_template_manifest_unlocked(tenant_id: int) -> list[dict[str, Any]]:
+    t_dir = _tenant_templates_dir(tenant_id)
+    m_path = t_dir / 'manifest.json'
+    if not m_path.is_file():
+        return []
+    try:
+        raw = json.loads(m_path.read_text(encoding='utf-8'))
+    except Exception:
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [it for it in raw if isinstance(it, dict) and str(it.get('template_id') or '').strip()]
+
+
+def _write_template_manifest_unlocked(tenant_id: int, items: list[dict[str, Any]]) -> None:
+    t_dir = _tenant_templates_dir(tenant_id)
+    t_dir.mkdir(parents=True, exist_ok=True)
+    m_path = t_dir / 'manifest.json'
+    tmp_path = t_dir / f"manifest.{uuid.uuid4().hex[:8]}.tmp"
+    payload = json.dumps(items, ensure_ascii=False, indent=2)
+    with tmp_path.open('w', encoding='utf-8', newline='\n') as fp:
+        fp.write(payload)
+        fp.write('\n')
+    os.replace(tmp_path, m_path)
+
+
+def _template_item_to_out(item: dict[str, Any]) -> ComposerTemplateOut:
+    return ComposerTemplateOut(
+        template_id=str(item.get('template_id') or ''),
+        name=str(item.get('name') or '企业投标母版'),
+        original_filename=str(item.get('original_filename') or 'template.docx'),
+        placeholders_detected=[str(x) for x in (item.get('placeholders_detected') or [])],
+        unknown_placeholders=[str(x) for x in (item.get('unknown_placeholders') or [])],
+        has_header_footer=bool(item.get('has_header_footer')),
+        uploaded_by=item.get('uploaded_by'),
+        created_at=item.get('created_at'),
+        size_bytes=int(item.get('size_bytes') or 0),
+    )
+
+
+def _resolve_template_abs(rel_p: str) -> Path:
+    raw = str(rel_p or '').strip()
+    if not raw:
+        return Path('')
+    if raw.startswith('data/'):
+        return resolve_project_path(raw)
+    return (_COMPOSER_TEMPLATES_ROOT / raw).resolve()
+
+
+def _resolve_tenant_template_or_404(tenant_id: int, template_id: str) -> tuple[dict[str, Any], Path]:
+    tpl_clean = str(template_id or '').strip()
+    if not tpl_clean or '/' in tpl_clean or '\\' in tpl_clean or '..' in tpl_clean:
+        raise HTTPException(
+            status_code=404,
+            detail={'code': 'TEMPLATE_NOT_FOUND', 'message': '选定的企业 Word 母版不存在或无权访问'},
+        )
+    t_dir = _tenant_templates_dir(tenant_id)
+    with _TEMPLATE_MANIFEST_LOCK:
+        items = _read_template_manifest_unlocked(tenant_id)
+    hit = next((it for it in items if str(it.get('template_id')) == tpl_clean), None)
+    if hit is None:
+        raise HTTPException(
+            status_code=404,
+            detail={'code': 'TEMPLATE_NOT_FOUND', 'message': '选定的企业 Word 母版不存在或无权访问'},
+        )
+    rel_p = str(hit.get('file_rel_path') or '').strip()
+    abs_p = _resolve_template_abs(rel_p) if rel_p else Path('')
+    if not rel_p or not abs_p.is_file() or not abs_p.is_relative_to(t_dir):
+        raise HTTPException(
+            status_code=404,
+            detail={'code': 'TEMPLATE_NOT_FOUND', 'message': '企业 Word 母版磁盘文件已不存在，请重新上传'},
+        )
+    return dict(hit), abs_p
+
+
+@router.get('/templates', response_model=ComposerTemplateListOut)
+def list_composer_templates(
+    current_user: AuthUser = Depends(get_current_user),
+) -> ComposerTemplateListOut:
+    """E46：列出当前租户已上传的企业自有 `.docx` 投标母版。"""
+    tenant_id = int(current_user.tenant_id)
+    t_dir = _tenant_templates_dir(tenant_id)
+    with _TEMPLATE_MANIFEST_LOCK:
+        items = _read_template_manifest_unlocked(tenant_id)
+    valid_out: list[ComposerTemplateOut] = []
+    for it in items:
+        rel_p = str(it.get('file_rel_path') or '').strip()
+        abs_p = _resolve_template_abs(rel_p) if rel_p else Path('')
+        if rel_p and abs_p.is_file() and abs_p.is_relative_to(t_dir):
+            valid_out.append(_template_item_to_out(it))
+    valid_out.sort(key=lambda x: str(x.created_at or ''), reverse=True)
+    return ComposerTemplateListOut(total=len(valid_out), items=valid_out)
+
+
+@router.post('/templates', response_model=ComposerTemplateOut)
+def upload_composer_template(
+    file: UploadFile = File(...),
+    name: Optional[str] = Form(default=None),
+    current_user: AuthUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ComposerTemplateOut:
+    """E46：按租户流式上传并解析企业自有 `.docx` 投标母版（禁止触发 OCR）。"""
+    orig_name = Path(file.filename or 'template.docx').name
+    ext = Path(orig_name).suffix.lower()
+    if ext != '.docx':
+        raise HTTPException(
+            status_code=422,
+            detail={'code': 'INVALID_TEMPLATE_DOCX', 'message': f"企业母版仅支持 .docx 格式，收到：{orig_name}"},
+        )
+
+    max_mb = max(1, _MAX_TEMPLATE_BYTES // (1024 * 1024))
+    content = read_upload_bytes_limited(
+        file,
+        max_bytes=_MAX_TEMPLATE_BYTES,
+        empty_message='母版文件不能为空',
+        too_large_message=f"母版文件体积超出限制（最大 {max_mb}MB）",
+    )
+    if content[:4] != b'PK\x03\x04':
+        raise HTTPException(
+            status_code=422,
+            detail={'code': 'INVALID_TEMPLATE_DOCX', 'message': '无效的 .docx 文件（ZIP 文件头校验失败）'},
+        )
+
+    tenant_id = int(current_user.tenant_id)
+    t_dir = _tenant_templates_dir(tenant_id)
+    t_dir.mkdir(parents=True, exist_ok=True)
+    tpl_id = f"tpl_{uuid.uuid4().hex[:12]}"
+    safe_stem = _SAFE_STEM_RE.sub('_', Path(orig_name).stem).strip('_')[:48] or 'template'
+    dest_abs = (t_dir / f"{tpl_id}_{safe_stem}.docx").resolve()
+    if not dest_abs.is_relative_to(t_dir):
+        raise HTTPException(status_code=422, detail={'code': 'PATH_TRAVERSAL', 'message': '非法母版存储路径'})
+
+    dest_abs.write_bytes(content)
+    try:
+        scan_info = inspect_docx_template(dest_abs)
+    except Exception as exc:
+        dest_abs.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=422,
+            detail={'code': 'INVALID_TEMPLATE_DOCX', 'message': f".docx 母版解析失败：{exc}"},
+        ) from exc
+
+    rel_path = dest_abs.relative_to(_COMPOSER_TEMPLATES_ROOT).as_posix()
+    disp_name = (name or '').strip()[:120] or Path(orig_name).stem[:120] or '企业投标母版'
+    entry: dict[str, Any] = {
+        'template_id': tpl_id,
+        'name': disp_name,
+        'original_filename': orig_name[:200],
+        'file_rel_path': rel_path,
+        'placeholders_detected': list(scan_info.get('placeholders_detected') or []),
+        'unknown_placeholders': list(scan_info.get('unknown_placeholders') or []),
+        'has_header_footer': bool(scan_info.get('has_header_footer')),
+        'uploaded_by': str(current_user.get('username') or ''),
+        'created_at': _utc_now().isoformat(),
+        'size_bytes': len(content),
+    }
+
+    with _TEMPLATE_MANIFEST_LOCK:
+        items = _read_template_manifest_unlocked(tenant_id)
+        items.append(entry)
+        _write_template_manifest_unlocked(tenant_id, items)
+
+    record_audit(
+        db,
+        action='upload_composer_template',
+        tenant_id=tenant_id,
+        user_id=current_user.get('id'),
+        target=f"composer_template:{tpl_id}",
+        detail_json={
+            'name': disp_name,
+            'size_bytes': len(content),
+            'placeholders_detected': entry['placeholders_detected'],
+            'has_header_footer': entry['has_header_footer'],
+        },
+    )
+    return _template_item_to_out(entry)
+
+
+@router.delete('/templates/{template_id}', response_model=OkResponse)
+def delete_composer_template(
+    template_id: str,
+    current_user: AuthUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> OkResponse:
+    """E46：校验租户归属后删除企业 `.docx` 母版及清单索引。"""
+    tenant_id = int(current_user.tenant_id)
+    tpl_clean = str(template_id or '').strip()
+    t_dir = _tenant_templates_dir(tenant_id)
+    removed: Optional[dict[str, Any]] = None
+    with _TEMPLATE_MANIFEST_LOCK:
+        items = _read_template_manifest_unlocked(tenant_id)
+        remaining: list[dict[str, Any]] = []
+        for it in items:
+            if str(it.get('template_id')) == tpl_clean and removed is None:
+                removed = it
+            else:
+                remaining.append(it)
+        if removed is None:
+            raise HTTPException(
+                status_code=404,
+                detail={'code': 'TEMPLATE_NOT_FOUND', 'message': '企业 Word 母版不存在或无权删除'},
+            )
+        _write_template_manifest_unlocked(tenant_id, remaining)
+
+    rel_p = str(removed.get('file_rel_path') or '').strip()
+    if rel_p:
+        abs_p = _resolve_template_abs(rel_p)
+        if abs_p.is_file() and abs_p.is_relative_to(t_dir):
+            abs_p.unlink(missing_ok=True)
+
+    record_audit(
+        db,
+        action='delete_composer_template',
+        tenant_id=tenant_id,
+        user_id=current_user.get('id'),
+        target=f"composer_template:{tpl_clean}",
+        detail_json={'name': str(removed.get('name') or '')},
+    )
+    return OkResponse(ok=True, message='企业 Word 母版已删除')
+
+
 @router.post('/generate', response_model=ComposeDraftDetailOut)
 def generate_composed_draft(
     tender_file: Optional[UploadFile] = File(default=None),
@@ -752,6 +993,7 @@ def generate_composed_draft(
     title: Optional[str] = Form(default=None),
     package_no: Optional[int] = Form(default=None),
     skill_id: Optional[int] = Form(default=None),
+    template_id: Optional[str] = Form(default=None),
     use_ai: bool = Form(default=True),
     use_indicator_library: bool = Form(default=False),
     blind_bid_mode: bool = Form(default=False),
@@ -761,7 +1003,7 @@ def generate_composed_draft(
     current_user: AuthUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> ComposeDraftDetailOut:
-    """E37 + E38 + E43 + E45：上传招标书或复用体检任务，结合选定写作 Skill、可选暗标与整书/单章补写模式生成标书初稿。"""
+    """E37 + E38 + E43 + E45 + E46：上传招标书或复用体检任务，结合写作 Skill、可选企业母版与暗标/单章模式生成标书初稿。"""
     mode_clean = (compose_mode or 'skeleton_v1').strip()
     if mode_clean not in ('skeleton_v1', 'knowledge_draft_v2'):
         raise HTTPException(
@@ -773,6 +1015,23 @@ def generate_composed_draft(
         raise HTTPException(
             status_code=422,
             detail={'code': 'INVALID_COMPOSE_SCOPE', 'message': f"非法生成范围: {scope_clean}，仅支持 full / section"},
+        )
+    tpl_id_clean = (template_id or '').strip() or None
+    if tpl_id_clean and bool(blind_bid_mode):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                'code': 'BLIND_BID_TEMPLATE_CONFLICT',
+                'message': '开启暗标素颜模式时严禁套用含身份标识的企业 Word 母版，请关闭暗标或取消母版选择',
+            },
+        )
+    if tpl_id_clean and scope_clean == 'section':
+        raise HTTPException(
+            status_code=422,
+            detail={
+                'code': 'SECTION_COMPOSE_TEMPLATE_UNSUPPORTED',
+                'message': '单章节专项补写模式不支持套用全书企业 Word 母版，请取消母版或切回完整投标文件',
+            },
         )
     topic_clean = str(target_section_topic or '').strip()[:120] or None
     guidance_clean = str(target_section_guidance or '').strip()[:1500] or None
@@ -826,6 +1085,11 @@ def generate_composed_draft(
                 detail={'code': 'TASK_NOT_FOUND', 'message': '关联的体检任务不存在或无权访问'},
             )
 
+    tpl_meta: Optional[dict[str, Any]] = None
+    tpl_abs: Optional[Path] = None
+    if tpl_id_clean:
+        tpl_meta, tpl_abs = _resolve_tenant_template_or_404(tenant_id, tpl_id_clean)
+
     tender_bytes_info: Optional[tuple[str, str, bytes]] = None
     if has_upload and tender_file is not None:
         tender_bytes_info = _validate_and_read_upload(tender_file, 'tender')
@@ -875,6 +1139,8 @@ def generate_composed_draft(
         output_path='',
         stats_json={
             'skill_name': selected_skill.name if selected_skill else '',
+            'template_id': tpl_id_clean,
+            'template_name': str(tpl_meta.get('name') or '') if tpl_meta else None,
             'biz_line': skill_biz_line,
             'use_indicator_library': should_use_indicator_lib,
             'blind_bid_applied': bool(blind_bid_mode),
@@ -1026,11 +1292,14 @@ def generate_composed_draft(
                 blind_rules=active_blind_rules,
                 blind_custom_words=clean_custom_words,
                 bidder_hints=bidder_hints,
+                template_docx_path=tpl_abs,
                 progress_cb=_on_prog,
                 cancel_check=lambda: worker.check_cancelled(job_key, cancel_ev),
             )
             bp_dict = blueprint.to_dict()
             bp_stats = bp_dict.setdefault('stats', {})
+            bp_stats['template_id'] = tpl_id_clean
+            bp_stats['template_name'] = str(tpl_meta.get('name') or '') if tpl_meta else None
             bp_stats['biz_line'] = skill_biz_line
             bp_stats['use_indicator_library'] = should_use_indicator_lib
             bp_stats['compose_scope'] = scope_clean
@@ -1042,7 +1311,7 @@ def generate_composed_draft(
             out_docx_abs = (_COMPOSER_OUTPUT_ROOT / f"{tenant_id}_{draft_id}_投标文件初稿骨架.docx").resolve()
             if not out_docx_abs.is_relative_to(_COMPOSER_OUTPUT_ROOT):
                 raise RuntimeError('非法输出路径')
-            export_composed_bid_docx(bp_dict, out_docx_abs)
+            export_composed_bid_docx(bp_dict, out_docx_abs, template_docx_path=tpl_abs)
             out_rel = out_docx_abs.relative_to(PROJECT_ROOT.resolve()).as_posix()
 
             # 持久化前剔除宿主机本地磁盘路径，避免 DB/API 暴露服务器存储结构
@@ -1086,6 +1355,8 @@ def generate_composed_draft(
                     'density_preset': density_clean,
                     'table_density': table_density_clean,
                     'skill_name': bp_dict.get('skill_name'),
+                    'template_id': tpl_id_clean,
+                    'template_name': str(tpl_meta.get('name') or '') if tpl_meta else None,
                     'ai_status': bp_dict.get('ai_status'),
                     'knowledge_count': len(saved_k_paths),
                     'blind_bid_mode': bool(blind_bid_mode),
@@ -1217,7 +1488,14 @@ def download_composed_draft(
     if not out_file.is_relative_to(_COMPOSER_OUTPUT_ROOT):
         raise HTTPException(status_code=422, detail={'code': 'PATH_TRAVERSAL', 'message': '非法下载路径'})
     if not out_file.is_file():
-        export_composed_bid_docx(row.blueprint_json or {}, out_file)
+        regen_tpl_abs: Optional[Path] = None
+        regen_tpl_id = str((row.stats_json or {}).get('template_id') or '').strip()
+        if regen_tpl_id:
+            try:
+                _, regen_tpl_abs = _resolve_tenant_template_or_404(tenant_id, regen_tpl_id)
+            except HTTPException:
+                regen_tpl_abs = None
+        export_composed_bid_docx(row.blueprint_json or {}, out_file, template_docx_path=regen_tpl_abs)
 
     record_audit(
         db,

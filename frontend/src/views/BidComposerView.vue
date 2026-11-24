@@ -21,6 +21,7 @@ import type {
   ComposeScopeType,
   ComposeTableDensity,
   ComposerSkillOut,
+  ComposerTemplateOut,
   SkillImportPreviewOut,
   SkillLayoutSpec,
 } from '@/api/types'
@@ -132,6 +133,11 @@ const blindCustomInput = ref('')
 const indicatorOverview = ref<BizLineIndicatorOverviewOut | null>(null)
 const loadingIndicators = ref(false)
 const showIndicatorPreview = ref(false)
+const templateList = ref<ComposerTemplateOut[]>([])
+const selectedTemplateId = ref<string>('')
+const loadingTemplates = ref(false)
+const uploadingTemplate = ref(false)
+const templateInputRef = ref<HTMLInputElement | null>(null)
 const knowledgeFiles = ref<File[]>([])
 const generating = ref(false)
 const cancellingDraft = ref(false)
@@ -166,6 +172,77 @@ const selectedSkill = computed<ComposerSkillOut | null>(() => {
   if (!selectedSkillId.value) return null
   return skillList.value.find((s) => s.id === selectedSkillId.value) || null
 })
+
+const selectedTemplate = computed<ComposerTemplateOut | null>(() => {
+  if (!selectedTemplateId.value) return null
+  return templateList.value.find((t) => t.template_id === selectedTemplateId.value) || null
+})
+
+const templateDisabledReason = computed<string>(() => {
+  if (blindBidMode.value) {
+    return '已开启暗标素颜模式，严禁套用含身份标识的企业 Word 母版（请先切回通用明标）'
+  }
+  if (composeScope.value === 'section') {
+    return '单章节专项补写模式不支持套用全书企业 Word 母版'
+  }
+  return ''
+})
+
+async function loadTemplates(): Promise<void> {
+  loadingTemplates.value = true
+  try {
+    const res = await composerApi.listTemplates()
+    templateList.value = res.items || []
+    if (
+      selectedTemplateId.value &&
+      !templateList.value.some((t) => t.template_id === selectedTemplateId.value)
+    ) {
+      selectedTemplateId.value = ''
+    }
+  } finally {
+    loadingTemplates.value = false
+  }
+}
+
+async function handleUploadTemplateFile(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement
+  const f = input.files?.[0]
+  input.value = ''
+  if (!f) return
+  if (!f.name.toLowerCase().endsWith('.docx')) {
+    ElMessage.warning('企业投标母版仅支持 .docx 格式 Word 文件')
+    return
+  }
+  uploadingTemplate.value = true
+  try {
+    const created = await composerApi.uploadTemplate(f)
+    await loadTemplates()
+    if (!templateDisabledReason.value) {
+      selectedTemplateId.value = created.template_id
+    }
+    ElMessage.success(`已上传企业母版「${created.name}」`)
+  } finally {
+    uploadingTemplate.value = false
+  }
+}
+
+async function handleDeleteTemplate(tpl: ComposerTemplateOut): Promise<void> {
+  try {
+    await ElMessageBox.confirm(`确认删除企业 Word 母版「${tpl.name}」吗？`, '删除企业母版', {
+      type: 'warning',
+      confirmButtonText: '确认删除',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  await composerApi.deleteTemplate(tpl.template_id)
+  if (selectedTemplateId.value === tpl.template_id) {
+    selectedTemplateId.value = ''
+  }
+  ElMessage.success('企业 Word 母版已删除')
+  await loadTemplates()
+}
 
 function bizLineLabel(line?: string | null): string {
   if (line === 'security') return '网络安全与数据安全'
@@ -530,6 +607,10 @@ async function handleGenerateDraft(): Promise<void> {
       title: composeTitle.value.trim() || undefined,
       packageNo: packageNo.value || undefined,
       skillId: selectedSkillId.value,
+      templateId:
+        !blindBidMode.value && composeScope.value === 'full' && selectedTemplateId.value
+          ? selectedTemplateId.value
+          : null,
       useAi: useAi.value,
       useIndicatorLibrary: useIndicatorLibrary.value,
       blindBidMode: blindBidMode.value,
@@ -708,6 +789,20 @@ watch(
   { immediate: true },
 )
 
+watch(blindBidMode, (isBlind) => {
+  if (isBlind && selectedTemplateId.value) {
+    selectedTemplateId.value = ''
+    ElMessage.info('开启暗标素颜模式后已自动取消企业 Word 母版选择')
+  }
+})
+
+watch(composeScope, (sc) => {
+  if (sc === 'section' && selectedTemplateId.value) {
+    selectedTemplateId.value = ''
+    ElMessage.info('单章节专项补写不支持企业全书母版，已自动取消选择')
+  }
+})
+
 function addBlindCustomWord(): void {
   const parts = blindCustomInput.value
     .split(/[,，;\n\s]+/)
@@ -807,7 +902,7 @@ watch(
 
 onMounted(async () => {
   applyRouteQueryPrefill()
-  await Promise.all([loadSkills(), loadDrafts(), loadTasks()])
+  await Promise.all([loadSkills(), loadTemplates(), loadDrafts(), loadTasks()])
   if (Number(route.query.draft_id || 0) > 0) {
     await focusDraftTarget(route.query.draft_id)
   }
@@ -1125,9 +1220,90 @@ onUnmounted(() => {
                 </div>
               </section>
 
-              <section class="cfg-section cfg-section-fill" :class="{ 'is-danger': blindBidMode }">
+              <section class="cfg-section">
                 <header class="cfg-sec-head">
                   <span class="cfg-step">05</span>
+                  <span class="cfg-sec-title">企业 Word 母版套打（可选）</span>
+                  <div class="cfg-head-extra tpl-head-actions">
+                    <input
+                      ref="templateInputRef"
+                      type="file"
+                      accept=".docx"
+                      style="display: none"
+                      @change="handleUploadTemplateFile"
+                    />
+                    <el-button
+                      size="small"
+                      type="primary"
+                      link
+                      :loading="uploadingTemplate"
+                      :disabled="Boolean(templateDisabledReason)"
+                      @click="templateInputRef?.click()"
+                    >
+                      + 上传 .docx 母版
+                    </el-button>
+                    <el-button
+                      v-if="selectedTemplate"
+                      size="small"
+                      type="danger"
+                      link
+                      @click="handleDeleteTemplate(selectedTemplate)"
+                    >
+                      删除母版
+                    </el-button>
+                  </div>
+                </header>
+                <el-select
+                  v-model="selectedTemplateId"
+                  :disabled="Boolean(templateDisabledReason)"
+                  :loading="loadingTemplates"
+                  clearable
+                  placeholder="系统默认排版（不套用企业母版）"
+                  style="width: 100%"
+                >
+                  <el-option label="系统默认排版（不套用企业母版）" value="" />
+                  <el-option
+                    v-for="tpl in templateList"
+                    :key="tpl.template_id"
+                    :label="`${tpl.name}（${tpl.original_filename}）`"
+                    :value="tpl.template_id"
+                  />
+                </el-select>
+                <el-alert
+                  v-if="templateDisabledReason"
+                  type="warning"
+                  :closable="false"
+                  :title="templateDisabledReason"
+                />
+                <div v-else-if="selectedTemplate" class="tpl-meta-box">
+                  <div class="tpl-meta-row">
+                    <span class="meta-pill is-brand">已选母版：{{ selectedTemplate.name }}</span>
+                    <span v-if="selectedTemplate.has_header_footer" class="meta-pill is-ok">保留母版页眉页脚</span>
+                  </div>
+                  <div v-if="selectedTemplate.placeholders_detected.length > 0" class="tpl-ph-row">
+                    <span class="tpl-ph-lbl">已识别占位符：</span>
+                    <el-tag
+                      v-for="ph in selectedTemplate.placeholders_detected"
+                      :key="ph"
+                      size="small"
+                      :type="selectedTemplate.unknown_placeholders.includes(ph) ? 'warning' : 'success'"
+                      effect="plain"
+                    >
+                      {{ ph }}
+                    </el-tag>
+                  </div>
+                  <div v-else class="tpl-ph-hint">
+                    未检测到 <code v-pre>{{BIDGUARD_BODY}}</code> 锚点，将在母版末尾分页追加全部章节。
+                  </div>
+                </div>
+                <div v-else class="tpl-ph-hint">
+                  支持标准占位符 <code v-pre>{{project_name}}</code> / <code v-pre>{{project_code}}</code> / <code v-pre>{{buyer_name}}</code> / <code v-pre>{{open_date}}</code> 与 <code v-pre>{{BIDGUARD_BODY}}</code> 等，跨 Run 拆分也能保样替换。
+                </div>
+              </section>
+
+              <section class="cfg-section cfg-section-fill" :class="{ 'is-danger': blindBidMode }">
+                <header class="cfg-sec-head">
+                  <span class="cfg-step">06</span>
                   <span class="cfg-sec-title">暗标设置</span>
                   <el-tag v-if="blindBidMode" size="small" type="danger" effect="plain" class="cfg-head-extra">
                     暗标保护已开启（{{ blindRules.length }}/6 项）
@@ -1138,11 +1314,17 @@ onUnmounted(() => {
                     <span class="radio-title">按通用方式生成</span>
                     <span class="radio-desc">独立封面 · 目录 · Skill 底纹配色</span>
                   </el-radio>
-                  <el-radio :value="true">
+                  <el-radio :value="true" :disabled="Boolean(selectedTemplateId)">
                     <span class="radio-title">按暗标生成</span>
                     <span class="radio-desc">去封面与底纹粗斜体 · 隐去身份/Logo</span>
                   </el-radio>
                 </el-radio-group>
+                <el-alert
+                  v-if="selectedTemplateId"
+                  type="info"
+                  :closable="false"
+                  title="当前已选企业 Word 母版，与「按暗标生成」硬互斥；如需启用暗标模式请先切回系统默认排版。"
+                />
                 <div v-if="blindBidMode" class="bmb-panel">
                   <el-alert
                     type="warning"
@@ -1194,6 +1376,7 @@ onUnmounted(() => {
             <div class="summary-chips">
               <span class="sum-label">本次配置</span>
               <span class="sum-chip">{{ selectedSkill ? selectedSkill.name : '未选 Skill' }}</span>
+              <span v-if="selectedTemplate" class="sum-chip on">母版：{{ selectedTemplate.name }}</span>
               <span class="sum-chip">{{ composeScope === 'section' ? `单章：${targetSectionTopic || '未指定'}` : '完整投标文件' }}</span>
               <span class="sum-chip">{{ densityPreset === 'concise' ? '简明' : densityPreset === 'detailed' ? '详尽' : '标准' }}篇幅 · {{ tableDensity === 'rich' ? '丰富表格' : tableDensity === 'moderate' ? '适中表格' : '纯文字' }}</span>
               <span class="sum-chip" :class="{ on: useAi }">{{ useAi ? 'AI 撰稿' : '确定性骨架' }}</span>
@@ -1256,7 +1439,8 @@ onUnmounted(() => {
                     item.compose_scope === 'section' ||
                     Boolean((item.stats as Record<string, unknown>)?.compose_scope === 'section') ||
                     item.blind_bid_mode ||
-                    Boolean((item.stats as Record<string, unknown>)?.blind_bid_applied)
+                    Boolean((item.stats as Record<string, unknown>)?.blind_bid_applied) ||
+                    Boolean(item.template_name || (item.stats as Record<string, unknown>)?.template_name)
                   "
                   class="draft-flags"
                 >
@@ -1271,6 +1455,12 @@ onUnmounted(() => {
                     class="meta-pill is-danger"
                   >
                     暗标无痕
+                  </span>
+                  <span
+                    v-if="Boolean(item.template_name || (item.stats as Record<string, unknown>)?.template_name)"
+                    class="meta-pill is-ok"
+                  >
+                    母版：{{ item.template_name || (item.stats as Record<string, unknown>)?.template_name }}
                   </span>
                 </div>
                 <div class="draft-actions" @click.stop>
@@ -1349,6 +1539,7 @@ onUnmounted(() => {
                   </div>
                   <div class="bp-sub-tags">
                     <span class="meta-pill">Skill：{{ activeBlueprint.skill_name || activeDraft.skill_name }}</span>
+                    <span v-if="activeDraft.template_name" class="meta-pill is-brand">母版：{{ activeDraft.template_name }}</span>
                     <span class="meta-pill">业务线：{{ bizLineLabel(activeDraft.biz_line) }}</span>
                     <span
                       v-if="activeBlueprint.compose_scope === 'section' || activeDraft.compose_scope === 'section'"
@@ -3187,5 +3378,46 @@ onUnmounted(() => {
   font-weight: 600;
   color: var(--txt-sec, #475569);
   min-width: 52px;
+}
+
+/* ── E46 企业 Word 母版套打区 ── */
+.tpl-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tpl-meta-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+
+.tpl-meta-row,
+.tpl-ph-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tpl-ph-lbl,
+.tpl-ph-hint {
+  font-size: 11.5px;
+  color: var(--txt-muted, #64748b);
+  line-height: 1.45;
+}
+
+.tpl-ph-hint code {
+  font-family: "JetBrains Mono", Consolas, monospace;
+  font-size: 11px;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: #f1f5f9;
+  color: #334155;
 }
 </style>
