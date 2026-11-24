@@ -1,6 +1,6 @@
 # E46 · F8 企业自有 `.docx` 母版上传与样式套打卡
 
-> 状态：**已立卡待派发（二期计划卡）** ｜ 代码基线：`aad9966`（代码与部署封版基线；最新文档基线 `866c81d`） ｜ 串行约束：**涉及 `types.ts`/`index.ts`/`schemas.py`/`BidComposerView.vue`/`components.d.ts`，须独立串行实施**
+> 状态：**已立卡待派发（二期计划卡）** ｜ 代码基线：`0454233`（E49 已入库基线，以当前工作区最新文件为准，严禁凭旧快照覆盖 `types.ts`/`index.ts`/`BidComposerView.vue` 等已演进内容） ｜ 串行约束：**涉及 `types.ts`/`index.ts`/`schemas.py`/`BidComposerView.vue`/`components.d.ts`，须独立串行实施**
 > 架构来源：依据 `HANDOVER.md` §5.14（2026-11-18 架构边界裁决）由 E38「Skill 版式约束 + AI 动态控制」演进为二期**企业自有 `.docx` 母版套打**能力。
 
 ---
