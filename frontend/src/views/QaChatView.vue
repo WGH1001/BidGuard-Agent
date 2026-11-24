@@ -156,6 +156,7 @@ const sidebarSearchQuery = localRef('')
 const onlyActiveProjects = localRef(false)
 const nowTick = localRef(Date.now())
 const msgListRef = localRef<InstanceType<typeof QaMessageList> | null>(null)
+const mobileSidebarOpen = localRef(false)
 let clockTimer: ReturnType<typeof setInterval> | null = null
 
 const tasks = cachedTasks
@@ -479,6 +480,7 @@ async function refreshAllSessionsMeta(): Promise<void> {
 
 async function selectSession(sess: QaSessionOut): Promise<void> {
   // E28：支持在流式回答进行中随时切换至其他会话或项目，绝不阻塞或打断其他会话的后台流
+  mobileSidebarOpen.value = false
   activeSessionId.value = sess.id
   if (sess.task_id && sess.task_id > 0) {
     selectedTaskId.value = sess.task_id
@@ -1095,22 +1097,38 @@ onBeforeUnmount(() => {
 
 <template>
   <div v-loading="loadingInit" class="qa-chat-layout">
+    <div
+      v-if="mobileSidebarOpen"
+      class="qa-mobile-backdrop"
+      @click="mobileSidebarOpen = false"
+    ></div>
     <!-- 左栏：Antigravity 风格 Pinned Conversations + Projects 树形导航（多会话并发互不阻塞） -->
-    <aside class="qa-sidebar bg-panel">
+    <aside class="qa-sidebar bg-panel" :class="{ 'is-mobile-open': mobileSidebarOpen }">
       <div class="qs-workspace-hd">
         <div class="qsw-left">
           <span class="qsw-dot"></span>
           <span class="qsw-title">专家问答工作台</span>
         </div>
-        <button
-          type="button"
-          class="qsw-new-btn"
-          :disabled="creatingForTaskId !== null"
-          title="在当前项目下开启新对话"
-          @click="handleCreateSessionInActiveProject"
-        >
-          <span>+ 新建对话</span>
-        </button>
+        <div class="qsw-actions">
+          <button
+            type="button"
+            class="qsw-new-btn"
+            :disabled="creatingForTaskId !== null"
+            title="在当前项目下开启新对话"
+            @click="handleCreateSessionInActiveProject"
+          >
+            <span>+ 新建对话</span>
+          </button>
+          <button
+            type="button"
+            class="qsw-close-btn"
+            aria-label="关闭会话列表"
+            title="收起会话列表"
+            @click="mobileSidebarOpen = false"
+          >
+            ✕
+          </button>
+        </div>
       </div>
 
       <div class="qs-scroll">
@@ -1396,6 +1414,14 @@ onBeforeUnmount(() => {
     <section class="qa-stage bg-panel">
       <div class="qst-header">
         <div class="qst-title-line">
+          <button
+            type="button"
+            class="qa-mob-sess-btn"
+            aria-label="展开会话列表"
+            @click="mobileSidebarOpen = !mobileSidebarOpen"
+          >
+            ☰ 会话
+          </button>
           <h2>标书专家多轮追问工作台</h2>
           <template v-if="activeSession">
             <input
@@ -2050,5 +2076,89 @@ onBeforeUnmount(() => {
   flex: 1;
   min-height: 0;
   overflow: hidden;
+}
+
+.qsw-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.qsw-close-btn,
+.qa-mob-sess-btn,
+.qa-mobile-backdrop {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .qa-chat-layout {
+    grid-template-columns: 1fr;
+    min-height: 480px;
+    position: relative;
+  }
+
+  .qa-mobile-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.36);
+    z-index: 2090;
+  }
+
+  .qa-sidebar {
+    position: fixed;
+    top: 48px;
+    bottom: 0;
+    left: 0;
+    width: min(300px, 84vw);
+    height: auto;
+    z-index: 2100;
+    transform: translateX(-105%);
+    transition: transform 0.2s ease;
+    box-shadow: 0 12px 32px rgba(15, 23, 42, 0.18);
+  }
+
+  .qa-sidebar.is-mobile-open {
+    transform: translateX(0);
+  }
+
+  .qa-mob-sess-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-line);
+    background: var(--bg-subtle);
+    color: var(--txt-strong);
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .qsw-close-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 5px;
+    border: 1px solid var(--border-line);
+    background: #ffffff;
+    color: var(--txt-sec);
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .qst-header {
+    padding: 0 10px;
+    gap: 8px;
+  }
+
+  .qst-header h2,
+  .qst-hint-pill {
+    display: none;
+  }
 }
 </style>

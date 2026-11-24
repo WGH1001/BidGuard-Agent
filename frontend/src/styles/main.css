@@ -228,3 +228,33 @@ body,
   animation: bgFocusFlash 1.6s ease-out;
   border-radius: var(--radius-md);
 }
+
+/* E50：移动端导航抽屉与窄屏全局防横向溢出守卫（>768px 零影响） */
+.el-drawer.bg-mobile-nav-drawer .el-drawer__body {
+  padding: 0;
+  background: var(--sb-bg);
+  color: var(--sb-text);
+}
+
+@media (max-width: 768px) {
+  html,
+  body,
+  #app {
+    overflow-x: clip;
+  }
+
+  .el-dialog {
+    width: calc(100vw - 24px) !important;
+    max-width: calc(100vw - 24px) !important;
+    margin-top: 6vh !important;
+  }
+
+  .el-message-box {
+    max-width: calc(100vw - 24px) !important;
+  }
+
+  .el-popper.bg-notif-popover {
+    width: min(360px, calc(100vw - 24px)) !important;
+    max-width: calc(100vw - 24px) !important;
+  }
+}

@@ -5,6 +5,7 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { checksApi, composerApi, reportsApi, validateUploadFile } from '@/api'
 import { useNotificationStore } from '@/stores/notifications'
+import CopyActionBtn from '@/components/CopyActionBtn.vue'
 import type {
   BidFindingOut,
   BidTaskOut,
@@ -824,6 +825,22 @@ function addBlindCustomWord(): void {
 
 function removeBlindCustomWord(idx: number): void {
   blindCustomWords.value = blindCustomWords.value.filter((_, i) => i !== idx)
+}
+
+function formatChapterCopyText(ch: Record<string, unknown>): string {
+  const title = `${ch.chapter_no || ''} ${ch.title || ''}`.trim()
+  const paras = Array.isArray(ch.paragraphs)
+    ? (ch.paragraphs as unknown[]).map((p) => String(p ?? '').trim()).filter(Boolean)
+    : []
+  return [title, ...paras].filter(Boolean).join('\n\n')
+}
+
+function formatTopicCopyText(tp: Record<string, unknown>): string {
+  const title = String(tp.title ?? '').trim()
+  const lines = Array.isArray(tp.sub_outline)
+    ? (tp.sub_outline as unknown[]).map((line) => String(line ?? '').trim()).filter(Boolean)
+    : []
+  return [title, ...lines].filter(Boolean).join('\n')
 }
 
 function applyRouteQueryPrefill(): void {
@@ -1761,9 +1778,16 @@ onUnmounted(() => {
                     >
                       <div class="topic-head">
                         <strong>{{ ch.chapter_no }} {{ ch.title }}</strong>
-                        <el-tag size="small" :type="ch.ai_generated ? 'success' : 'warning'" effect="plain">
-                          {{ ch.ai_generated ? 'AI 草稿·待人工审定' : '结构兜底' }}
-                        </el-tag>
+                        <div class="topic-head-right">
+                          <el-tag size="small" :type="ch.ai_generated ? 'success' : 'warning'" effect="plain">
+                            {{ ch.ai_generated ? 'AI 草稿·待人工审定' : '结构兜底' }}
+                          </el-tag>
+                          <CopyActionBtn
+                            :text="formatChapterCopyText(ch)"
+                            label="章节草稿"
+                            btn-text="复制章节"
+                          />
+                        </div>
                       </div>
                       <div v-if="(ch.covered_topics as string[])?.length" class="topic-quote">
                         覆盖评分要点：{{ (ch.covered_topics as string[]).join('；') }}
@@ -1806,7 +1830,10 @@ onUnmounted(() => {
                         :key="sidx"
                         class="rag-snippet-box"
                       >
-                        <div class="rag-notice">{{ sn.notice }}</div>
+                        <div class="rag-notice-row">
+                          <span class="rag-notice">{{ sn.notice }}</span>
+                          <CopyActionBtn :text="String(sn.snippet || '')" label="参考片段" />
+                        </div>
                         <div class="rag-body">{{ sn.snippet }}</div>
                       </div>
                     </div>
@@ -1819,7 +1846,14 @@ onUnmounted(() => {
                     >
                       <div class="topic-head">
                         <strong>{{ tp.title }}</strong>
-                        <el-tag size="small" type="warning" effect="plain">{{ tp.score_points }}</el-tag>
+                        <div class="topic-head-right">
+                          <el-tag size="small" type="warning" effect="plain">{{ tp.score_points }}</el-tag>
+                          <CopyActionBtn
+                            :text="formatTopicCopyText(tp)"
+                            label="评分大纲"
+                            btn-text="复制大纲"
+                          />
+                        </div>
                       </div>
                       <div v-if="tp.tender_quote" class="topic-quote">招标依据：{{ tp.tender_quote }}</div>
                       <ul class="topic-outline">
@@ -1830,7 +1864,10 @@ onUnmounted(() => {
                         :key="sidx"
                         class="rag-snippet-box"
                       >
-                        <div class="rag-notice">{{ sn.notice }}</div>
+                        <div class="rag-notice-row">
+                          <span class="rag-notice">{{ sn.notice }}</span>
+                          <CopyActionBtn :text="String(sn.snippet || '')" label="参考片段" />
+                        </div>
                         <div class="rag-body">{{ sn.snippet }}</div>
                       </div>
                     </div>
@@ -1852,7 +1889,7 @@ onUnmounted(() => {
                 v-model="cleanTaskId"
                 placeholder="请选择已体检任务"
                 filterable
-                style="width: 380px"
+                class="clean-task-select"
               >
                 <el-option
                   v-for="t in taskList"
@@ -3108,7 +3145,16 @@ onUnmounted(() => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-bottom: 6px;
+}
+
+.topic-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .topic-quote {
@@ -3170,10 +3216,17 @@ onUnmounted(() => {
   border-radius: 0 6px 6px 0;
 }
 
+.rag-notice-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
 .rag-notice {
   color: #b45309;
   font-weight: 600;
-  margin-bottom: 4px;
 }
 
 .rag-body {
@@ -3419,5 +3472,52 @@ onUnmounted(() => {
   border-radius: 3px;
   background: #f1f5f9;
   color: #334155;
+}
+
+.clean-task-select {
+  width: 380px;
+  max-width: 100%;
+}
+
+@media (max-width: 768px) {
+  .setup-footer {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .footer-actions {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+
+  .footer-actions :deep(.el-button),
+  .primary-cta-btn {
+    margin-left: 0;
+    width: 100%;
+    max-width: 100%;
+    white-space: normal;
+    height: auto;
+    line-height: 1.35;
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+
+  .clean-picker {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .clean-task-select {
+    width: 100%;
+  }
+
+  .import-url-row {
+    flex-direction: column;
+  }
+
+  .ai-para {
+    text-indent: 1em;
+  }
 }
 </style>

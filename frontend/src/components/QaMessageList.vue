@@ -10,6 +10,7 @@ import {
   type ReasoningEffortLevel,
 } from '@/api/types'
 import ReActSteps from './ReActSteps.vue'
+import CopyActionBtn from './CopyActionBtn.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -326,6 +327,7 @@ function displayedQuotes(
                   <span v-else class="unverified-tick">
                     {{ q.note || '视觉参考 · 非原文逐字核验' }}
                   </span>
+                  <CopyActionBtn v-if="q.quote" :text="q.quote" label="原文摘录" />
                 </div>
                 <div v-if="q.quote" class="qc-text">“{{ q.quote }}”</div>
               </div>
@@ -338,37 +340,45 @@ function displayedQuotes(
             />
           </template>
 
-          <!-- E27 §2.2.4：最后一轮回答操作栏（生成中支持停止生成，完成后支持重新生成与撤回本轮） -->
+          <!-- E27 §2.2.4 + E50：全轮次完成后支持复制回答；最后一轮支持停止/重生成/撤回 -->
           <div
-            v-if="index === props.messages.length - 1"
+            v-if="index === props.messages.length - 1 || (!msg.loading && !msg.streaming && Boolean(msg.content))"
             class="a-turn-actions"
           >
-            <button
-              v-if="msg.loading || msg.streaming || props.sending"
-              type="button"
-              class="turn-act-btn stop"
-              title="立即中断当前流式生成并保留已检索步骤"
-              @click="emit('stop-stream')"
-            >
-              ⏹ 停止生成
-            </button>
-            <template v-else>
+            <CopyActionBtn
+              v-if="!msg.loading && !msg.streaming && Boolean(msg.content)"
+              :text="msg.content"
+              label="回答正文"
+              btn-text="复制回答"
+            />
+            <template v-if="index === props.messages.length - 1">
               <button
+                v-if="msg.loading || msg.streaming || props.sending"
                 type="button"
-                class="turn-act-btn retry"
-                title="移除本轮回答并使用同一问题与附件重新生成"
-                @click="emit('regenerate')"
+                class="turn-act-btn stop"
+                title="立即中断当前流式生成并保留已检索步骤"
+                @click="emit('stop-stream')"
               >
-                ↻ 重新生成回答
+                ⏹ 停止生成
               </button>
-              <button
-                type="button"
-                class="turn-act-btn withdraw"
-                title="撤回本轮问答并将原问题回填至下方输入框"
-                @click="emit('withdraw-last')"
-              >
-                ↶ 撤回本轮回答
-              </button>
+              <template v-else>
+                <button
+                  type="button"
+                  class="turn-act-btn retry"
+                  title="移除本轮回答并使用同一问题与附件重新生成"
+                  @click="emit('regenerate')"
+                >
+                  ↻ 重新生成回答
+                </button>
+                <button
+                  type="button"
+                  class="turn-act-btn withdraw"
+                  title="撤回本轮问答并将原问题回填至下方输入框"
+                  @click="emit('withdraw-last')"
+                >
+                  ↶ 撤回本轮回答
+                </button>
+              </template>
             </template>
           </div>
         </div>
@@ -1053,5 +1063,40 @@ function displayedQuotes(
 
 .qg-toggle-btn:hover {
   background: #eff6ff;
+}
+
+@media (max-width: 768px) {
+  .msg-scroll-area {
+    padding: 10px 10px;
+  }
+
+  .bubble,
+  .assistant-bubble {
+    max-width: 100%;
+    width: 100%;
+  }
+
+  .msg-input-dock {
+    padding: 8px 10px;
+  }
+
+  .input-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .dock-right-controls {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .preset-pop-menu,
+  .effort-pop-menu {
+    max-width: calc(100vw - 36px);
+    right: 0;
+    left: auto;
+  }
 }
 </style>

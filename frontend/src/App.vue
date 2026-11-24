@@ -5,9 +5,9 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { authApi } from '@/api'
 import { useAuthStore } from '@/stores/auth'
-import { SIDEBAR_THEMES, useAppStore } from '@/stores/app'
+import { useAppStore } from '@/stores/app'
 import { useNotificationStore, type TaskNotificationItem, type TrackedBackgroundJob } from '@/stores/notifications'
-import type { SidebarThemeMode } from '@/api/types'
+import SidebarNavContent from '@/components/SidebarNavContent.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -16,6 +16,7 @@ const appStore = useAppStore()
 const notificationStore = useNotificationStore()
 const notifPopoverOpen = ref(false)
 const userMenuOpen = ref(false)
+const mobileNavOpen = ref(false)
 const pwdDialogOpen = ref(false)
 const pwdSubmitting = ref(false)
 const pwdForm = reactive({
@@ -26,35 +27,6 @@ const pwdForm = reactive({
 
 const isLoginRoute = computed(() => route.path === '/login')
 
-interface NavItem {
-  path: string
-  label: string
-  icon: string
-  group: 'core' | 'asset' | 'system'
-  adminOnly?: boolean
-}
-
-const NAV_ITEMS: NavItem[] = [
-  { path: '/dashboard', label: '防废标体检总览', icon: 'M3 3h6v6H3V3zm8 0h6v4h-6V3zm0 6h6v8h-6V9zM3 11h6v6H3v-6z', group: 'core' },
-  { path: '/extract', label: '招标红线与★提取', icon: 'M5 3h7l4 4v10a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zm3 6h5m-5 3h5m-5 3h3', group: 'core' },
-  { path: '/checks', label: '封标前防废标体检台', icon: 'M10 2.5l6.5 2.7v4.6c0 4.1-2.8 7.5-6.5 8.7-3.7-1.2-6.5-4.6-6.5-8.7V5.2L10 2.5zm-2.5 8l1.8 1.8 3.5-3.8', group: 'core' },
-  { path: '/deviation', label: '偏离表一键生成', icon: 'M3.5 4.5h13v11h-13v-11zm0 4h13m-8.5-4v11', group: 'core' },
-  { path: '/radar', label: '投前控标雷达', icon: 'M10 17a7 7 0 1 0 0-14 7 7 0 0 0 0 14zm0-3.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zm0-3.5l3.8-3.8', group: 'core' },
-  { path: '/qa', label: '标书专家追问', icon: 'M4 5.5A1.5 1.5 0 0 1 5.5 4h9A1.5 1.5 0 0 1 16 5.5v6A1.5 1.5 0 0 1 14.5 13H9l-3.5 3v-3H5.5A1.5 1.5 0 0 1 4 11.5v-6z', group: 'core' },
-  { path: '/similarity', label: '多标书交叉比对', icon: 'M7 4H4.5A1.5 1.5 0 0 0 3 5.5v9A1.5 1.5 0 0 0 4.5 16H7m6-12h2.5A1.5 1.5 0 0 1 17 5.5v9a1.5 1.5 0 0 1-1.5 1.5H13M10 3v14', group: 'core' },
-  { path: '/composer', label: '标书编制输出中心', icon: 'M13.2 3.3a1.8 1.8 0 0 1 2.5 2.5L7.6 13.9l-3.6.9.9-3.6 8.3-7.9z', group: 'core' },
-  { path: '/rules', label: '废标规则与证照底表', icon: 'M4.5 4h11v12h-11V4zm2.5 3.5h6m-6 3h6m-6 3h4', group: 'asset' },
-  { path: '/reports', label: '封标交付中心与审计', icon: 'M3.5 6.5h13v9.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V6.5zm2-3h9l1.5 3h-12l1.5-3zm2.5 7h4', group: 'asset' },
-  { path: '/users', label: '部门与账号管理', icon: 'M7.5 9.5a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm-4.5 6.5a4.5 4.5 0 0 1 9 0m3-7a2.2 2.2 0 1 0 0-4.4M16.5 16a3.5 3.5 0 0 0-2.5-3.3', group: 'system', adminOnly: true },
-  { path: '/model-settings', label: '私有模型服务配置', icon: 'M10 6.8a3.2 3.2 0 1 0 0 6.4 3.2 3.2 0 0 0 0-6.4zm0-4.3v1.6m0 11.8v1.6m-7.5-7.5h1.6m11.8 0h1.6M4.7 4.7l1.1 1.1m8.4 8.4l1.1 1.1m0-10.6l-1.1 1.1m-8.4 8.4l-1.1 1.1', group: 'system' },
-]
-
-const coreNavs = computed(() => NAV_ITEMS.filter((i) => i.group === 'core'))
-const assetNavs = computed(() => NAV_ITEMS.filter((i) => i.group === 'asset'))
-const systemNavs = computed(() =>
-  NAV_ITEMS.filter((i) => i.group === 'system' && (!i.adminOnly || authStore.isAdmin)),
-)
-
 const currentPageTitle = computed(() => (route.meta.title as string) || '智标合规工作台')
 const roleLabel = computed(() => (authStore.isAdmin ? '系统管理员' : '投标商务专员'))
 const userDisplayName = computed(
@@ -64,9 +36,12 @@ const showSeparateRoleBadge = computed(
   () => Boolean(userDisplayName.value && userDisplayName.value !== roleLabel.value),
 )
 
-function switchTheme(mode: SidebarThemeMode): void {
-  appStore.setSidebarTheme(mode)
-}
+watch(
+  () => route.fullPath,
+  () => {
+    mobileNavOpen.value = false
+  },
+)
 
 watch(
   () => [authStore.isAuthenticated, authStore.user?.username, authStore.user?.tenant_id] as const,
@@ -75,6 +50,7 @@ watch(
       notificationStore.syncUserScope(uname, tid)
     } else {
       notificationStore.stopAndReset()
+      mobileNavOpen.value = false
     }
   },
   { immediate: true },
@@ -151,101 +127,26 @@ function handleLogout(): void {
     <router-view v-if="isLoginRoute" />
 
     <div v-else class="bg-workspace-layout">
-      <!-- 左置全高工业控制台侧栏（支持三色主题实时切换，默认 #e2e8f0 工业浅岩灰） -->
-      <aside class="bg-sidebar">
-        <div class="sb-brand-block" @click="router.push('/dashboard')">
-          <div class="sb-shield-mark">智</div>
-          <div class="sb-brand-meta">
-            <div class="sb-brand-name">智标</div>
-            <div class="sb-brand-sub">标书合规审查与智能编制 Agent</div>
-          </div>
-        </div>
-
-      <!-- 侧栏内嵌式三色主题切换器 -->
-      <div class="sb-theme-switcher">
-        <span class="sb-theme-label">侧栏外观</span>
-        <div class="sb-theme-pills">
-          <button
-            v-for="t in SIDEBAR_THEMES"
-            :key="t.key"
-            type="button"
-            class="sb-theme-btn"
-            :class="{ active: appStore.sidebarTheme === t.key }"
-            :title="t.label"
-            @click="switchTheme(t.key)"
-          >
-            <span class="swatch-dot" :style="{ backgroundColor: t.swatch }"></span>
-            <span>{{ t.label.slice(0, 2) }}</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- 11 项菜单导航区（8 业务视图 + 2 系统视图 + 底部登出） -->
-      <nav class="sb-nav-scroll">
-        <div class="sb-group-hd">封标防废标核心链路</div>
-        <button
-          v-for="item in coreNavs"
-          :key="item.path"
-          type="button"
-          class="sb-nav-link"
-          :class="{ 'is-active': route.path === item.path }"
-          @click="router.push(item.path)"
-        >
-          <span class="nav-item-inner">
-            <svg class="nav-svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
-              <path :d="item.icon" />
-            </svg>
-            <span class="nav-txt">{{ item.label }}</span>
-          </span>
-        </button>
-
-        <div class="sb-group-hd">规则底座与封标归档</div>
-        <button
-          v-for="item in assetNavs"
-          :key="item.path"
-          type="button"
-          class="sb-nav-link"
-          :class="{ 'is-active': route.path === item.path }"
-          @click="router.push(item.path)"
-        >
-          <span class="nav-item-inner">
-            <svg class="nav-svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
-              <path :d="item.icon" />
-            </svg>
-            <span class="nav-txt">{{ item.label }}</span>
-          </span>
-        </button>
-
-        <div class="sb-group-hd">模型与账户安全</div>
-        <button
-          v-for="item in systemNavs"
-          :key="item.path"
-          type="button"
-          class="sb-nav-link"
-          :class="{ 'is-active': route.path === item.path }"
-          @click="router.push(item.path)"
-        >
-          <span class="nav-item-inner">
-            <svg class="nav-svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
-              <path :d="item.icon" />
-            </svg>
-            <span class="nav-txt">{{ item.label }}</span>
-          </span>
-        </button>
-      </nav>
-
-      <!-- 侧栏底栏高对比度工程铭牌 -->
-      <div class="sb-telemetry-foot">
-        <div class="foot-line"><b>算术/效期沙盒：</b>确定性精算核验</div>
-        <div class="foot-line"><b>防幻觉铁闸：</b>全文逐字溯源校验</div>
-        <div class="foot-line"><b>商业标书保密：</b>支持内网私有模型网关</div>
-      </div>
-    </aside>
+      <!-- 桌面端（> 768px）左置全高工业控制台侧栏；移动端自动收起进下方 <el-drawer> -->
+      <aside class="bg-sidebar is-desktop-only">
+        <SidebarNavContent />
+      </aside>
 
     <!-- 右侧主工作舱：顶部悬浮态势带 + 内容画布 -->
     <div class="bg-main-stage">
       <header class="bg-topbar">
         <div class="tb-left">
+          <button
+            type="button"
+            class="tb-mobile-menu-btn"
+            aria-label="展开导航菜单"
+            title="导航菜单"
+            @click="mobileNavOpen = true"
+          >
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+              <path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h13" />
+            </svg>
+          </button>
           <span class="tb-dept-pill">{{ authStore.tenantName }}</span>
           <span class="tb-divider">/</span>
           <h2 class="tb-page-title">{{ currentPageTitle }}</h2>
@@ -257,6 +158,7 @@ function handleLogout(): void {
             v-model:visible="notifPopoverOpen"
             placement="bottom-end"
             :width="370"
+            popper-class="bg-notif-popover"
             trigger="click"
           >
             <template #reference>
@@ -405,6 +307,19 @@ function handleLogout(): void {
     </div>
   </div>
 
+    <el-drawer
+      v-model="mobileNavOpen"
+      direction="ltr"
+      :with-header="false"
+      size="260px"
+      class="bg-mobile-nav-drawer"
+      append-to-body
+    >
+      <div class="bg-mobile-drawer-inner">
+        <SidebarNavContent @navigate="mobileNavOpen = false" />
+      </div>
+    </el-drawer>
+
     <el-dialog
       v-model="pwdDialogOpen"
       title="修改登录密码"
@@ -465,198 +380,9 @@ function handleLogout(): void {
   position: sticky;
   top: 0;
   height: 100vh;
+  min-height: 0;
+  overflow: hidden;
   transition: background-color 0.2s ease, color 0.2s ease;
-}
-
-.sb-brand-block {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  padding: 8px 10px 14px;
-  border-bottom: 1px solid var(--sb-border);
-  cursor: pointer;
-}
-
-.sb-shield-mark {
-  width: 36px;
-  height: 36px;
-  border-radius: 8px;
-  background: var(--sb-active-bg);
-  color: #ffffff;
-  font-weight: 900;
-  font-size: 14px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  letter-spacing: 0.5px;
-  flex-shrink: 0;
-}
-
-.sb-brand-name {
-  font-size: 15.5px;
-  font-weight: 900;
-  color: var(--sb-text);
-  line-height: 1.2;
-}
-
-.sb-brand-sub {
-  font-size: 10.5px;
-  color: var(--sb-muted);
-  margin-top: 2px;
-  white-space: nowrap;
-  letter-spacing: -0.15px;
-}
-
-.sb-theme-switcher {
-  margin: 10px 4px 8px;
-  padding: 7px 8px;
-  background: var(--sb-surface);
-  border: 1px solid var(--sb-border);
-  border-radius: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.sb-theme-label {
-  font-size: 10.5px;
-  font-weight: 700;
-  color: var(--sb-muted);
-  letter-spacing: 0.02em;
-  line-height: 1.2;
-}
-
-.sb-theme-pills {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 3px;
-}
-
-.sb-theme-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  padding: 4px 4px;
-  border-radius: 5px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--sb-text-sec);
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 0.15s, color 0.15s, border-color 0.15s;
-}
-
-.sb-theme-btn.active {
-  background: var(--bg-panel);
-  color: #0f172a;
-  border-color: var(--sb-border);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
-}
-
-.swatch-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  border: 1px solid rgba(0, 0, 0, 0.25);
-}
-
-.sb-nav-scroll {
-  flex: 1;
-  overflow-y: auto;
-  padding: 4px 2px;
-}
-
-.sb-group-hd {
-  font-size: 10.5px;
-  font-weight: 800;
-  color: var(--sb-muted);
-  padding: 12px 10px 5px;
-  letter-spacing: 0.6px;
-}
-
-.sb-nav-link {
-  width: 100%;
-  height: 36px;
-  padding: 0 10px;
-  margin-bottom: 3px;
-  border-radius: 7px;
-  border: none;
-  background: transparent;
-  color: var(--sb-text);
-  font-size: 13px;
-  font-weight: 600;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  cursor: pointer;
-  transition: all 0.14s ease;
-  text-align: left;
-}
-
-.nav-item-inner {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.nav-svg {
-  width: 15px;
-  height: 15px;
-  flex-shrink: 0;
-  opacity: 0.72;
-}
-
-.sb-nav-link.is-active .nav-svg {
-  opacity: 1;
-}
-
-.sb-nav-link:hover {
-  background: var(--sb-hover);
-}
-
-.sb-nav-link.is-active {
-  background: var(--sb-active-bg);
-  color: var(--sb-active-text);
-  font-weight: 700;
-}
-
-.nav-code-badge {
-  font-size: 10.5px;
-  font-weight: 800;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--sb-badge-bg);
-  color: var(--sb-badge-text);
-}
-
-.sb-nav-link.is-active .nav-code-badge {
-  background: rgba(255, 255, 255, 0.22);
-  color: #ffffff;
-}
-
-.logout-item {
-  margin-top: 8px;
-  color: #dc2626;
-}
-
-.sb-telemetry-foot {
-  margin-top: auto;
-  padding: 11px 12px;
-  background: var(--sb-surface);
-  border: 1px solid var(--sb-border);
-  border-radius: 8px;
-  font-size: 11px;
-  color: var(--sb-text-sec);
-  line-height: 1.65;
-}
-
-.sb-telemetry-foot b {
-  color: var(--sb-text);
-  font-weight: 800;
 }
 
 .bg-main-stage {
@@ -1036,5 +762,92 @@ function handleLogout(): void {
   max-width: 1640px;
   width: 100%;
   margin: 0 auto;
+}
+
+.tb-mobile-menu-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 6px;
+  border: 1px solid var(--border-line);
+  background: var(--bg-subtle);
+  color: var(--txt-strong);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.tb-mobile-menu-btn:hover {
+  border-color: var(--brand);
+  color: var(--brand);
+}
+
+.bg-mobile-drawer-inner {
+  height: 100%;
+  padding: 16px 12px;
+  background: var(--sb-bg);
+  color: var(--sb-text);
+  overflow-y: auto;
+}
+
+@media (max-width: 768px) {
+  .bg-workspace-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .bg-sidebar.is-desktop-only {
+    display: none;
+  }
+
+  .tb-mobile-menu-btn {
+    display: inline-flex;
+  }
+
+  .bg-topbar {
+    padding: 0 12px;
+    height: 48px;
+    gap: 8px;
+  }
+
+  .tb-left {
+    min-width: 0;
+    gap: 6px;
+  }
+
+  .tb-dept-pill,
+  .tb-divider {
+    display: none;
+  }
+
+  .tb-page-title {
+    font-size: 13.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tb-right {
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .tb-notif-btn {
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+
+  .tb-user-chip {
+    padding: 4px 8px;
+    gap: 4px;
+  }
+
+  .u-role {
+    display: none;
+  }
+
+  .bg-content-canvas {
+    padding: 12px 12px 24px;
+  }
 }
 </style>

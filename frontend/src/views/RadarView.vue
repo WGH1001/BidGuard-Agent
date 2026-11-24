@@ -7,6 +7,7 @@ import { checksApi, radarApi, validateUploadFile } from '@/api'
 import { formatPageOrOffset, type BidTaskOut, type RadarScanOut } from '@/api/types'
 import { RADAR_CACHE_KEY, useAuthStore } from '@/stores/auth'
 import { useNotificationStore } from '@/stores/notifications'
+import CopyActionBtn from '@/components/CopyActionBtn.vue'
 
 defineOptions({ name: 'RadarView' })
 
@@ -720,7 +721,10 @@ onBeforeUnmount(() => {
               </div>
 
               <div class="pc-quote">
-                <div class="pq-label">招标文件原文逐字摘录：</div>
+                <div class="pq-head">
+                  <div class="pq-label">招标文件原文逐字摘录：</div>
+                  <CopyActionBtn :text="item.quote" label="控标条款原文" />
+                </div>
                 <div class="pq-body">“{{ item.quote }}”</div>
               </div>
             </div>
@@ -1149,11 +1153,18 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border-line);
 }
 
+.pq-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
 .pq-label {
   font-size: 11px;
   font-weight: 800;
   color: var(--txt-muted);
-  margin-bottom: 4px;
 }
 
 .pq-body {
@@ -1169,5 +1180,21 @@ onBeforeUnmount(() => {
 .rr-item.active {
   border-left-color: var(--brand, #1d4ed8);
   background: #f5f8ff;
+}
+
+@media (max-width: 768px) {
+  .radar-rail {
+    height: auto;
+    min-height: 0;
+  }
+
+  .radar-dropzone {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .pc-conf-wrap {
+    margin-left: 0;
+  }
 }
 </style>

@@ -5,6 +5,7 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { similarityApi, validateUploadFile } from '@/api'
 import { useNotificationStore } from '@/stores/notifications'
+import CopyActionBtn from '@/components/CopyActionBtn.vue'
 import {
   formatMoneyDisplay,
   formatPageOrOffset,
@@ -751,11 +752,17 @@ onUnmounted(() => {
                     </div>
                     <div class="pc-cols">
                       <div class="pc-col">
-                        <div class="pc-col-label">{{ pr.a_label }} 原文</div>
+                        <div class="pc-col-head">
+                          <div class="pc-col-label">{{ pr.a_label }} 原文</div>
+                          <CopyActionBtn :text="ps.a_quote" :label="`${pr.a_label}原文`" />
+                        </div>
                         <div class="pc-quote">{{ ps.a_quote }}</div>
                       </div>
                       <div class="pc-col">
-                        <div class="pc-col-label">{{ pr.b_label }} 原文</div>
+                        <div class="pc-col-head">
+                          <div class="pc-col-label">{{ pr.b_label }} 原文</div>
+                          <CopyActionBtn :text="ps.b_quote" :label="`${pr.b_label}原文`" />
+                        </div>
                         <div class="pc-quote">{{ ps.b_quote }}</div>
                       </div>
                     </div>
@@ -1255,11 +1262,18 @@ onUnmounted(() => {
   padding: 8px;
 }
 
+.pc-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
 .pc-col-label {
   font-size: 11.5px;
   font-weight: 700;
   color: #334155;
-  margin-bottom: 4px;
 }
 
 .pc-quote {
@@ -1377,5 +1391,21 @@ onUnmounted(() => {
 .history-item.is-active {
   border-left-color: var(--brand, #1d4ed8);
   background: #f5f8ff;
+}
+
+@media (max-width: 768px) {
+  .report-hd {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .sim-run-btn {
+    margin-left: 0;
+  }
+
+  .pending-bid-row {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
 }
 </style>

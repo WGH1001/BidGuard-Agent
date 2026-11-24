@@ -11,6 +11,7 @@ import {
   type RequiredCertItemOut,
 } from '@/api/types'
 import { EXTRACT_CACHE_KEY, useAuthStore } from '@/stores/auth'
+import CopyActionBtn from '@/components/CopyActionBtn.vue'
 
 defineOptions({ name: 'ExtractView' })
 
@@ -783,9 +784,12 @@ onBeforeUnmount(() => {
                     {{ formatPageOrOffset(itemPage(item), item.start) }}
                     <template v-if="itemPage(item) === null"> ~ @{{ item.end }}</template>
                   </span>
-                  <span v-if="item.quote_verified !== false" class="verified-badge">
-                    ✓ 原文溯源通过
-                  </span>
+                  <div class="cc-head-right">
+                    <span v-if="item.quote_verified !== false" class="verified-badge">
+                      ✓ 原文溯源通过
+                    </span>
+                    <CopyActionBtn :text="item.full_text || item.text" label="条款原文" />
+                  </div>
                 </div>
                 <div class="cc-body">{{ item.full_text || item.text }}</div>
               </div>
@@ -813,7 +817,10 @@ onBeforeUnmount(() => {
                   <span class="cc-loc mono-num">
                     {{ formatPageOrOffset(itemPage(w), w.start) }}
                   </span>
-                  <span class="verified-badge">✓ 原文溯源通过</span>
+                  <div class="cc-head-right">
+                    <span class="verified-badge">✓ 原文溯源通过</span>
+                    <CopyActionBtn :text="formatClauseDisplay(w.text)" label="废标条款" />
+                  </div>
                 </div>
                 <div class="cc-body">{{ formatClauseDisplay(w.text) }}</div>
               </div>
@@ -842,6 +849,9 @@ onBeforeUnmount(() => {
                   <div class="cc-head">
                     <span class="sev-pill info">资格审查 · {{ q.keyword }}</span>
                     <span class="cc-loc mono-num">{{ formatPageOrOffset(itemPage(q), q.start) }}</span>
+                    <div class="cc-head-right">
+                      <CopyActionBtn :text="q.excerpt" label="资格审查摘录" />
+                    </div>
                   </div>
                   <div class="cc-body pre-excerpt">{{ q.excerpt }}</div>
                 </div>
@@ -859,6 +869,9 @@ onBeforeUnmount(() => {
                   <div class="cc-head">
                     <span class="sev-pill warning">符合性审查 · {{ c.keyword }}</span>
                     <span class="cc-loc mono-num">{{ formatPageOrOffset(itemPage(c), c.start) }}</span>
+                    <div class="cc-head-right">
+                      <CopyActionBtn :text="c.excerpt" label="符合性审查摘录" />
+                    </div>
                   </div>
                   <div class="cc-body pre-excerpt">{{ c.excerpt }}</div>
                 </div>
@@ -1392,8 +1405,14 @@ onBeforeUnmount(() => {
   color: var(--txt-muted);
 }
 
-.verified-badge {
+.cc-head-right {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.verified-badge {
   font-size: 11.5px;
   font-weight: 800;
   color: var(--sev-ok);
@@ -1493,6 +1512,24 @@ onBeforeUnmount(() => {
   color: var(--txt-strong, #0b1324) !important;
   font-weight: 600;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(15, 23, 42, 0.04) !important;
+}
+
+@media (max-width: 768px) {
+  .ext-tabs-panel {
+    padding: 12px;
+  }
+
+  .tab-toolbar {
+    flex-wrap: wrap;
+  }
+
+  .tab-toolbar :deep(.el-radio-group) {
+    flex-wrap: wrap;
+  }
+
+  .two-col-sections {
+    grid-template-columns: 1fr;
+  }
 }
 </style>
 

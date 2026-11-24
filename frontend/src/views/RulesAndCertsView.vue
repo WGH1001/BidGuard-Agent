@@ -16,6 +16,7 @@ import {
   type VerifyArticleOut,
 } from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
+import CopyActionBtn from '@/components/CopyActionBtn.vue'
 
 defineOptions({ name: 'RulesAndCertsView' })
 
@@ -351,6 +352,10 @@ const articleKeyword = ref('')
 const verifyInputText = ref('')
 const verifying = ref(false)
 const verifyResult = ref<VerifyArticleOut | null>(null)
+
+function formatArticleCopyText(art: RegulationArticleOut): string {
+  return `【${selectedLaw.value?.name || '法规'} ${art.article_no}】\n${art.content}`
+}
 
 // 官网更新与手动导入状态（admin）
 const crawling = ref(false)
@@ -1199,7 +1204,7 @@ onMounted(() => {
                       size="small"
                       clearable
                       placeholder="按条号（如 第三十三条）或正文关键词检索…"
-                      style="width: 260px"
+                      class="la-search-input"
                       @keyup.enter="handleSearchArticles"
                       @clear="handleSearchArticles"
                     />
@@ -1218,25 +1223,31 @@ onMounted(() => {
                     <div class="art-head">
                       <span class="art-no">{{ art.article_no }}</span>
                       <span class="art-hash mono-num">SHA256: {{ art.content_hash.slice(0, 10) }}</span>
-                      <el-button
-                        size="small"
-                        link
-                        type="primary"
-                        style="margin-left: auto"
-                        @click="fillSampleForVerify(art)"
-                      >
-                        送入核验台测试 ↑
-                      </el-button>
-                      <el-button
-                        v-if="authStore.isAdmin"
-                        size="small"
-                        link
-                        type="danger"
-                        title="管理员删除该条法规条文"
-                        @click="handleDeleteArticle(art)"
-                      >
-                        删除
-                      </el-button>
+                      <div class="art-head-actions">
+                        <CopyActionBtn
+                          :text="formatArticleCopyText(art)"
+                          label="法规条文"
+                          btn-text="复制条文"
+                        />
+                        <el-button
+                          size="small"
+                          link
+                          type="primary"
+                          @click="fillSampleForVerify(art)"
+                        >
+                          送入核验台测试 ↑
+                        </el-button>
+                        <el-button
+                          v-if="authStore.isAdmin"
+                          size="small"
+                          link
+                          type="danger"
+                          title="管理员删除该条法规条文"
+                          @click="handleDeleteArticle(art)"
+                        >
+                          删除
+                        </el-button>
+                      </div>
                     </div>
                     <div class="art-content">{{ art.content }}</div>
                   </div>
@@ -1451,23 +1462,30 @@ onMounted(() => {
                       <span v-if="hasPendingSlotInEntry(ind)" class="sev-pill warning">
                         含待人工确认槽位
                       </span>
-                      <div v-if="authStore.isAdmin" style="margin-left: auto; display: flex; gap: 6px">
-                        <el-button
-                          size="small"
-                          link
-                          type="primary"
-                          @click="openEditIndicatorEntry(ind)"
-                        >
-                          编辑
-                        </el-button>
-                        <el-button
-                          size="small"
-                          link
-                          type="danger"
-                          @click="handleDeleteIndicatorEntry(ind)"
-                        >
-                          删除
-                        </el-button>
+                      <div class="art-head-actions">
+                        <CopyActionBtn
+                          :text="ind.standard_response"
+                          label="标准应答"
+                          btn-text="复制应答"
+                        />
+                        <template v-if="authStore.isAdmin">
+                          <el-button
+                            size="small"
+                            link
+                            type="primary"
+                            @click="openEditIndicatorEntry(ind)"
+                          >
+                            编辑
+                          </el-button>
+                          <el-button
+                            size="small"
+                            link
+                            type="danger"
+                            @click="handleDeleteIndicatorEntry(ind)"
+                          >
+                            删除
+                          </el-button>
+                        </template>
                       </div>
                     </div>
 
@@ -2354,5 +2372,41 @@ onMounted(() => {
   color: #92400e;
   font-size: 12px;
   line-height: 1.6;
+}
+
+.la-search-input {
+  width: 260px;
+  max-width: 100%;
+}
+
+.art-head-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 768px) {
+  .reg-split-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .la-search {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .la-search-input {
+    width: 100%;
+  }
+
+  .art-head {
+    flex-wrap: wrap;
+  }
+
+  .art-head-actions {
+    margin-left: 0;
+  }
 }
 </style>

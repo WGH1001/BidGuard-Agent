@@ -2238,4 +2238,24 @@ onBeforeUnmount(() => {
 .cwt-del-btn {
   margin-left: auto !important;
 }
+
+@media (max-width: 768px) {
+  .check-workbench {
+    gap: 12px;
+  }
+
+  .dbc-stages-grid,
+  .score-summary-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .cwt-actions {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .cwt-del-btn {
+    margin-left: 0 !important;
+  }
+}
 </style>

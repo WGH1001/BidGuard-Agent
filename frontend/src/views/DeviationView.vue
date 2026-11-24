@@ -5,6 +5,7 @@ import { ElMessage } from 'element-plus/es/components/message/index'
 import { checksApi, deviationApi } from '@/api'
 import type { BidTaskOut, DeviationExportOut, DeviationRowItem } from '@/api/types'
 import { useAppStore } from '@/stores/app'
+import CopyActionBtn from '@/components/CopyActionBtn.vue'
 
 defineOptions({ name: 'DeviationView' })
 
@@ -364,12 +365,32 @@ watch(
         >
           <el-table-column prop="seq" label="序号" width="70" align="center" />
           <el-table-column prop="clause_no" label="招标条款号" width="120" />
-          <el-table-column prop="tender_requirement" label="招标文件要求" min-width="260" />
+          <el-table-column prop="tender_requirement" label="招标文件要求" min-width="260">
+            <template #default="{ row }">
+              <div class="dev-copy-cell">
+                <span>{{ row.tender_requirement }}</span>
+                <CopyActionBtn
+                  v-if="row.tender_requirement"
+                  class="dev-cell-copy-btn"
+                  :text="row.tender_requirement"
+                  label="招标要求"
+                />
+              </div>
+            </template>
+          </el-table-column>
           <el-table-column prop="bid_response" label="我方投标响应" min-width="240">
             <template #default="{ row }">
-              <span :class="{ 'missing-placeholder': row.status === 'MISSING_RESPONSE' }">
-                {{ row.bid_response }}
-              </span>
+              <div class="dev-copy-cell">
+                <span :class="{ 'missing-placeholder': row.status === 'MISSING_RESPONSE' }">
+                  {{ row.bid_response }}
+                </span>
+                <CopyActionBtn
+                  v-if="row.bid_response"
+                  class="dev-cell-copy-btn"
+                  :text="row.bid_response"
+                  label="我方响应"
+                />
+              </div>
             </template>
           </el-table-column>
           <el-table-column label="偏离情况" width="210">
@@ -655,5 +676,52 @@ watch(
   color: var(--txt-strong, #0b1324) !important;
   font-weight: 600;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(15, 23, 42, 0.04) !important;
+}
+
+.dev-copy-cell {
+  position: relative;
+  padding-right: 26px;
+}
+
+.dev-cell-copy-btn {
+  position: absolute;
+  top: 0;
+  right: 0;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+
+.dev-copy-cell:hover .dev-cell-copy-btn,
+.dev-copy-cell:focus-within .dev-cell-copy-btn {
+  opacity: 1;
+}
+
+@media (max-width: 768px) {
+  .dev-cell-copy-btn {
+    opacity: 0.85;
+  }
+
+  .dev-header-bar {
+    padding: 14px;
+  }
+
+  .dh-controls :deep(.el-select) {
+    width: 100% !important;
+  }
+
+  .dev-stats-grid {
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px;
+  }
+
+  .dev-table-card {
+    padding: 12px;
+  }
+
+  .dt-filter-bar :deep(.el-radio-group) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
 }
 </style>

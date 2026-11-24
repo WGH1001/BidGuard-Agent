@@ -757,4 +757,33 @@ onBeforeUnmount(() => {
 .tbl-file-bid {
   white-space: nowrap;
 }
+
+@media (max-width: 768px) {
+  .db-hero-banner {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 16px;
+  }
+
+  .db-hero-actions {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .db-kpi-grid {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+
+  .cd-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .cd-badges {
+    flex-wrap: wrap;
+  }
+}
 </style>

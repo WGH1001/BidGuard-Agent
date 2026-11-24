@@ -12,6 +12,7 @@ export {}
 declare module 'vue' {
   export interface GlobalComponents {
     CheckTaskList: typeof import('./components/CheckTaskList.vue')['default']
+    CopyActionBtn: typeof import('./components/CopyActionBtn.vue')['default']
     ElAlert: typeof import('element-plus/es/components/alert/index')['ElAlert']
     ElBadge: typeof import('element-plus/es/components/badge/index')['ElBadge']
     ElButton: typeof import('element-plus/es/components/button/index')['ElButton']
@@ -24,6 +25,7 @@ declare module 'vue' {
     ElDatePicker: typeof import('element-plus/es/components/date-picker/index')['ElDatePicker']
     ElDialog: typeof import('element-plus/es/components/dialog/index')['ElDialog']
     ElDivider: typeof import('element-plus/es/components/divider/index')['ElDivider']
+    ElDrawer: typeof import('element-plus/es/components/drawer/index')['ElDrawer']
     ElEmpty: typeof import('element-plus/es/components/empty/index')['ElEmpty']
     ElForm: typeof import('element-plus/es/components/form/index')['ElForm']
     ElFormItem: typeof import('element-plus/es/components/form/index')['ElFormItem']
@@ -43,12 +45,14 @@ declare module 'vue' {
     ElTabPane: typeof import('element-plus/es/components/tabs/index')['ElTabPane']
     ElTabs: typeof import('element-plus/es/components/tabs/index')['ElTabs']
     ElTag: typeof import('element-plus/es/components/tag/index')['ElTag']
+    ElTooltip: typeof import('element-plus/es/components/tooltip/index')['ElTooltip']
     PriceManualDialog: typeof import('./components/PriceManualDialog.vue')['default']
     QaMessageList: typeof import('./components/QaMessageList.vue')['default']
     ReActSteps: typeof import('./components/ReActSteps.vue')['default']
     RiskCard: typeof import('./components/RiskCard.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']
+    SidebarNavContent: typeof import('./components/SidebarNavContent.vue')['default']
     SseProgress: typeof import('./components/SseProgress.vue')['default']
   }
 }

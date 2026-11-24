@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { checksApi } from '@/api'
 import { formatPageOrOffset, type BidFindingOut, type FeedbackType } from '@/api/types'
+import CopyActionBtn from './CopyActionBtn.vue'
 
 const props = defineProps<{
   taskId: number
@@ -260,23 +261,33 @@ async function submitFeedback(item: BidFindingOut, fb: FeedbackType): Promise<vo
 
         <div v-if="item.quote && item.bid_quote" class="dual-quote-grid">
           <div class="dq-box tender-side">
-            <div class="dq-label">{{ dualQuoteLabels(item).left }}</div>
+            <div class="dq-label-row">
+              <div class="dq-label">{{ dualQuoteLabels(item).left }}</div>
+              <CopyActionBtn :text="item.quote" label="招标原文摘录" />
+            </div>
             <div class="dq-text">“{{ item.quote }}”</div>
           </div>
           <div class="dq-box bid-side">
-            <div class="dq-label">{{ dualQuoteLabels(item).right }}</div>
+            <div class="dq-label-row">
+              <div class="dq-label">{{ dualQuoteLabels(item).right }}</div>
+              <CopyActionBtn :text="item.bid_quote" label="我方响应摘录" />
+            </div>
             <div class="dq-text">“{{ item.bid_quote }}”</div>
           </div>
         </div>
         <div v-else-if="item.quote || item.bid_quote" class="single-quote-box">
-          <span class="sq-label">原文逐字溯源摘录：</span>
+          <div class="sq-head">
+            <span class="sq-label">原文逐字溯源摘录：</span>
+            <CopyActionBtn :text="item.quote || item.bid_quote || ''" label="原文摘录" />
+          </div>
           <span class="sq-text">“{{ item.quote || item.bid_quote }}”</span>
           <span v-if="item.quote_verified" class="verified-tick">✓ 已通过原文溯源</span>
           <span v-else class="unverified-tick">未经溯源校验（规则引擎计算类风险）</span>
         </div>
 
         <div v-if="item.suggestion" class="fc-suggestion">
-          <b>整改建议：</b>{{ item.suggestion }}
+          <div class="fcs-body"><b>整改建议：</b>{{ item.suggestion }}</div>
+          <CopyActionBtn :text="item.suggestion" label="整改建议" />
         </div>
 
         <div class="fc-foot">
@@ -486,11 +497,26 @@ async function submitFeedback(item: BidFindingOut, fb: FeedbackType): Promise<vo
   border: 1px solid #fecaca;
 }
 
+.dq-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
 .dq-label {
   font-size: 11px;
   font-weight: 800;
   color: var(--txt-sec);
-  margin-bottom: 4px;
+}
+
+.sq-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 3px;
 }
 
 .dq-text {
@@ -525,6 +551,10 @@ async function submitFeedback(item: BidFindingOut, fb: FeedbackType): Promise<vo
 }
 
 .fc-suggestion {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
   padding: 8px 12px;
   background: var(--sev-ok-bg);
   border: 1px solid var(--sev-ok-border);
@@ -532,6 +562,12 @@ async function submitFeedback(item: BidFindingOut, fb: FeedbackType): Promise<vo
   font-size: 12.5px;
   color: #065f46;
   margin-bottom: 10px;
+}
+
+.fcs-body {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
 }
 
 .fc-foot {
@@ -544,5 +580,24 @@ async function submitFeedback(item: BidFindingOut, fb: FeedbackType): Promise<vo
 .fc-btns {
   display: flex;
   gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 768px) {
+  .risk-board {
+    padding: 12px;
+  }
+
+  .pill-tabs {
+    flex-wrap: wrap;
+  }
+
+  .fb-status {
+    margin-left: 0;
+  }
+
+  .dual-quote-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>
