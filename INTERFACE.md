@@ -51,6 +51,11 @@ classify_invalid_clause_role(clause_text: str, clause_no: str = '') -> str
 # E27：返回 'requirement' | 'eval_rule' | 'submission_rule'
 extract_chapter4_procurement_requirements(text: str) -> list[dict]
 # E27：无 ★/▲ 标书从第四章采购需求确定性提取技术/商务要求（clause_role='technical_or_commercial'）
+# E49 A1：Pattern C 对超长块按子节头与换行/句号收口至 <=1800 字（保精确偏移），仍 >3000 字附 need_manual=True
+detect_tender_bid_role(text: str) -> dict[str, Any]
+# E49 C1：0-Token 仅扫描前 25,000 字（剥离招标空白格式章）判定文档真实角色：{'role': 'tender'|'bid'|'unknown', 'tender_score', 'bid_score', 'tender_evidence', 'bid_evidence'}
+check_tender_bid_role_swap(tender_text: str, bid_text: str, *, margin: int = 4) -> dict[str, Any]
+# E49 C1：双向双侧强倒挂判定，返回 {'is_reversed', 'tender_slot', 'bid_slot', 'tender_detected_role', 'bid_detected_role', 'tender_evidence', 'bid_evidence'}
 
 # core/tender_llm.py —— LLM 结构化层（在确定性层结果上追加键）
 extract_open_date_fallback_with_llm(text: str, client) -> Optional[dict]
@@ -59,7 +64,7 @@ extract_open_date_fallback_with_llm(text: str, client) -> Optional[dict]
 extract_tender_with_llm(file_path: str, client=None, env: Optional[str] = None,
                             *, open_date_fallback: bool = False,
                             progress_cb: Optional[Callable[[int, int], None]] = None) -> dict
-# = build_review_checklist 结果 + {'llm_structured': [...], 'llm_usage': {'calls', 'usage'}}（open_date_fallback=True 时正则未命中则触发局部窗 LLM 开标日兜底；E30 新增可选 progress_cb 供 F1 逐条款心跳与 BaseException 取消透传）
+# = build_review_checklist 结果 + {'llm_structured': [...], 'llm_usage': {'calls', 'usage'}}（open_date_fallback=True 时正则未命中则触发局部窗 LLM 开标日兜底；E30 新增可选 progress_cb 供 F1 逐条款心跳与 BaseException 取消透传；E49 A2/A3/A4：判定窗压缩至 <=2000 字且囊括全部后果句、>=800 字候选免默写直留原文、单条 except Exception 精确降级不株连整批，使用 BIDGUARD_BATCH_LLM_TIMEOUT 默认 45.0s + retry_on_timeout=False，>3000 字附 need_manual/manual_note）
 
 extract_scoring_with_llm(file_path: str, client=None, env: Optional[str] = None) -> dict
 # 返回：{'scoring_tables': [...], 'scoring_prose': [...], 'scoring_llm_usage': {...}, 'score_conservation': {...}}
@@ -163,8 +168,10 @@ run_response_check(tender_path: str | Path, bid_path: str | Path,
 #        'self_contradictions': [...], # 投标书内部矛盾（含排期 T+n 交叉矛盾）
 #        'alignment_summary': {'total_requirements','aligned_hits','hit_rate',...}}
 # requirements 传 None 时内部自动跑 build_review_checklist（重复解析，后端应复用 F1 结果传入）
-# E19 起：阶段 A 严格单线程按序定位与写入向量缓存；阶段 B 仅 client.chat 进线程池并发
-# （线程数由环境变量 BIDGUARD_F4_CONCURRENCY 控制，默认 4，设 1 回退纯串行），单条异常降级为 error_fallback。
+# E19/E49 起：阶段 A 严格单线程按序定位与写入向量缓存；阶段 B 仅 client.chat 进线程池并发
+# （线程数由环境变量 BIDGUARD_F4_CONCURRENCY 控制，E49 默认提至 8，支持 1~16；单条异常降级 error_fallback）；
+# E49 B2/B3：去重压缩大段要求（<=1500 字）并强制保留 E48 附前提条件句，长条款直接保留已溯源 raw_req_quote，
+# 并经 BIDGUARD_BATCH_LLM_TIMEOUT（默认 45.0s，retry_on_timeout=False）调用 client.chat（兼容无 kwargs 旧桩）。
 ```
 
 `star_results` 与传入的 `requirements`（剔除 usage_note/table_marker 后）**严格同序**——
@@ -303,6 +310,9 @@ is_inner_model_url_allowed(raw_url: str) -> bool            # RFC1918 私网 IP 
 #        STRICT_INNER_MODEL_ONLY 开启时拒绝公网 base_url 并禁止回退 demo 云端环境）
 #   E47：LLMClient.chat(..., temperature: Optional[float] = None) 默认 None→0.2，显式传入时透传 float(temperature)；
 #        遇模型/网关拒绝 temperature 参数（_is_temperature_reject，严禁误抢 E22 thinking/vision 判定）自动回退 0.2 重试一次
+#   E49：LLMClient.chat(..., timeout: Optional[float] = None, max_retries: Optional[int] = None, retry_on_timeout: bool = True)
+#        与 LLMClient.embed(texts, *, timeout: float = 15.0) 新增可选超时/重试控制（默认值与现行完全一致，F7/F8 零变化；
+#        retry_on_timeout=False 仅在超时错误时立即上抛，E22/E24/E47 HTTP 400 参数自愈重试与 E40 三出口脱敏零变更）
 ```
 
 ### 1.10 E4 招投标法规库与法条三态真伪核验（RulesAndCertsView / `/api/regulations`）
@@ -600,6 +610,7 @@ export_score_estimate_docx(
 - E42 标书评分预估与提分建议：`backend/models.py` 为 `BidCheckTask` 新增 `score_estimate_json` 列与老库平滑加列守卫 `ensure_bid_check_tasks_e42_columns`（保持 14 张表不变），更新 `BidFinding.source_module` 行注释补入 `'BLIND_BID'`；`backend/schemas.py` 新增 `ScoreEvidenceQuoteOut`/`ScoreVetoAlertOut`/`ScoreCriterionItemOut`/`ScorePriorityItemOut`/`ScoreEstimateOut` 并扩展 `BidTaskOut.score_estimate_json`；`backend/routers/checks.py` 新增 `POST /api/checks/{task_id}/score-estimate`（支持 `async_run` 复用 `worker.submit_background_job(f"score:{task_id}", ...)`、拦截主任务运行中 `409 CHECK_TASK_RUNNING` 与重复评估 `409 SCORE_ESTIMATE_RUNNING`）、`GET /api/checks/{task_id}/score-estimate`（对进程重启遗留 `queued/running` 且不在 `worker._in_flight` 的快照自动懒收敛置 `'failed'`）与 `GET /api/checks/{task_id}/score-estimate/export`（未完成返回 `404 SCORE_ESTIMATE_NOT_FOUND`，记 `export_score_estimate` 审计；删除任务时级联清理 `output/score/{task_id}_*`）；
 - E44 E42 评分精度精修、Rerank 向量通道与跨页任务通知：`backend/models.py` 为 `UserModelConfig` 新增 `model_embedding = Column(String(128), nullable=True)` 及老库平滑迁移 `ensure_user_model_configs_e44_columns`（保持 14 表不变，方案 A 同源复用主 `Base URL`/`API Key` 与 E40 内网/脱敏边界）；`backend/schemas.py` 扩展 `ModelConfigUpsertRequest`/`ModelConfigOut` 的 `model_embedding` 与 `ModelConfigTestOut` 的 `embedding_ok`/`embedding_message`；`backend/routers/model_config.py` 持久化 `model_embedding` 并在 `POST /api/model-config/test` 增加非阻断 `client.embed(['ping'])` 探活（失败不阻塞 Chat 主连通 `ok`）；`backend/worker.py::resolve_effective_llm_client` 注入 `model_embedding` 激活 F4/F7/E42 L2 混合检索精排；`core/price_extractor.py` 新增 `_extract_bid_letter_total` 并在《投标函》总价与《开标一览表》`bid_total` 不一致时输出 `BID_LETTER_TOTAL_MISMATCH`（`warning`）；
 - E45 企业指标库终审台、F8 单章专项补写与合规脱敏扩展：`backend/routers/composer.py` 新增 6 个指标库管理端点 `GET/POST /api/composer/indicators/lines`、`POST /api/composer/indicators/entries`、`PUT/DELETE /api/composer/indicators/entries/{indicator_id}`、`POST /api/composer/indicators/approve`（写操作与签批均要求 `require_admin`、记 `AuditLog`、强制经 `_BID_MONEY_RE` 防造假锁，保持 14 表不变）；`POST /api/composer/generate` 与 `ComposeDraftSummaryOut` 新增 `compose_scope`（`'full' | 'section'`）、`target_section_topic`、`target_section_guidance`、`density_preset`（`'concise' | 'standard' | 'detailed'`）、`table_density`（`'rich' | 'moderate' | 'none'`）；`PrivacyStatsOut` 新增 `@model_serializer` 按需序列化 `phone_masked`/`email_masked`（`PRIVACY_MASK_CONTACT_ENABLED` 默认关闭时保持 2 键零回归，开启时输出 4 键，`LLMClient.total_usage()` 同步记录 `privacy_phone_masked`/`privacy_email_masked`）；
+- E49 F1/F4 极速防卡死与双书传反拦截：`POST /api/checks` 新增可选 `ignore_role_check: bool = Form(default=False)`，上传期以 `ocr_images=False` 一次性解析并复用于传反检测与脱敏计数；命中双侧强倒挂立即回滚事务、清理上传临时目录并返回 `HTTP 422 (detail.code='ROLE_REVERSED', tender_filename, bid_filename, tender_detected_role, bid_detected_role, tender_evidence, bid_evidence, ...)`；前端 `checksApi.create` 增加可选 `ignoreRoleCheck?: boolean`，`CheckTaskList.vue` 经现有 `ElMessageBox.confirm` 提供「一键互换并创建」与「仍按原顺序强制创建」；`backend/worker.py` 为 `_on_f4_progress` 补齐 5 秒节流 `_emit_stage` 心跳并落库 F1 `>3000` 字 `NEED_MANUAL` 告警（`source_module='F1'`）；`core/hybrid_retriever.py` 对 L2 Embedding 启用 `batch_size=32` 分片调用；
 - 其余鉴权、多租户隔离、SSE 进度流、文件存储布局与统一错误格式约定保持不变。
 
 ---
@@ -647,3 +658,4 @@ export_score_estimate_docx(
 | 2026-11-20 | 第一/二批安全加固与生产运维优化：`backend/main.py` 修复 `/api/files` 跨租户越权（分 `deviation`/`redline`/`score`/`composer`/`similarity`/`deliver` 校验租户与表记录归属）并补全 500 兜底异常 `logger.exception` 堆栈日志；`backend/routers/reports.py` 将 `batch-zip` 隔离落盘至 `output/deliver/batch/{tenant_id}/` 使 `download_url` 恢复可用并新增 `_cleanup_expired_batch_zips` 过期清理；`backend/models.py`/`database.py`/`auth.py`/`routers/auth.py` 新增 `User.token_version`（含 `ensure_users_columns` 老库平滑加列），随改密/重置密码/禁用/角色部门用户名变更自增并即时 `401 TOKEN_REVOKED` 吊销旧令牌；`GET /api/health` 与 `GET /api/auth/health`（`HealthOut.database`）接入 `SELECT 1` 探活（异常返回 `503`）；`backend/utils/uploads.py` 落地 1MB 分块流式上传限流并在超限时立即中止清理；同步 Nginx 安全头/Gzip/静态缓存、前端路由全量懒加载与 `docker-compose.prod.yml` | 实现待验 |
 | 2026-11-23 | E47 段落型非表格评分细则提取精修卡：`core/llm_gateway.py` 为 `LLMClient.chat` 新增 `temperature: Optional[float] = None`（默认 `0.2`）与 `_is_temperature_reject` 自动回退 `0.2`（与 E22 thinking/vision 判定正交隔离）；`core/tender_extractor.py` 新增 `detect_declared_scoring_total`、`extract_prose_price_score`、`suppress_parent_rollup_criteria` 与 `compute_score_conservation`，并接入 `build_review_checklist['score_conservation']`；`core/tender_llm.py` `extract_scoring_with_llm` 锁定 `temperature=0.0`（`_call_scoring_chat` 签名自检兼容旧桩）、表格与段落双路径自动拼合缺失价格分、父子汇总防重计与至多 1 次有界定额重抽（诚实告警不凑分，返还 `score_conservation`）；`core/bid_scorer.py` 共享 `tender_extractor` 三辅助函数，修补多包段边界隔离、连续评估正文优先于跨包碎片段、稀疏片段降级与 `_clean_factor_title` 成对括号保留 | 实现 + 验收 |
 | 2026-11-23 | E48 F3/F4 废标真雷扩展与附条件条款降级及偏离拆码卡：`core/qualification_scanner.py` 新增 `extract_tender_buyer_and_sme_policy`、`extract_bidder_company_name` 与 `_scan_declaration_entity_mismatch` 产出 `DECLARATION_ENTITY_MISMATCH`（自填投标人恒判 `error`，错填第三方命中专门面向中小企业升级 `error`）；`core/response_checker.py` 新增附条件条款 `NEED_MANUAL`（`warning`）诚实降级、进度/里程碑表 `T+n` 横向及跨招标交付期交叉比对（`CONTRADICTION`，排除时区/分钟/钟点/清算）与 `scope` 拆分；`core/deviation_exporter.py` 兼容 `NEGATIVE_DEVIATION`/`NEED_MANUAL`；`backend/worker.py` 规范落库拆码并分流 `resolve_f3_suggestion`/`resolve_f4_category_and_suggestion`；`frontend/src/components/RiskCard.vue` + `CheckDetailView.vue` + `core/bid_scorer.py` 更新标签与双栏摘录框标题 | 实现 + 验收 |
+| 2026-11-24 | E49 F1/F4 极速防卡死与双书传反拦截卡：`core/tender_extractor.py` 对 `Pattern C` 超长块按子节头/换行句号收口 `<=1800` 字并新增 0-Token `detect_tender_bid_role` / `check_tender_bid_role_swap`（前 25,000 字剥离招标空白格式章）；`core/tender_llm.py` 判定窗 `<=2000` 字囊括全部后果句、`>=800` 字免默写直留原文、单条 `except Exception` 降级透传 `BaseException`、`>3000` 字标 `need_manual`；`core/llm_gateway.py` 扩展 `chat(..., timeout, max_retries, retry_on_timeout)` 与 `embed(..., timeout=15.0)`（隔离 E40 三出口并保 E22/E24/E47 400 自愈）；`core/response_checker.py` 压缩去重 Prompt 且必保 E48 前提条件句、长条款直留 `raw_req_quote`、默认 `BIDGUARD_F4_CONCURRENCY=8`、F1/F4 统一读取 `BIDGUARD_BATCH_LLM_TIMEOUT`（默认 `45.0s` + `retry_on_timeout=False`）；`core/hybrid_retriever.py` 增加 `batch_size=32` 向量分片；`backend/worker.py` 补 `_on_f4_progress` 5 秒心跳与 F1 `NEED_MANUAL` 落库；`backend/routers/checks.py` 新增 `ignore_role_check` 与 `422 ROLE_REVERSED`；前端 `types.ts`/`index.ts`/`CheckTaskList.vue` 接入一键互换（零模板新组件） | 实现 + 验收 |

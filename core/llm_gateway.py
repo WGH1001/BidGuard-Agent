@@ -11,6 +11,7 @@
     LLMClient.total_usage() -> dict   # 累计用量
 """
 import base64
+import inspect
 import ipaddress
 import os
 from pathlib import Path
@@ -465,6 +466,30 @@ def _format_gateway_error_hint(base_url: Optional[str], err: Exception) -> str:
     return msg
 
 
+def _is_timeout_error(err: Exception) -> bool:
+    """E49 B3：判断异常是否属于请求超时（TimeoutError / APITimeoutError / ReadTimeout / timed out）。"""
+    if isinstance(err, TimeoutError):
+        return True
+    err_cls = type(err).__name__.lower()
+    if 'timeout' in err_cls:
+        return True
+    msg = str(err or '').lower()
+    return any(k in msg for k in ('timed out', 'read timeout', 'connect timeout', 'timeout'))
+
+
+def _callable_accepts_kwarg(fn: Any, kw_name: str) -> bool:
+    """检测可调用对象是否接受指定关键字参数（含 **kwargs），兼容简化 Mock 测试桩。"""
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if kw_name in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 class LLMClient:
     def __init__(self, env_config: dict, api_key: str):
         self.env_config = env_config
@@ -613,8 +638,17 @@ class LLMClient:
         self._record_privacy_stats(stats)
         return cleaned
 
-    def chat(self, messages: list, model_tier: str = 'flagship', max_tokens: Optional[int] = None,
-             reasoning_effort: Optional[str] = None, temperature: Optional[float] = None) -> LLMResponse:
+    def chat(
+        self,
+        messages: list,
+        model_tier: str = 'flagship',
+        max_tokens: Optional[int] = None,
+        reasoning_effort: Optional[str] = None,
+        temperature: Optional[float] = None,
+        timeout: Optional[float] = None,
+        max_retries: Optional[int] = None,
+        retry_on_timeout: bool = True,
+    ) -> LLMResponse:
         """调用模型并返回 LLMResponse（含 token 与成本计量）。
 
         Args:
@@ -624,6 +658,9 @@ class LLMClient:
             reasoning_effort: 可选思考档位覆盖（v2.0.6，'low'|'medium'|'high'）——
                 传入时覆盖 models.yaml chat_options 里的默认值，不传用配置默认。
             temperature: 可选采样温度覆盖（E47，默认 None 沿用 0.2；传入 0.0 时透传上游并在拒收时自动回退 0.2）。
+            timeout: 可选单次请求超时秒数覆盖（E49 B3，默认 None 沿用 self.timeout）。
+            max_retries: 可选最大重试次数覆盖（E49 B3，默认 None 沿用现行 1 次重试，F7/F8 零变化）。
+            retry_on_timeout: E49 B3，设为 False 时超时异常不睡不重试立即上抛（仍保留 E22/E24/E47 400 自愈重试）。
         """
         model_name = self.models.get(model_tier)
         if not model_name:
@@ -640,9 +677,10 @@ class LLMClient:
         resolved_max_tokens = self._resolve_max_tokens(max_tokens)
 
         effective_temp = float(temperature) if temperature is not None else 0.2
-        max_retries = 1
+        req_timeout = max(1.0, float(timeout)) if timeout is not None else self.timeout
+        eff_retries = max(0, int(max_retries)) if max_retries is not None else 1
 
-        for attempt in range(max_retries + 1):
+        for attempt in range(eff_retries + 1):
             try:
                 if self.use_openai:
                     req_kwargs = {
@@ -653,6 +691,10 @@ class LLMClient:
                     }
                     if resolved_max_tokens is not None:
                         req_kwargs['max_tokens'] = resolved_max_tokens
+                    if timeout is not None and _callable_accepts_kwarg(
+                        self.client.chat.completions.create, 'timeout'
+                    ):
+                        req_kwargs['timeout'] = req_timeout
 
                     response = self.client.chat.completions.create(**req_kwargs)
                     content = response.choices[0].message.content
@@ -672,10 +714,16 @@ class LLMClient:
                     if resolved_max_tokens is not None:
                         payload["max_tokens"] = resolved_max_tokens
 
+                    post_kwargs: dict[str, Any] = {
+                        'headers': headers,
+                        'json': payload,
+                    }
+                    if timeout is not None and _callable_accepts_kwarg(self.client.post, 'timeout'):
+                        post_kwargs['timeout'] = req_timeout
+
                     resp = self.client.post(
                         f"{self.base_url}/chat/completions",
-                        headers=headers,
-                        json=payload
+                        **post_kwargs,
                     )
                     resp.raise_for_status()
                     data = resp.json()
@@ -694,7 +742,7 @@ class LLMClient:
                 )
 
             except Exception as e:
-                if attempt == max_retries:
+                if (not retry_on_timeout and _is_timeout_error(e)) or attempt >= eff_retries:
                     raise RuntimeError(f"API 请求失败重试耗尽: {_format_gateway_error_hint(self.base_url, e)}")
                 if _is_vision_reject(e) and _messages_have_image_blocks(active_messages):
                     self._mark_vision_unsupported()
@@ -835,8 +883,8 @@ class LLMClient:
         """返回累计用量 {'prompt_tokens','completion_tokens','cost','calls'}。"""
         return self._usage.copy()
 
-    def embed(self, texts) -> list:
-        """E12：调用向量模型返回浮点向量列表（OpenAI 兼容 /v1/embeddings 规范）。"""
+    def embed(self, texts, *, timeout: float = 15.0) -> list:
+        """E12 / E49 B4：调用向量模型返回浮点向量列表（OpenAI 兼容 /v1/embeddings 规范，支持 timeout 保护）。"""
         model_name = self.models.get('embedding')
         if not model_name:
             raise ValueError("未配置 embedding 向量模型（models.yaml 或用户配置的 models.embedding），"
@@ -870,8 +918,12 @@ class LLMClient:
             })
             texts_list = sanitized_texts
 
+        eff_timeout = min(self.timeout, max(1.0, float(timeout)))
         if self.use_openai:
-            resp = self.client.embeddings.create(model=model_name, input=texts_list)
+            emb_kwargs: dict[str, Any] = {'model': model_name, 'input': texts_list}
+            if _callable_accepts_kwarg(self.client.embeddings.create, 'timeout'):
+                emb_kwargs['timeout'] = eff_timeout
+            resp = self.client.embeddings.create(**emb_kwargs)
             data = sorted(resp.data, key=lambda d: getattr(d, 'index', 0))
             vecs = [list(map(float, d.embedding)) for d in data]
             usage_obj = getattr(resp, 'usage', None)
@@ -885,7 +937,7 @@ class LLMClient:
                 f"{self.base_url}/embeddings",
                 headers=headers,
                 json={"model": model_name, "input": texts_list},
-                timeout=15,
+                timeout=eff_timeout,
             )
             resp.raise_for_status()
             data = resp.json()

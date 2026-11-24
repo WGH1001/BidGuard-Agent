@@ -1,8 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { checksApi, validateUploadFile } from '@/api'
-import type { BidTaskOut, ScoreEstimateOut, TaskDurationRecord } from '@/api/types'
+import type {
+  BidTaskOut,
+  RoleReversedDetail,
+  ScoreEstimateOut,
+  TaskDurationRecord,
+} from '@/api/types'
 
 const props = defineProps<{
   tasks: BidTaskOut[]
@@ -276,7 +282,13 @@ function isValidIsoDate(val: string): boolean {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d
 }
 
-async function handleCreateSubmit(): Promise<void> {
+function formatRoleLabel(role?: string): string {
+  if (role === 'tender') return '招标/采购文件'
+  if (role === 'bid') return '投标/响应文件'
+  return '待确认文档'
+}
+
+async function submitCreate(ignoreRoleCheck = false): Promise<void> {
   if (!tenderFile.value) {
     ElMessage.warning('请先选择招标文件（.docx / .pdf / .txt）')
     return
@@ -299,6 +311,7 @@ async function handleCreateSubmit(): Promise<void> {
       openDate: cleanOpenDate,
       buyerName: form.buyerName,
       autoRun: false,
+      ignoreRoleCheck,
     })
     dialogVisible.value = false
     const pStats = created.privacy_stats
@@ -308,9 +321,57 @@ async function handleCreateSubmit(): Promise<void> {
         : ''
     ElMessage.success(`防废标体检任务 #${created.id} 创建成功${privacyHint}`)
     emit('created', created, form.autoRun)
+  } catch (err) {
+    const detail = (
+      err as { response?: { data?: { detail?: Partial<RoleReversedDetail> | string } } }
+    )?.response?.data?.detail
+    if (
+      !ignoreRoleCheck
+      && detail
+      && typeof detail === 'object'
+      && detail.code === 'ROLE_REVERSED'
+    ) {
+      creating.value = false
+      const tEv = (detail.tender_evidence || []).slice(0, 3).join('、') || '包含投标人实填/响应特征'
+      const bEv = (detail.bid_evidence || []).slice(0, 3).join('、') || '包含招标公告/评标办法特征'
+      const tName = detail.tender_filename || tenderFile.value?.name || '左侧文件'
+      const bName = detail.bid_filename || bidFile.value?.name || '右侧文件'
+      const msg = [
+        '系统检测到您上传的招/投标文件可能放反：',
+        `• 当前「招标文件」框（${tName}）疑似为【${formatRoleLabel(detail.tender_detected_role)}】（特征：${tEv}）`,
+        `• 当前「我方投标文件」框（${bName}）疑似为【${formatRoleLabel(detail.bid_detected_role)}】（特征：${bEv}）`,
+        '是否一键互换两份文件并立即创建任务？',
+      ].join('\n')
+      try {
+        await ElMessageBox.confirm(msg, '检测到双书可能上传颠倒', {
+          type: 'warning',
+          distinguishCancelAndClose: true,
+          confirmButtonText: '一键互换并创建',
+          cancelButtonText: '仍按原顺序强制创建',
+        })
+        const oldTender = tenderFile.value
+        const oldBid = bidFile.value
+        const oldDefaultTitle = oldBid ? oldBid.name.replace(/\.[^.]+$/, '') : ''
+        tenderFile.value = oldBid
+        bidFile.value = oldTender
+        if (oldTender && (!form.title.trim() || form.title.trim() === oldDefaultTitle)) {
+          form.title = oldTender.name.replace(/\.[^.]+$/, '')
+        }
+        await submitCreate(false)
+      } catch (action) {
+        if (action === 'cancel') {
+          await submitCreate(true)
+        }
+      }
+      return
+    }
   } finally {
     creating.value = false
   }
+}
+
+async function handleCreateSubmit(): Promise<void> {
+  await submitCreate(false)
 }
 
 defineExpose({

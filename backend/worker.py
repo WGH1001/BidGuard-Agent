@@ -1037,9 +1037,27 @@ class BidTaskWorker:
 
             self.check_cancelled(task_id, cancel_ev)
             t_f4 = time.perf_counter()
+            last_f4_emit = [0.0]
 
             def _on_f4_progress(done_cnt: int, total_cnt: int) -> None:
                 self.check_cancelled(task_id, cancel_ev)
+                if total_cnt <= 0 or done_cnt <= 0:
+                    return
+                now_ts = time.perf_counter()
+                if (
+                    done_cnt < total_cnt
+                    and last_f4_emit[0] > 0.0
+                    and (now_ts - last_f4_emit[0]) < self._f1_heartbeat_interval_sec
+                ):
+                    return
+                last_f4_emit[0] = now_ts
+                self._emit_stage(
+                    session,
+                    task,
+                    'checking',
+                    55,
+                    f"F4 正在逐条勾稽双书条款（已核验 {done_cnt} / {total_cnt} 条）",
+                )
 
             f4_res = run_response_check(
                 tender_path=tender_abs,
@@ -1244,6 +1262,52 @@ class BidTaskWorker:
                         suggestion='请人工对照招标文件要求与我方投标书响应原文，确认该实质性条款是否完整响应',
                         consequence='none',
                         detail_json=star_item,
+                    )
+                )
+
+            # (c3) E49 A4：对分段后仍 >3000 字的 F1 巨块条款附 NEED_MANUAL 人工复核提示
+            seen_f1_manual_spans: set[tuple[Any, Any]] = set()
+            f1_manual_ctx: Optional[dict[str, Any]] = None
+            for f1_item in list(f1_res.get('llm_structured') or []) + list(f1_requirements):
+                f1_full = str(f1_item.get('full_text') or f1_item.get('text') or '')
+                if not f1_item.get('need_manual') and len(f1_full) <= 3000:
+                    continue
+                span_key = (f1_item.get('start'), f1_item.get('end'))
+                if span_key in seen_f1_manual_spans:
+                    continue
+                seen_f1_manual_spans.add(span_key)
+                if f1_manual_ctx is None:
+                    f1_manual_ctx = _build_unified_page_context(tender_abs)
+                f1_off = f1_item.get('start')
+                f1_phys, f1_footer, f1_docx = (
+                    _resolve_unified_page(f1_off, f1_manual_ctx)
+                    if isinstance(f1_off, int)
+                    else (None, None, False)
+                )
+                q_preview = f1_full[:400]
+                q_ok = bool(q_preview and tender_parsed.text and verify_quote(q_preview, tender_parsed.text))
+                f1_detail = _enrich_detail_with_page_meta(
+                    {'need_manual': True, 'text_length': len(f1_full), 'quote_source': 'tender'},
+                    f1_phys,
+                    f1_footer,
+                    f1_docx,
+                )
+                new_findings.append(
+                    BidFinding(
+                        task_id=task.id,
+                        source_module='F1',
+                        code='NEED_MANUAL',
+                        severity='warning',
+                        category='超大条款分段核验',
+                        clause_no=str(f1_item.get('clause_no') or f1_item.get('mark') or ''),
+                        quote=q_preview,
+                        quote_offset=f1_off if isinstance(f1_off, int) else None,
+                        quote_verified=q_ok,
+                        page=f1_phys,
+                        message=str(f1_item.get('manual_note') or '疑似分段失败，请人工核对该大段'),
+                        suggestion='该招标条款文本超过 3000 字，疑似存在未切分的多个子项，请对照招标原文人工逐项复核响应完整性',
+                        consequence='none',
+                        detail_json=f1_detail,
                     )
                 )
 

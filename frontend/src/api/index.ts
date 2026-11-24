@@ -185,6 +185,7 @@ export const checksApi = {
     openDate?: string
     buyerName?: string
     autoRun?: boolean
+    ignoreRoleCheck?: boolean
   }): Promise<BidTaskOut> {
     const fd = new FormData()
     fd.append('tender_file', payload.tenderFile, payload.tenderFile.name)
@@ -197,6 +198,9 @@ export const checksApi = {
     }
     if (payload.buyerName && payload.buyerName.trim()) {
       fd.append('buyer_name', payload.buyerName.trim())
+    }
+    if (payload.ignoreRoleCheck) {
+      fd.append('ignore_role_check', 'true')
     }
     fd.append('auto_run', payload.autoRun ? 'true' : 'false')
     return post<BidTaskOut>('/checks', fd, {

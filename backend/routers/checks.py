@@ -52,8 +52,10 @@ from core.bid_scorer import (
     estimate_bid_score,
     export_score_estimate_docx,
 )
+from core.parser import parse_document
 from core.price_sandbox import PriceSandbox
-from core.privacy_sanitizer import merge_privacy_stats, scan_document_file
+from core.privacy_sanitizer import merge_privacy_stats, scan_document_file, scan_document_text
+from core.tender_extractor import check_tender_bid_role_swap
 
 router = APIRouter(prefix='/api/checks', tags=['checks'])
 
@@ -234,6 +236,7 @@ def create_check_task(
     open_date: Optional[str] = Form(default=None),
     buyer_name: Optional[str] = Form(default=None),
     auto_run: bool = Form(default=False),
+    ignore_role_check: bool = Form(default=False),
     current_user: AuthUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> BidTaskOut:
@@ -264,23 +267,59 @@ def create_check_task(
     db.add(task)
     db.flush()
 
-    try:
-        t_orig, t_rel = _save_validated_upload(tender_file, tenant_id, task.id, 'tender')
-        b_orig, b_rel = _save_validated_upload(bid_file, tenant_id, task.id, 'bid')
-    except Exception:
+    def _cleanup_upload_and_rollback() -> None:
         db.rollback()
         task_upload_dir = (_UPLOADS_ROOT / str(tenant_id) / str(task.id)).resolve()
         if task_upload_dir.is_dir() and task_upload_dir.is_relative_to(_UPLOADS_ROOT):
             shutil.rmtree(task_upload_dir, ignore_errors=True)
+
+    try:
+        t_orig, t_rel = _save_validated_upload(tender_file, tenant_id, task.id, 'tender')
+        b_orig, b_rel = _save_validated_upload(bid_file, tenant_id, task.id, 'bid')
+    except Exception:
+        _cleanup_upload_and_rollback()
         raise
     task.tender_filename = t_orig
     task.bid_filename = b_orig
     task.tender_path = t_rel
     task.bid_path = b_rel
 
-    # E40：上传受理零 OCR 快速只读扫描身份证/银行账号数量（原文件逐字节不动）
-    t_pstat = scan_document_file(PROJECT_ROOT / t_rel)
-    b_pstat = scan_document_file(PROJECT_ROOT / b_rel)
+    # E49 C1 + E40：上传受理零 OCR 快速只读解析一次，先检双书传反再计脱敏计数（原文件逐字节不动）
+    t_text = ''
+    b_text = ''
+    try:
+        t_text = getattr(parse_document(str(PROJECT_ROOT / t_rel), ocr_images=False), 'text', '') or ''
+    except Exception:
+        t_text = ''
+    try:
+        b_text = getattr(parse_document(str(PROJECT_ROOT / b_rel), ocr_images=False), 'text', '') or ''
+    except Exception:
+        b_text = ''
+
+    if not ignore_role_check:
+        role_check = check_tender_bid_role_swap(t_text, b_text)
+        if role_check['is_reversed']:
+            _cleanup_upload_and_rollback()
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    'code': 'ROLE_REVERSED',
+                    'message': '检测到招标文件与我方投标文件可能上传颠倒，请核对文件顺序或一键互换后重新创建',
+                    'tender_filename': t_orig,
+                    'bid_filename': b_orig,
+                    'tender_detected_role': role_check['tender_detected_role'],
+                    'bid_detected_role': role_check['bid_detected_role'],
+                    'tender_evidence': list(role_check.get('tender_evidence') or [])[:5],
+                    'bid_evidence': list(role_check.get('bid_evidence') or [])[:5],
+                    'tender_score': role_check['tender_slot']['tender_score'],
+                    'tender_bid_score': role_check['tender_slot']['bid_score'],
+                    'bid_tender_score': role_check['bid_slot']['tender_score'],
+                    'bid_score': role_check['bid_slot']['bid_score'],
+                },
+            )
+
+    t_pstat = scan_document_text(t_text)
+    b_pstat = scan_document_text(b_text)
     merged_ps = merge_privacy_stats(t_pstat, b_pstat)
     task.config_json = {**cfg_snap, 'privacy_stats': merged_ps}
     db.commit()

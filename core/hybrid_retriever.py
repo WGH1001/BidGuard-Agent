@@ -303,6 +303,29 @@ class BM25Index:
         return results
 
 
+_EMBED_BATCH_SIZE = 32
+
+
+def _embed_texts_in_batches(
+    embed_fn: Any,
+    texts: list[str],
+    *,
+    batch_size: int = _EMBED_BATCH_SIZE,
+) -> list:
+    """E49 B4：将大量 chunks 按 batch_size 分片发送至向量端点，避免单次大请求超时堵塞。"""
+    step = max(1, int(batch_size))
+    if len(texts) <= step:
+        return list(embed_fn(texts) or [])
+    all_vecs: list = []
+    for lo in range(0, len(texts), step):
+        batch = texts[lo:lo + step]
+        batch_vecs = list(embed_fn(batch) or [])
+        if len(batch_vecs) != len(batch):
+            raise RuntimeError(f"分批向量返回条数不匹配：{len(batch_vecs)} != {len(batch)}")
+        all_vecs.extend(batch_vecs)
+    return all_vecs
+
+
 def _try_level2_embedding_rerank(
     query: str,
     chunks: list[dict[str, Any]],
@@ -347,7 +370,7 @@ def _try_level2_embedding_rerank(
 
             if doc_vecs is None:
                 texts_to_embed = [c['text'] for c in chunks]
-                raw_vecs = embed_fn(texts_to_embed)
+                raw_vecs = _embed_texts_in_batches(embed_fn, texts_to_embed)
                 doc_vecs = np.asarray(raw_vecs, dtype=np.float32)
                 if doc_vecs.ndim != 2 or doc_vecs.shape[0] != len(chunks):
                     return None
@@ -378,7 +401,7 @@ def _try_level2_embedding_rerank(
                         pass
                 if doc_vecs.shape[1] != q_vec.shape[0]:
                     texts_to_embed = [c['text'] for c in chunks]
-                    raw_vecs = embed_fn(texts_to_embed)
+                    raw_vecs = _embed_texts_in_batches(embed_fn, texts_to_embed)
                     doc_vecs = np.asarray(raw_vecs, dtype=np.float32)
                     if doc_vecs.ndim != 2 or doc_vecs.shape != (len(chunks), q_vec.shape[0]):
                         return None

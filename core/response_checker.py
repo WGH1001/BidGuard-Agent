@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -104,11 +105,128 @@ _RESPONSE_CHECK_PROMPT = """你是招投标合规审查专家。下面给出招�
    - "MISSING_RESPONSE"：投标窗口完全未提及该条要求的内容（漏应答）；
    - "NEGATIVE_DEVIATION"：投标响应参数与招标要求实质冲突/负偏离（如招标要求质保3年，投标写质保2年；或要求并发≥5000，投标写3000）；
    - "NEED_MANUAL"：招标条款为“如采购的产品属于强制采购的/如为进口产品/如为联合体”等附前提条件条款，且投标文件明确声明“（无）/不适用/不涉及”，需人工核实本项目标的是否触发该前提；
-2. tender_quote：从【招标要求原文窗口】中逐字抄录的核心要求原句（严禁改写）；
+2. tender_quote：从【招标要求原文窗口】中逐字抄录的核心要求原句（严禁改写；若上方要求核心句超 500 字，可仅摘录不超过 80 字的关键句或留空，系统自动保留完整原文）；
 3. bid_quote：从【投标响应原文窗口】中逐字抄录的对应响应原句（若为 MISSING_RESPONSE 则填 ""，严禁改写或编造）；
 4. reason：30 字以内的判定理由。
 
 只输出 JSON，不要任何其他文字。"""
+
+_F4_REQ_PROMPT_MAX_CHARS = 1500
+_F4_TENDER_WIN_MAX_CHARS = 500
+_F4_BID_WIN_MAX_CHARS = 1600
+_F4_CALL_TIMEOUT_SEC = 45.0
+
+
+def _resolve_f4_call_timeout() -> float:
+    """读取 BIDGUARD_BATCH_LLM_TIMEOUT（默认 45.0s，钳位 10.0~120.0s），兼顾慢内网网关与防卡死。"""
+    raw = (os.getenv('BIDGUARD_BATCH_LLM_TIMEOUT') or '').strip()
+    if raw:
+        try:
+            return max(10.0, min(120.0, float(raw)))
+        except ValueError:
+            pass
+    return _F4_CALL_TIMEOUT_SEC
+
+
+_F4_KEY_CONSTRAINT_SENT_RE = re.compile(
+    r'[^。\n；;]*?(?:否则|视为无效|无效投标|拒绝|否决|废标|不得低于|不少于|不小于|须提供|必须提供|承诺函|质保|交付|验收|证书|检测报告)[^。\n；;]*[。；;]?'
+)
+
+
+def _call_f4_chat(client: Any, messages: list) -> Any:
+    """E49 B2/B3：F4 批处理显式传可配短超时（默认 45s）+ 超时快速失败，并兼容未声明 kwargs 的旧测试桩。"""
+    extra_kw: dict[str, object] = {}
+    try:
+        params = inspect.signature(client.chat).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if has_var_kw or 'timeout' in params:
+            extra_kw['timeout'] = _resolve_f4_call_timeout()
+        if has_var_kw or 'retry_on_timeout' in params:
+            extra_kw['retry_on_timeout'] = False
+    except (TypeError, ValueError):
+        pass
+    return client.chat(messages, model_tier='flash', **extra_kw)
+
+
+def _extract_conditional_sentences(text: str) -> list[str]:
+    """抽取文本中全部匹配 E48 `_CONDITIONAL_REQ_RE` 的附前提条件句（保序去重）。"""
+    seen: set[str] = set()
+    hits: list[str] = []
+    for m in re.finditer(r'[^。\n；;]+[。；;]?', text or ''):
+        sent = m.group(0).strip()
+        if not sent or sent in seen:
+            continue
+        if _CONDITIONAL_REQ_RE.search(sent):
+            seen.add(sent)
+            hits.append(sent)
+    return hits
+
+
+def _compress_f4_prompt_inputs(
+    tender_window: str,
+    expanded_req_text: str,
+    bid_window: str,
+    default_bid_quote: str,
+) -> tuple[str, str, str]:
+    """E49 B2：消除 F4 Prompt 双拼 1.8 万字巨窗，强制保留 E48 附前提条件句与关键约束句。"""
+    req_str = expanded_req_text or ''
+    if len(req_str) <= 1000:
+        req_out = req_str
+    else:
+        head = req_str[:500]
+        tail = req_str[-400:] if len(req_str) > 900 else ''
+        cond_sents = _extract_conditional_sentences(req_str)
+        key_sents = [m.group(0).strip() for m in _F4_KEY_CONSTRAINT_SENT_RE.finditer(req_str) if m.group(0).strip()]
+
+        seen_mid: set[str] = set()
+        picked: list[str] = []
+        sep_mid = '\n…[核心约束与前提句]…\n'
+        sep_tail = '\n…[段尾]…\n'
+        avail = _F4_REQ_PROMPT_MAX_CHARS - len(head) - (len(sep_tail) + len(tail) if tail else 0) - len(sep_mid)
+        used = 0
+        for sent in cond_sents + key_sents:
+            if sent in seen_mid or sent in head or (tail and sent in tail):
+                continue
+            seen_mid.add(sent)
+            add_len = len(sent) + (1 if picked else 0)
+            if used + add_len <= avail:
+                picked.append(sent)
+                used += add_len
+            elif not picked and avail > 20:
+                picked.append(sent[:avail])
+                break
+        mid_block = f"{sep_mid}{chr(10).join(picked)}" if picked else ''
+        req_out = (head + mid_block + (f"{sep_tail}{tail}" if tail else ''))[:_F4_REQ_PROMPT_MAX_CHARS]
+
+    win_str = tender_window or ''
+    if len(win_str) <= 1200 and len(req_str) <= 1000:
+        win_out = win_str
+    else:
+        if req_str and req_str in win_str:
+            idx_r = win_str.find(req_str)
+            prefix = win_str[:idx_r].strip()[-180:]
+            suffix = win_str[idx_r + len(req_str):].strip()[:180]
+            ctx_parts = [p for p in (prefix, '（完整要求内容已去重呈现在下方要求核心句区）', suffix) if p]
+            win_out = '\n'.join(ctx_parts)[:_F4_TENDER_WIN_MAX_CHARS]
+        else:
+            win_out = (
+                f"{win_str[:240]}\n…\n{win_str[-200:]}"
+                if len(win_str) > _F4_TENDER_WIN_MAX_CHARS
+                else win_str
+            )[:_F4_TENDER_WIN_MAX_CHARS]
+
+    bid_str = bid_window or ''
+    if len(bid_str) <= _F4_BID_WIN_MAX_CHARS:
+        bid_out = bid_str
+    elif default_bid_quote and default_bid_quote in bid_str:
+        pos = bid_str.find(default_bid_quote)
+        lo = max(0, pos - 400)
+        hi = min(len(bid_str), lo + _F4_BID_WIN_MAX_CHARS)
+        bid_out = bid_str[lo:hi]
+    else:
+        bid_out = (bid_str[:1000] + '\n…\n' + bid_str[-550:])[:_F4_BID_WIN_MAX_CHARS]
+
+    return win_out, req_out, bid_out
 
 _SELF_CONTRADICTION_PROMPT = """你是投标文件合规审查专家。下面是同一份投标文件中不同位置关于【{topic}】的两段原文摘录。
 请判断这两段承诺是否存在实质性前后矛盾（如同一标的质保期、工期、响应时限或服务范围前后冲突）。
@@ -1121,7 +1239,7 @@ def check_bid_self_contradictions(
                     topic='质保与售后服务承诺', text_a=txt_a, text_b=txt_b
                 )
                 try:
-                    resp = client.chat([{'role': 'user', 'content': prompt}], model_tier='flash')
+                    resp = _call_f4_chat(client, [{'role': 'user', 'content': prompt}])
                     parsed = _parse_llm_json(getattr(resp, 'content', '') or '')
                 except Exception:
                     # 照搬 L732-772 单条降级范式（llm_status='error_fallback'），严禁炸断 F4 整条流水线
@@ -1222,13 +1340,19 @@ def _evaluate_single_llm_req(
     bid_window = task_ctx['bid_window']
     default_bid_quote = task_ctx['default_bid_quote']
 
+    eff_t_win, eff_req_txt, eff_b_win = _compress_f4_prompt_inputs(
+        tender_window,
+        expanded_req_text,
+        bid_window,
+        default_bid_quote,
+    )
     prompt = _RESPONSE_CHECK_PROMPT.format(
-        tender_window=tender_window,
-        req_text=expanded_req_text,
-        bid_window=bid_window,
+        tender_window=eff_t_win,
+        req_text=eff_req_txt,
+        bid_window=eff_b_win,
     )
     try:
-        resp = client.chat([{'role': 'user', 'content': prompt}], model_tier='flash')
+        resp = _call_f4_chat(client, [{'role': 'user', 'content': prompt}])
         parsed = _parse_llm_json(getattr(resp, 'content', '') or '')
     except Exception as exc:
         # 单条 LLM 异常优雅降级，不炸整批
@@ -1305,7 +1429,10 @@ def _evaluate_single_llm_req(
     llm_b_quote = str((parsed or {}).get('bid_quote', '')).strip()
     reason = str((parsed or {}).get('reason', '')).strip()
 
-    t_verified = bool(llm_t_quote) and verify_quote(llm_t_quote, tender_text)
+    if len(raw_req_quote) >= 500 and tender_text and verify_quote(raw_req_quote, tender_text):
+        t_verified = len(llm_t_quote) >= 15 and verify_quote(llm_t_quote, tender_text)
+    else:
+        t_verified = bool(llm_t_quote) and verify_quote(llm_t_quote, tender_text)
     final_t_quote = llm_t_quote if t_verified else raw_req_quote
     t_ok = bool(final_t_quote) and verify_quote(final_t_quote, tender_text)
     if not t_ok:
@@ -1792,9 +1919,10 @@ def check_star_responses(
     # ── 阶段 B（仅 client.chat 进线程池并发，按 req_index 严格升序归位）──
     if llm_tasks and client is not None:
         try:
-            raw_conc = int(os.environ.get('BIDGUARD_F4_CONCURRENCY', '4') or '4')
+            raw_conc = int(os.environ.get('BIDGUARD_F4_CONCURRENCY', '8') or '8')
         except ValueError:
-            raw_conc = 4
+            raw_conc = 8
+        raw_conc = max(1, min(16, raw_conc))
         max_workers = max(1, min(raw_conc, len(llm_tasks)))
         total_llm = len(llm_tasks)
         if progress_cb is not None:

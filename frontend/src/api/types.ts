@@ -218,6 +218,17 @@ export interface BidTaskRenamePayload {
   title: string
 }
 
+export interface RoleReversedDetail {
+  code: 'ROLE_REVERSED'
+  message: string
+  tender_filename?: string
+  bid_filename?: string
+  tender_detected_role?: 'tender' | 'bid' | 'unknown' | string
+  bid_detected_role?: 'tender' | 'bid' | 'unknown' | string
+  tender_evidence?: string[]
+  bid_evidence?: string[]
+}
+
 export interface BidTaskDetailOut {
   task: BidTaskOut
   findings: BidFindingOut[]

@@ -88,6 +88,141 @@ def _parse_llm_json(content: str) -> Optional[dict]:
         return None
 
 
+_F1_LONG_CANDIDATE_CHARS = 800
+_F1_JUDGMENT_WINDOW_MAX = 2000
+_F1_MANUAL_REVIEW_CHARS = 3000
+_F1_CALL_TIMEOUT_SEC = 45.0
+
+
+def _resolve_f1_call_timeout() -> float:
+    """读取 BIDGUARD_BATCH_LLM_TIMEOUT（默认 45.0s，钳位 10.0~120.0s），兼顾慢内网网关与防卡死。"""
+    raw = (os.getenv('BIDGUARD_BATCH_LLM_TIMEOUT') or '').strip()
+    if raw:
+        try:
+            return max(10.0, min(120.0, float(raw)))
+        except ValueError:
+            pass
+    return _F1_CALL_TIMEOUT_SEC
+
+_CONSEQUENCE_SENT_RE = re.compile(
+    r'[^。\n；;]*?(?:否则|视为无效|无效投标|拒绝|否决|废标)[^。\n；;]*[。；;]?'
+)
+
+_STRUCTURE_LONG_PROMPT = """你是招标文件审查专家。下面是从招标文件中截取的一段完整条款或紧凑判定窗口
+（含头部、全部关键后果句及尾部；★=实质性强制参数，▲=重要参数/主要标的）。请把这条候选结构化为一个 JSON 对象。
+
+【原文窗口】
+{window}
+
+【确定性提取的候选文本摘要】
+{candidate}
+
+要求：
+1. is_requirement：该候选是否为投标人须逐条响应的实质要求。标记使用说明语、附表行标记碎片均为 false；
+2. clause_type：star_param（★强制参数）/ triangle_param（▲重要参数）/
+   qualification（资格审查项）/ compliance（符合性审查项）/ scoring（评分项）/ other；
+3. consequence：违反/满足该条款的评分后果——veto（不满足即投标无效/否决）/
+   deduction（不满足扣分）/ bonus（满足加分）/ none（无评分后果）；
+4. clause_no：条款编号（如 "★1)" "（十四）" "2.1"，窗口中有则逐字抄录，无则空串）；
+5. full_text：本条原文已由系统确定性完整保留，此处请直接填 ""（空串），严禁重抄全文以防超时；
+6. reason：30 字以内判定理由。
+
+只输出 JSON，不要任何其他文字。"""
+
+
+def _collect_consequence_sentences(*texts: str, exclude_regions: tuple[str, ...] = ()) -> list[str]:
+    """收集含关键否定/废标后果词的独立句子（去重且避开已覆盖首尾区域）。"""
+    seen: set[str] = set()
+    hits: list[str] = []
+    for txt in texts:
+        if not txt:
+            continue
+        for m in _CONSEQUENCE_SENT_RE.finditer(txt):
+            sent = m.group(0).strip()
+            if len(sent) < 4 or sent in seen:
+                continue
+            if any(sent in reg for reg in exclude_regions if reg):
+                continue
+            seen.add(sent)
+            hits.append(sent)
+    return hits
+
+
+def _build_f1_judgment_window(
+    window: str,
+    candidate_text: str,
+    *,
+    max_chars: int = _F1_JUDGMENT_WINDOW_MAX,
+) -> str:
+    """E49 A2：构造 <=2000 字的 F1 语义判定窗口（头部 ~600 + 全部关键后果句 + 尾部 ~400）。"""
+    win_str = window or ''
+    cand_stripped = (candidate_text or '').strip()
+    if len(win_str) <= max_chars and len(cand_stripped) < _F1_LONG_CANDIDATE_CHARS:
+        return win_str
+
+    if len(cand_stripped) >= _F1_LONG_CANDIDATE_CHARS and len(cand_stripped) <= max_chars:
+        extra_sents = _collect_consequence_sentences(win_str, exclude_regions=(cand_stripped,))
+        if not extra_sents:
+            return cand_stripped
+        sep = '\n…[关键后果句摘录]…\n'
+        rem = max_chars - len(cand_stripped) - len(sep)
+        if rem > 20:
+            joined = '\n'.join(extra_sents)[:rem].strip()
+            if joined:
+                return f"{cand_stripped}{sep}{joined}"[:max_chars]
+        return cand_stripped[:max_chars]
+
+    base = cand_stripped if len(cand_stripped) >= _F1_LONG_CANDIDATE_CHARS else (win_str.strip() or cand_stripped)
+    if len(base) <= max_chars:
+        return base
+
+    head_cap = 600 if max_chars >= 1200 else max(1, int(max_chars * 0.4))
+    tail_cap = 400 if max_chars >= 1200 else max(0, int(max_chars * 0.25))
+    head = base[:head_cap]
+    tail = base[-tail_cap:] if (tail_cap > 0 and len(base) > head_cap + tail_cap) else ''
+
+    conseq_sents = _collect_consequence_sentences(cand_stripped, win_str, exclude_regions=(head, tail))
+    sep_mid = '\n…[关键后果句摘录]…\n'
+    sep_tail = '\n…[段尾]…\n'
+
+    budget = max_chars - len(head) - (len(sep_tail) + len(tail) if tail else 0)
+    mid_block = ''
+    if conseq_sents and budget > len(sep_mid) + 12:
+        avail = budget - len(sep_mid)
+        picked: list[str] = []
+        used = 0
+        for s in conseq_sents:
+            add_len = len(s) + (1 if picked else 0)
+            if used + add_len <= avail:
+                picked.append(s)
+                used += add_len
+            elif not picked:
+                picked.append(s[:avail])
+                break
+            else:
+                break
+        if picked:
+            mid_block = f"{sep_mid}{chr(10).join(picked)}"
+
+    assembled = head + mid_block + (f"{sep_tail}{tail}" if tail else '')
+    return assembled[:max_chars]
+
+
+def _call_f1_chat(client, messages: list):
+    """E49 A3：F1 条款批处理调用可配短超时（默认 45s）+ 超时快速失败（兼容简化 Mock）。"""
+    extra_kw: dict[str, object] = {}
+    try:
+        params = inspect.signature(client.chat).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if has_var_kw or 'timeout' in params:
+            extra_kw['timeout'] = _resolve_f1_call_timeout()
+        if has_var_kw or 'retry_on_timeout' in params:
+            extra_kw['retry_on_timeout'] = False
+    except (TypeError, ValueError):
+        pass
+    return client.chat(messages, model_tier='flash', **extra_kw)
+
+
 def _expand_window(text: str, start: int, end: int) -> str:
     """按记录偏移截取 LLM 窗口：向前吸附条款编号区，向后吸附续行区。"""
     lo = max(0, start - _WINDOW_BEFORE)
@@ -96,37 +231,54 @@ def _expand_window(text: str, start: int, end: int) -> str:
 
 
 def structure_candidate(window: str, candidate: dict, client) -> dict:
-    """单个候选段结构化：LLM 判定 + quote 溯源校验。
+    """单个候选段结构化：LLM 判定 + quote 溯源校验（E49：长候选免逐字默写 + >3000 人工提示）。
 
     Returns:
         原 candidate 的浅拷贝，追加字段：
         - structured: LLM 判定结果 dict（is_requirement/clause_type/clause_no/
           full_text/reason；解析失败时为 None）
         - quote_verified: bool，full_text 是否通过溯源校验
-        - full_text: 采信的完整条款文本——溯源通过取 LLM 摘录，否则回退候选原文
+        - full_text: 采信的完整条款文本——长候选直接保留确定性原文，短候选取 LLM 溯源摘录
     """
     out = dict(candidate)
-    prompt = _STRUCTURE_PROMPT.format(window=window, candidate=candidate['text'])
-    resp = client.chat(
-        [{'role': 'user', 'content': prompt}],
-        model_tier='flash',
-    )
+    cand_text = str(candidate.get('text') or '')
+    is_long = len(cand_text.strip()) >= _F1_LONG_CANDIDATE_CHARS
+    eff_window = _build_f1_judgment_window(window, cand_text, max_chars=_F1_JUDGMENT_WINDOW_MAX)
+
+    if is_long:
+        cand_brief = cand_text[:300] + ('…' if len(cand_text) > 300 else '')
+        prompt = _STRUCTURE_LONG_PROMPT.format(window=eff_window, candidate=cand_brief)
+    else:
+        prompt = _STRUCTURE_PROMPT.format(window=eff_window, candidate=cand_text)
+
+    resp = _call_f1_chat(client, [{'role': 'user', 'content': prompt}])
     parsed = _parse_llm_json(getattr(resp, 'content', '') or '')
     out['structured'] = parsed
 
-    full_text = ''
-    if parsed and isinstance(parsed.get('full_text'), str):
-        full_text = parsed['full_text'].strip()
-
-    if parsed and full_text and verify_quote(full_text, window):
-        out['quote_verified'] = True
-        out['full_text'] = full_text
+    if is_long:
+        verified = bool(cand_text.strip() and verify_quote(cand_text, window))
+        out['quote_verified'] = verified
+        out['full_text'] = cand_text
+        if parsed is not None:
+            parsed['full_text'] = cand_text if verified else ''
     else:
-        # 溯源不过：不采信 LLM 摘录，回退候选原文（引用不到原文的一律不采信）
-        out['quote_verified'] = False
-        out['full_text'] = candidate['text']
-        if parsed and full_text:
-            parsed['full_text'] = ''
+        full_text = ''
+        if parsed and isinstance(parsed.get('full_text'), str):
+            full_text = parsed['full_text'].strip()
+
+        if parsed and full_text and verify_quote(full_text, window):
+            out['quote_verified'] = True
+            out['full_text'] = full_text
+        else:
+            # 溯源不过：不采信 LLM 摘录，回退候选原文（引用不到原文的一律不采信）
+            out['quote_verified'] = False
+            out['full_text'] = cand_text
+            if parsed and full_text:
+                parsed['full_text'] = ''
+
+    if len(str(out.get('full_text') or '')) > _F1_MANUAL_REVIEW_CHARS:
+        out['need_manual'] = True
+        out['manual_note'] = '疑似分段失败，请人工核对该大段'
     return out
 
 
@@ -200,7 +352,19 @@ def extract_tender_with_llm(
 
         def _eval_one(orig_idx: int, cand_item: dict) -> tuple[int, dict]:
             win = _expand_window(full_text, cand_item['start'], cand_item['end'])
-            return orig_idx, structure_candidate(win, cand_item, client)
+            try:
+                return orig_idx, structure_candidate(win, cand_item, client)
+            except Exception as exc:
+                # E49 A3：单条超时/异常精准降级保留原候选，绝不株连整批（BaseException 继续穿透以维持 E30 中断）
+                fb = dict(cand_item)
+                fb['structured'] = None
+                fb['quote_verified'] = False
+                fb['full_text'] = cand_item.get('text', '')
+                fb['llm_fallback_reason'] = type(exc).__name__
+                if len(str(fb['full_text'] or '')) > _F1_MANUAL_REVIEW_CHARS:
+                    fb['need_manual'] = True
+                    fb['manual_note'] = '疑似分段失败，请人工核对该大段'
+                return orig_idx, fb
 
         pool = ThreadPoolExecutor(max_workers=workers)
         try:

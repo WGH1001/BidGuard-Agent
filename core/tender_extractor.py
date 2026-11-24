@@ -500,6 +500,107 @@ def _trim_trailing_table_number(seg: str, start_in_seg: int, end_in_seg: int) ->
     return start_in_seg + len(sub)
 
 
+_PATTERN_C_SUBSEC_SPLIT_RE = re.compile(
+    r'\n[ \t]*(?:（[一二三四五六七八九十]+）[^\n]{1,40}|（\d{1,2}）[^\n]{1,40})'
+)
+
+
+def _split_oversized_pattern_c_span(
+    text: str,
+    abs_start: int,
+    abs_end: int,
+    base_label: str,
+    *,
+    soft_limit: int = 1800,
+    min_subsec_gap: int = 800,
+) -> list[tuple[int, int, str]]:
+    """E49 A1：对超长 Pattern C 候选按子节头（（一）/（1））及换行/句号收口切分，保持精确源文偏移。"""
+    if abs_end - abs_start <= soft_limit:
+        return [(abs_start, abs_end, base_label)]
+
+    block = text[abs_start:abs_end]
+    breaks = [0]
+    for m in _PATTERN_C_SUBSEC_SPLIT_RE.finditer(block):
+        pos = m.start() + 1
+        if pos - breaks[-1] >= min_subsec_gap:
+            breaks.append(pos)
+    breaks.append(len(block))
+
+    raw_spans: list[tuple[int, int]] = []
+    for a, b in zip(breaks[:-1], breaks[1:]):
+        sub = block[a:b]
+        ls = len(sub) - len(sub.lstrip())
+        rs = len(sub.rstrip())
+        if rs > ls:
+            raw_spans.append((abs_start + a + ls, abs_start + a + rs))
+
+    final_spans: list[tuple[int, int]] = []
+    for s0, e0 in raw_spans:
+        if e0 - s0 <= soft_limit:
+            final_spans.append((s0, e0))
+            continue
+        cur = s0
+        while cur < e0:
+            if e0 - cur <= soft_limit:
+                sub = text[cur:e0]
+                ls = len(sub) - len(sub.lstrip())
+                rs = len(sub.rstrip())
+                if rs > ls:
+                    final_spans.append((cur + ls, cur + rs))
+                break
+            cut = text.rfind('\n', cur + 600, cur + soft_limit)
+            if cut <= cur:
+                p_cut = text.rfind('。', cur + 600, cur + soft_limit)
+                cut = (p_cut + 1) if p_cut > cur else (cur + soft_limit)
+            sub = text[cur:cut]
+            ls = len(sub) - len(sub.lstrip())
+            rs = len(sub.rstrip())
+            if rs > ls:
+                final_spans.append((cur + ls, cur + rs))
+            cur = cut
+            while cur < e0 and text[cur] in ' \t\r\n':
+                cur += 1
+
+    if not final_spans:
+        return [(abs_start, abs_end, base_label)]
+
+    out: list[tuple[int, int, str]] = []
+    for idx, (s0, e0) in enumerate(final_spans):
+        first_line = text[s0:e0].splitlines()[0].strip() if text[s0:e0].splitlines() else ''
+        lbl = base_label if idx == 0 else f"采购需求-{first_line[:12] or (idx + 1)}"
+        out.append((s0, e0, lbl))
+    return out
+
+
+def _append_pattern_c_items(
+    items: list[dict],
+    text: str,
+    abs_start: int,
+    abs_end: int,
+    clause_label: str,
+) -> None:
+    """将单个 Pattern C 片段按 E49 A1 超长收口规则拆分并追加到结果列表。"""
+    for s0, e0, lbl in _split_oversized_pattern_c_span(text, abs_start, abs_end, clause_label):
+        chunk_text = text[s0:e0]
+        if not chunk_text.strip():
+            continue
+        item: dict[str, Any] = {
+            'pattern': 'C',
+            'mark': '',
+            'kind': 'requirement',
+            'clause_role': 'technical_or_commercial',
+            'clause_no': lbl,
+            'text': chunk_text,
+            'start': s0,
+            'end': e0,
+            'promise_doc': '',
+        }
+        if len(chunk_text) > 3000:
+            item['need_manual'] = True
+            item['manual_note'] = '疑似分段失败，请人工核对该大段'
+        items.append(item)
+
+
 def extract_chapter4_procurement_requirements(text: str) -> list[dict]:
     """当招标文件无 ★/▲ 标记时，从第四章/采购需求章节确定性提取核心技术与商务条款。"""
     if not text:
@@ -540,17 +641,7 @@ def extract_chapter4_procurement_requirements(text: str) -> list[dict]:
         clause_label = f"采购需求-{title_line[:12]}"
         abs_start = ch_start + b_start + raw_block.find(clean_block)
         abs_end = abs_start + len(clean_block)
-        items.append({
-            'pattern': 'C',
-            'mark': '',
-            'kind': 'requirement',
-            'clause_role': 'technical_or_commercial',
-            'clause_no': clause_label,
-            'text': text[abs_start:abs_end],
-            'start': abs_start,
-            'end': abs_end,
-            'promise_doc': '',
-        })
+        _append_pattern_c_items(items, text, abs_start, abs_end, clause_label)
 
     # 1b. 若无项目符号但技术需求节使用（1）/(1)/1. 编号条款，兜底拆出各技术子项
     if not items:
@@ -570,17 +661,7 @@ def extract_chapter4_procurement_requirements(text: str) -> list[dict]:
             sub_no = sm.group(1).strip()
             abs_start = ch_start + s_start
             abs_end = abs_start + len(block)
-            items.append({
-                'pattern': 'C',
-                'mark': '',
-                'kind': 'requirement',
-                'clause_role': 'technical_or_commercial',
-                'clause_no': f"采购需求-{sub_no}",
-                'text': text[abs_start:abs_end],
-                'start': abs_start,
-                'end': abs_end,
-                'promise_doc': '',
-            })
+            _append_pattern_c_items(items, text, abs_start, abs_end, f"采购需求-{sub_no}")
 
     # 2. 提取关键商务小节（交付/实施、售后服务、验收标准、质保期要求）
     comm_re = re.compile(
@@ -600,17 +681,7 @@ def extract_chapter4_procurement_requirements(text: str) -> list[dict]:
         c_no = no_match.group(1) if no_match else '第四章'
         abs_start = ch_start + c_start
         abs_end = abs_start + len(block)
-        items.append({
-            'pattern': 'C',
-            'mark': '',
-            'kind': 'requirement',
-            'clause_role': 'technical_or_commercial',
-            'clause_no': c_no,
-            'text': text[abs_start:abs_end],
-            'start': abs_start,
-            'end': abs_end,
-            'promise_doc': '',
-        })
+        _append_pattern_c_items(items, text, abs_start, abs_end, c_no)
 
     return items
 
@@ -1996,3 +2067,164 @@ def extract_blind_bid_requirements(
         'no_images_strict': bool(no_images_strict),
         'image_ban_scope': image_ban_scope,
     }
+
+
+# ── E49 C1：招投标文书角色 0-Token 快速判定与双书传反检测 ──────────────────────
+
+_COVER_TENDER_ROLE_RE = re.compile(
+    r'(?m)^\s*(?:第[一二三]册[^\n]{0,12})?(?:政府采购|公开(?:招标)?|电子)?\s*'
+    r'(?:招\s*标\s*文\s*件|采\s*购\s*文\s*件|竞争性(?:磋\s*商|谈\s*判)\s*文\s*件|磋\s*商\s*文\s*件|询\s*价\s*文\s*件)'
+    r'\s*(?:[（(][^）)\n]{1,24}[）)])?\s*$'
+)
+_COVER_BID_ROLE_RE = re.compile(
+    r'(?m)^\s*(?:正\s*本|副\s*本|政府采购|公开招标|电子)?\s*'
+    r'(?:投\s*标\s*文\s*件|响\s*应\s*文\s*件)'
+    r'(?:\s*[（(][^）)\n]{1,24}[）)])?\s*$'
+)
+# 仅匹配招标文件正文常见的「第X章 投标文件格式 / 响应文件格式」，不匹配「第八章 格式附件」以免误杀投标书目录
+_TENDER_TEMPLATE_CHAPTER_RE = re.compile(
+    r'第[四五六七八]章\s*(?:投\s*标\s*文\s*件\s*格\s*式|响\s*应\s*文\s*件\s*格\s*式)'
+)
+
+_TENDER_ROLE_RULES: tuple[tuple[re.Pattern[str], int, str], ...] = (
+    (re.compile(r'(?:公开)?招标公告|竞争性磋商公告|竞争性谈判公告|投标邀请(?:书)?'), 3, '招标公告/投标邀请'),
+    (re.compile(r'投标人须知前附表|供应商须知前附表'), 3, '投标人须知前附表'),
+    (re.compile(r'评标办法|评标标准|评审标准|综合评分法|评分细则'), 2, '评标办法/评分标准'),
+    (re.compile(r'潜在投标人|获取招标文件|获取采购文件|招标文件售价'), 2, '潜在投标人/获取招标文件'),
+    (re.compile(r'采购项目需要落实的政府采购政策'), 2, '政府采购政策章节'),
+    (re.compile(r'第[四五六七八]章\s*(?:投\s*标\s*文\s*件\s*格\s*式|响\s*应\s*文\s*件\s*格\s*式)'), 3, '招标书投标文件格式章'),
+    (re.compile(r'评标委员会(?:成员|组成|按照|根据|有权|应当)'), 2, '评标委员会规程'),
+    (re.compile(r'投标人应当按照招标文件|未实质性响应招标文件'), 2, '招标合规指令'),
+)
+
+_BID_ROLE_RULES: tuple[tuple[re.Pattern[str], int, str], ...] = (
+    (
+        re.compile(
+            r'投\s*标\s*人(?:名称)?\s*[（(]?(?:盖章|公章|电子签章)?[）)]?\s*[：:]\s*'
+            r'[\u4e00-\u9fa5A-Za-z（）()]{4,40}(?:公司|研究院|中心|集团|事务所|学院|大学)'
+        ),
+        4,
+        '实填投标人名称',
+    ),
+    (
+        re.compile(
+            r'(?:法定代表人|被授权(?:代理)?人|委托代理人)\s*[：:]\s*[\u4e00-\u9fa5]{2,5}'
+            r'(?:\s*[（(](?:签字|盖章|签字或盖章)[）)])?'
+        ),
+        2,
+        '实填法人/授权人姓名',
+    ),
+    (
+        re.compile(
+            r'(?:我公司|本公司|我方|我单位)\s*'
+            r'(?:郑重声明|完全响应|完全满足|承诺|严格按照|愿以|拟派|已仔细阅读)'
+        ),
+        3,
+        '第一人称应答承诺',
+    ),
+    (
+        re.compile(r'(?:技术|商务|实质性|采购需求)(?:规格)?偏离表[\s\S]{0,600}?(?:无偏离|正偏离|完全满足|完全响应)'),
+        3,
+        '实填偏离表响应',
+    ),
+    (
+        re.compile(r'开标一览表[\s\S]{0,400}?(?:人民币|￥|¥|\d[\d,]{2,}(?:\.\d+)?\s*(?:万元|元))'),
+        3,
+        '实填开标一览表报价',
+    ),
+    (
+        re.compile(r'从业人员\s*\d+\s*人|营业收入为\s*[\d,.]+\s*万元|资产总额为\s*[\d,.]+\s*万元'),
+        3,
+        '实填中小企业声明函数据',
+    ),
+    (
+        re.compile(r'投\s*标\s*函[\s\S]{0,300}?致\s*[：:]\s*[\u4e00-\u9fa5（）()]{3,35}'),
+        3,
+        '实填投标函抬头',
+    ),
+    (
+        re.compile(
+            r'投标总(?:报)?价\s*[：:]\s*(?:人民币|￥|¥|大写|小写)?\s*'
+            r'(?:[壹贰叁肆伍陆柒捌玖拾佰仟万亿]{2,}|\d[\d,]{2,})'
+        ),
+        2,
+        '实填投标总报价',
+    ),
+)
+
+
+def detect_tender_bid_role(text: str) -> dict[str, Any]:
+    """E49 C1：0-Token 快速判定单份文档真实角色（'tender' / 'bid' / 'unknown'）。
+
+    仅读取前 25,000 字，刻意避开文档尾部以免吃到招标书后附空白「投标文件格式」范本。
+    """
+    raw = text or ''
+    head_cover = raw[:2500]
+    head = raw[:25000]
+
+    t_score = 0
+    b_score = 0
+    t_ev: list[str] = []
+    b_ev: list[str] = []
+
+    if _COVER_TENDER_ROLE_RE.search(head_cover):
+        t_score += 5
+        t_ev.append('封面:招标/采购文件')
+    if _COVER_BID_ROLE_RE.search(head_cover):
+        b_score += 5
+        b_ev.append('封面:投标/响应文件')
+
+    for pat, weight, label in _TENDER_ROLE_RULES:
+        if pat.search(head):
+            t_score += weight
+            t_ev.append(label)
+
+    # 若前文存在招标书「第X章 投标文件格式」，截去其后空白范本段以免招标书误加投标分
+    m_tmpl = _TENDER_TEMPLATE_CHAPTER_RE.search(head)
+    head_for_bid = head[:m_tmpl.start()] if (m_tmpl and m_tmpl.start() > 1500) else head
+
+    for pat, weight, label in _BID_ROLE_RULES:
+        if pat.search(head_for_bid):
+            b_score += weight
+            b_ev.append(label)
+
+    if t_score >= b_score + 4:
+        role = 'tender'
+    elif b_score >= t_score + 4:
+        role = 'bid'
+    else:
+        role = 'unknown'
+
+    return {
+        'role': role,
+        'tender_score': t_score,
+        'bid_score': b_score,
+        'tender_evidence': t_ev,
+        'bid_evidence': b_ev,
+    }
+
+
+def check_tender_bid_role_swap(
+    tender_text: str,
+    bid_text: str,
+    *,
+    margin: int = 4,
+) -> dict[str, Any]:
+    """E49 C1：双向校核上传槽位与真实文书角色；仅当双侧强倒挂时判定传反（is_reversed=True）。"""
+    t_res = detect_tender_bid_role(tender_text)
+    b_res = detect_tender_bid_role(bid_text)
+
+    left_looks_bid = t_res['bid_score'] >= t_res['tender_score'] + margin
+    right_looks_tender = b_res['tender_score'] >= b_res['bid_score'] + margin
+    is_reversed = bool(left_looks_bid and right_looks_tender)
+
+    return {
+        'is_reversed': is_reversed,
+        'tender_slot': t_res,
+        'bid_slot': b_res,
+        'tender_detected_role': t_res['role'],
+        'bid_detected_role': b_res['role'],
+        'tender_evidence': t_res['bid_evidence'] if is_reversed else t_res['tender_evidence'],
+        'bid_evidence': b_res['tender_evidence'] if is_reversed else b_res['bid_evidence'],
+    }
+
