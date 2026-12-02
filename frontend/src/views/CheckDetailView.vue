@@ -1170,6 +1170,13 @@ onBeforeUnmount(() => {
               {{ currentTask.status === 'delivered' ? '重新执行体检' : '启动防废标核验' }}
             </el-button>
             <el-button
+              type="primary"
+              plain
+              @click="router.push({ path: '/qa', query: { task_id: String(currentTask.id) } })"
+            >
+              针对此标书专家追问
+            </el-button>
+            <el-button
               class="cwt-sec-btn"
               @click="priceModalVisible = true"
             >

@@ -123,7 +123,8 @@ function savePinnedIdsToStorage(username: string, ids: number[]): void {
 
 <script setup lang="ts">
 import type { ReasoningEffortLevel } from '@/api/types'
-import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref as localRef } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref as localRef, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { checksApi, qaApi } from '@/api'
@@ -143,9 +144,12 @@ interface ProjectTreeGroup {
   hasRunningStream: boolean
 }
 
+const route = useRoute()
+const router = useRouter()
 const appStore = useAppStore()
 const authStore = useAuthStore()
 const loadingInit = localRef(false)
+let routeTaskApplying = false
 const creatingForTaskId = localRef<number | null>(null)
 const editingSessionId = localRef<number | null>(null)
 const editingTitleDraft = localRef('')
@@ -223,6 +227,13 @@ const activeSession = computed<QaSessionOut | null>(
 const selectedTask = computed<BidTaskOut | null>(
   () => tasks.value.find((t) => t.id === selectedTaskId.value) || null,
 )
+
+const routeTaskId = computed<number | null>(() => {
+  const raw = route.query.taskId ?? route.query.task_id
+  const value = Array.isArray(raw) ? raw[0] : raw
+  const id = Number(value)
+  return Number.isInteger(id) && id > 0 ? id : null
+})
 
 const activeRunningCount = computed<number>(
   () => Object.values(runtimes.value).filter((rt) => rt.asking).length,
@@ -469,6 +480,45 @@ async function loadTasksAndSessions(force = false): Promise<void> {
     loadingInit.value = false
   }
 }
+
+async function applyRouteTaskSelection(): Promise<void> {
+  const taskId = routeTaskId.value
+  if (!taskId || !initializedOnce || routeTaskApplying) return
+  routeTaskApplying = true
+  void router.replace({ path: '/qa' })
+  try {
+    let task = tasks.value.find((t) => t.id === taskId)
+    if (!task) {
+      try {
+        const detail = await checksApi.detail(taskId)
+        task = detail.task
+        tasks.value = [task, ...tasks.value]
+      } catch {
+        ElMessage.warning('未找到对应的体检任务，可能已删除或不在当前部门范围')
+        return
+      }
+    }
+    selectedTaskId.value = taskId
+    appStore.setActiveTaskId(taskId)
+    expandedTaskIds.value = { ...expandedTaskIds.value, [taskId]: true }
+    const taskSessions = sortSessionsByRecency(
+      sessions.value.filter((s) => s.task_id === taskId),
+    )
+    if (taskSessions.length > 0) {
+      await selectSession(taskSessions[0])
+    } else {
+      await handleCreateSessionForTask(taskId)
+    }
+  } catch {
+    ElMessage.error('打开该标书的专家追问失败，请稍后重试')
+  } finally {
+    routeTaskApplying = false
+  }
+}
+
+watch(routeTaskId, (taskId) => {
+  if (taskId) void applyRouteTaskSelection()
+})
 
 async function refreshAllSessionsMeta(): Promise<void> {
   const list = await qaApi.listSessions()
@@ -1071,7 +1121,10 @@ onMounted(() => {
   clockTimer = setInterval(() => {
     nowTick.value = Date.now()
   }, 30_000)
-  void loadTasksAndSessions(false)
+  void loadTasksAndSessions(false).then(
+    () => void applyRouteTaskSelection(),
+    () => undefined,
+  )
 })
 
 onActivated(() => {
