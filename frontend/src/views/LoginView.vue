@@ -170,7 +170,12 @@ async function handleLogin(): Promise<void> {
               v-for="item in DEMO_PRESETS"
               :key="item.username"
               class="dp-item"
+              role="button"
+              tabindex="0"
+              :aria-label="`一键填入演示账号 ${item.roleLabel}（${item.username}）`"
               @click="fillDemoAccount(item)"
+              @keydown.enter.prevent="fillDemoAccount(item)"
+              @keydown.space.prevent="fillDemoAccount(item)"
             >
               <div class="dp-row1">
                 <span class="dp-role">{{ item.roleLabel }}</span>
