@@ -20,6 +20,9 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
+import shutil
+import struct
 from typing import Any, Optional, Sequence
 
 from core.hybrid_retriever import _tokenize_for_bm25, expand_query_synonyms
@@ -28,6 +31,14 @@ from core.quote_verifier import normalize_zh
 DEFAULT_INDICATOR_LIBRARY_DIR = (
     Path(__file__).resolve().parents[1] / 'data' / 'rules' / 'indicator_library'
 )
+DEFAULT_INDICATOR_MEDIA_DIR = (
+    Path(__file__).resolve().parents[1] / 'data' / 'indicator_media'
+)
+ALLOWED_INDICATOR_MEDIA_EXTS = frozenset({'png', 'jpg', 'webp', 'bmp'})
+MAX_INDICATOR_MEDIA_BYTES = 20 * 1024 * 1024
+MAX_INDICATOR_MEDIA_PER_ENTRY = 10
+_ASSET_ID_RE = re.compile(r'^img_[0-9a-f]{8,24}$')
+_INDICATOR_ID_SAFE_RE = re.compile(r'^[A-Za-z0-9_.\-]{1,64}$')
 
 VALID_ENTRY_LINES = ('common', 'security', 'maas')
 VALID_SKILL_BIZ_LINES = ('general', 'security', 'maas')
@@ -210,6 +221,7 @@ def _normalize_entry(raw: Any, *, fallback_line: str) -> Optional[dict[str, Any]
         'param_slots': slots,
         'keywords': keywords,
         'source_ref': sanitize_indicator_text(str(raw.get('source_ref') or '').strip()),
+        'media_assets': list(raw.get('media_assets') or []),
     }
 
 
@@ -279,12 +291,410 @@ def load_indicator_library(
     return entries
 
 
+def _validate_tenant_id(tenant_id: Any) -> int:
+    try:
+        tid = int(tenant_id)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"非法的租户标识 tenant_id={tenant_id!r}") from exc
+    if tid < 1:
+        raise ValueError(f"非法的租户标识 tenant_id={tenant_id!r}")
+    return tid
+
+
+def _validate_indicator_id(indicator_id: Any) -> str:
+    clean_id = str(indicator_id or '').strip()
+    if not clean_id or '..' in clean_id or not _INDICATOR_ID_SAFE_RE.fullmatch(clean_id):
+        raise ValueError(f"非法的指标标识 indicator_id={indicator_id!r}")
+    return clean_id
+
+
+def _normalize_indicator_media_ext(filename: str, raw_bytes: bytes) -> str:
+    ext = Path(filename or '').suffix.lstrip('.').lower()
+    if ext == 'jpeg':
+        ext = 'jpg'
+    if ext not in ALLOWED_INDICATOR_MEDIA_EXTS:
+        raise ValueError(f"不支持的配图格式 .{ext or '未知'}，仅支持 png / jpg / webp / bmp")
+    if ext == 'png' and not raw_bytes.startswith(b'\x89PNG\r\n\x1a\n'):
+        raise ValueError('上传的 PNG 文件头魔数校验失败')
+    if ext == 'jpg' and not raw_bytes.startswith(b'\xff\xd8\xff'):
+        raise ValueError('上传的 JPG 文件头魔数校验失败')
+    if ext == 'webp' and not (len(raw_bytes) >= 12 and raw_bytes[:4] == b'RIFF' and raw_bytes[8:12] == b'WEBP'):
+        raise ValueError('上传的 WEBP 文件头魔数校验失败')
+    if ext == 'bmp' and not raw_bytes.startswith(b'BM'):
+        raise ValueError('上传的 BMP 文件头魔数校验失败')
+    return ext
+
+
+def _probe_raster_dimensions(raw_bytes: bytes, ext: str) -> tuple[Optional[int], Optional[int]]:
+    try:
+        if ext == 'png' and len(raw_bytes) >= 24:
+            w, h = struct.unpack('>II', raw_bytes[16:24])
+            return int(w), int(h)
+        if ext == 'bmp' and len(raw_bytes) >= 26:
+            w, h = struct.unpack('<ii', raw_bytes[18:26])
+            return abs(int(w)), abs(int(h))
+        if ext == 'jpg' and raw_bytes.startswith(b'\xff\xd8'):
+            idx = 2
+            n = len(raw_bytes)
+            while idx + 4 < n:
+                if raw_bytes[idx] != 0xFF:
+                    idx += 1
+                    continue
+                while idx < n and raw_bytes[idx] == 0xFF:
+                    idx += 1
+                if idx >= n:
+                    break
+                marker = raw_bytes[idx]
+                idx += 1
+                if marker in (0xD8, 0xD9) or (0xD0 <= marker <= 0xD7):
+                    continue
+                if idx + 2 > n:
+                    break
+                seg_len = struct.unpack('>H', raw_bytes[idx:idx + 2])[0]
+                if seg_len < 2 or idx + seg_len > n:
+                    break
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    if idx + 7 <= n:
+                        h, w = struct.unpack('>HH', raw_bytes[idx + 3:idx + 7])
+                        return int(w), int(h)
+                    break
+                idx += seg_len
+    except Exception:
+        pass
+    return None, None
+
+
+def _normalize_feature_tags(raw_tags: Optional[Sequence[str] | str]) -> list[str]:
+    if raw_tags is None:
+        return []
+    tokens: list[str] = []
+    if isinstance(raw_tags, str):
+        tokens = re.split(r'[\n,，、;；]+', raw_tags)
+    else:
+        for item in raw_tags:
+            if item is not None:
+                tokens.extend(re.split(r'[\n,，、;；]+', str(item)))
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        t = re.sub(r'\s+', ' ', (tok or '').strip())[:32]
+        if not t:
+            continue
+        if _contains_raw_bid_money(t):
+            raise ValueError('功能匹配标签严禁包含具体人民币报价数字')
+        low = t.lower()
+        if low not in seen:
+            seen.add(low)
+            cleaned.append(t)
+        if len(cleaned) >= 8:
+            break
+    return cleaned
+
+
+def _tenant_media_manifest_path(tenant_id: int, media_root: Path) -> Path:
+    base = media_root.resolve()
+    p = (base / str(tenant_id) / 'manifest.json').resolve()
+    if not p.is_relative_to(base):
+        raise ValueError('非法租户媒体目录路径')
+    return p
+
+
+def _read_tenant_media_manifest(tenant_id: int, media_root: Path) -> dict[str, Any]:
+    mf = _tenant_media_manifest_path(tenant_id, media_root)
+    if not mf.is_file():
+        return {'schema_version': '1.0', 'tenant_id': tenant_id, 'assets': []}
+    try:
+        obj = json.loads(mf.read_text(encoding='utf-8'))
+        if isinstance(obj, dict) and isinstance(obj.get('assets'), list):
+            return obj
+    except Exception:
+        pass
+    return {'schema_version': '1.0', 'tenant_id': tenant_id, 'assets': []}
+
+
+def _public_media_asset_view(raw_asset: dict[str, Any]) -> dict[str, Any]:
+    ln = str(raw_asset.get('line') or 'common')
+    iid = str(raw_asset.get('indicator_id') or '')
+    aid = str(raw_asset.get('asset_id') or '')
+    return {
+        'asset_id': aid,
+        'line': ln,
+        'indicator_id': iid,
+        'caption': str(raw_asset.get('caption') or ''),
+        'feature_tags': list(raw_asset.get('feature_tags') or []),
+        'filename': str(raw_asset.get('filename') or ''),
+        'ext': str(raw_asset.get('ext') or 'png'),
+        'size_bytes': int(raw_asset.get('size_bytes') or 0),
+        'width': raw_asset.get('width'),
+        'height': raw_asset.get('height'),
+        'created_at': str(raw_asset.get('created_at') or ''),
+        'media_url': f"/api/composer/indicators/media/{ln}/{iid}/{aid}",
+    }
+
+
+def list_indicator_media_for_tenant(
+    tenant_id: int,
+    *,
+    line: Optional[str] = None,
+    indicator_id: Optional[str] = None,
+    media_dir: Optional[str | Path] = None,
+) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    """按租户读取指标配图元信息字典 `(line, indicator_id) -> [public_asset, ...]`（严禁透出宿主绝对路径）。"""
+    tid = _validate_tenant_id(tenant_id)
+    m_root = Path(media_dir) if media_dir else DEFAULT_INDICATOR_MEDIA_DIR
+    manifest = _read_tenant_media_manifest(tid, m_root)
+    filter_line = validate_indicator_line_key(line) if line else None
+    filter_ind = _validate_indicator_id(indicator_id) if indicator_id else None
+
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for item in manifest.get('assets') or []:
+        if not isinstance(item, dict):
+            continue
+        ln = str(item.get('line') or '').strip()
+        iid = str(item.get('indicator_id') or '').strip()
+        aid = str(item.get('asset_id') or '').strip()
+        if not ln or not iid or not _ASSET_ID_RE.fullmatch(aid):
+            continue
+        if filter_line and ln != filter_line:
+            continue
+        if filter_ind and iid != filter_ind:
+            continue
+        grouped.setdefault((ln, iid), []).append(_public_media_asset_view(item))
+    return grouped
+
+
+def attach_indicator_media(
+    tenant_id: int,
+    line: str,
+    indicator_id: str,
+    filename: str,
+    raw_bytes: bytes,
+    *,
+    caption: str = '',
+    feature_tags: Optional[Sequence[str] | str] = None,
+    library_dir: Optional[str | Path] = None,
+    media_dir: Optional[str | Path] = None,
+) -> dict[str, Any]:
+    """E52：为指定租户上传绑定指标功能截图（受控租户目录 + 魔数检验 + _BID_MONEY_RE 防造假硬锁）。"""
+    tid = _validate_tenant_id(tenant_id)
+    clean_line = validate_indicator_line_key(line)
+    clean_ind = _validate_indicator_id(indicator_id)
+    lib_dir = Path(library_dir) if library_dir else DEFAULT_INDICATOR_LIBRARY_DIR
+    payload = _load_single_line_payload(clean_line, lib_dir)
+    if not payload:
+        raise FileNotFoundError(f"未找到业务线指标库：{clean_line}")
+    if not any(e.get('indicator_id') == clean_ind for e in (payload.get('entries') or [])):
+        raise KeyError(f"未在业务线 {clean_line} 中找到指标 {clean_ind}")
+
+    if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) == 0:
+        raise ValueError('上传的截图文件内容为空')
+    raw_data = bytes(raw_bytes)
+    if len(raw_data) > MAX_INDICATOR_MEDIA_BYTES:
+        raise ValueError('单张截图文件大小不能超过 20MB')
+
+    clean_caption = re.sub(r'[\r\n\t]+', ' ', str(caption or '')).strip()[:120]
+    if _contains_raw_bid_money(clean_caption):
+        raise ValueError('截图说明（caption）严禁包含具体人民币报价数字')
+    clean_tags = _normalize_feature_tags(feature_tags)
+
+    safe_fname = Path(filename or 'screenshot.png').name[:120] or 'screenshot.png'
+    img_ext = _normalize_indicator_media_ext(safe_fname, raw_data)
+    w, h = _probe_raster_dimensions(raw_data, img_ext)
+
+    m_root = (Path(media_dir) if media_dir else DEFAULT_INDICATOR_MEDIA_DIR).resolve()
+    manifest = _read_tenant_media_manifest(tid, m_root)
+    assets: list[dict[str, Any]] = list(manifest.get('assets') or [])
+    cur_count = sum(1 for a in assets if a.get('line') == clean_line and a.get('indicator_id') == clean_ind)
+    if cur_count >= MAX_INDICATOR_MEDIA_PER_ENTRY:
+        raise ValueError(f"单条指标最多绑定 {MAX_INDICATOR_MEDIA_PER_ENTRY} 张系统截图")
+
+    asset_id = f"img_{secrets.token_hex(6)}"
+    entry_dir = (m_root / str(tid) / clean_line / clean_ind).resolve()
+    tenant_root = (m_root / str(tid)).resolve()
+    if not entry_dir.is_relative_to(tenant_root):
+        raise ValueError('非法的指标截图存储路径')
+    entry_dir.mkdir(parents=True, exist_ok=True)
+    target_file = (entry_dir / f"{asset_id}.{img_ext}").resolve()
+    if not target_file.is_relative_to(entry_dir):
+        raise ValueError('非法的截图文件路径')
+    target_file.write_bytes(raw_data)
+
+    now_iso = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+    record = {
+        'asset_id': asset_id,
+        'line': clean_line,
+        'indicator_id': clean_ind,
+        'caption': clean_caption,
+        'feature_tags': clean_tags,
+        'filename': safe_fname,
+        'ext': img_ext,
+        'size_bytes': len(raw_data),
+        'width': w,
+        'height': h,
+        'rel_path': target_file.relative_to(m_root).as_posix(),
+        'created_at': now_iso,
+    }
+    assets.append(record)
+    manifest['tenant_id'] = tid
+    manifest['assets'] = assets
+    _atomic_write_json(_tenant_media_manifest_path(tid, m_root), manifest)
+    return _public_media_asset_view(record)
+
+
+def resolve_indicator_media_file(
+    tenant_id: int,
+    line: str,
+    indicator_id: str,
+    asset_id: str,
+    *,
+    media_dir: Optional[str | Path] = None,
+) -> Path:
+    """严格校验租户归属、合法标识与路径穿越，返回可读取的指标截图物理路径。"""
+    tid = _validate_tenant_id(tenant_id)
+    clean_line = validate_indicator_line_key(line)
+    clean_ind = _validate_indicator_id(indicator_id)
+    clean_aid = str(asset_id or '').strip()
+    if not _ASSET_ID_RE.fullmatch(clean_aid):
+        raise ValueError(f"非法的配图标识 asset_id={asset_id!r}")
+
+    m_root = (Path(media_dir) if media_dir else DEFAULT_INDICATOR_MEDIA_DIR).resolve()
+    manifest = _read_tenant_media_manifest(tid, m_root)
+    hit = next(
+        (
+            a for a in (manifest.get('assets') or [])
+            if isinstance(a, dict)
+            and a.get('line') == clean_line
+            and a.get('indicator_id') == clean_ind
+            and a.get('asset_id') == clean_aid
+        ),
+        None,
+    )
+    if not hit:
+        raise FileNotFoundError(f"未找到指标截图：{clean_line}/{clean_ind}/{clean_aid}")
+    ext = str(hit.get('ext') or '').lower()
+    if ext == 'jpeg':
+        ext = 'jpg'
+    if ext not in ALLOWED_INDICATOR_MEDIA_EXTS:
+        raise FileNotFoundError('不支持的图片扩展名')
+    tenant_root = (m_root / str(tid)).resolve()
+    cand = (tenant_root / clean_line / clean_ind / f"{clean_aid}.{ext}").resolve()
+    if not cand.is_relative_to(tenant_root) or not cand.is_file():
+        raise FileNotFoundError('指标截图磁盘文件不存在')
+    return cand
+
+
+def delete_indicator_media(
+    tenant_id: int,
+    line: str,
+    indicator_id: str,
+    asset_id: str,
+    *,
+    media_dir: Optional[str | Path] = None,
+) -> bool:
+    """删除当前租户下指定的单张指标截图并更新 manifest。"""
+    tid = _validate_tenant_id(tenant_id)
+    clean_line = validate_indicator_line_key(line)
+    clean_ind = _validate_indicator_id(indicator_id)
+    clean_aid = str(asset_id or '').strip()
+    if not _ASSET_ID_RE.fullmatch(clean_aid):
+        raise ValueError(f"非法的配图标识 asset_id={asset_id!r}")
+
+    m_root = (Path(media_dir) if media_dir else DEFAULT_INDICATOR_MEDIA_DIR).resolve()
+    manifest = _read_tenant_media_manifest(tid, m_root)
+    assets: list[dict[str, Any]] = list(manifest.get('assets') or [])
+    kept: list[dict[str, Any]] = []
+    removed: list[dict[str, Any]] = []
+    for a in assets:
+        if (
+            isinstance(a, dict)
+            and a.get('line') == clean_line
+            and a.get('indicator_id') == clean_ind
+            and a.get('asset_id') == clean_aid
+        ):
+            removed.append(a)
+        else:
+            kept.append(a)
+    if not removed:
+        raise FileNotFoundError(f"未找到待删除的指标截图：{clean_aid}")
+
+    tenant_root = (m_root / str(tid)).resolve()
+    for a in removed:
+        ext = str(a.get('ext') or 'png').lower()
+        fp = (tenant_root / clean_line / clean_ind / f"{clean_aid}.{ext}").resolve()
+        if fp.is_relative_to(tenant_root):
+            fp.unlink(missing_ok=True)
+    manifest['assets'] = kept
+    _atomic_write_json(_tenant_media_manifest_path(tid, m_root), manifest)
+    return True
+
+
+def purge_indicator_entry_media(
+    line: str,
+    indicator_id: str,
+    *,
+    tenant_id: Optional[int] = None,
+    media_dir: Optional[str | Path] = None,
+) -> int:
+    """清理指标关联的截图（tenant_id=None 时跨全部租户目录清理孤儿图片与 manifest 条目）。"""
+    clean_line = validate_indicator_line_key(line)
+    clean_ind = _validate_indicator_id(indicator_id)
+    m_root = (Path(media_dir) if media_dir else DEFAULT_INDICATOR_MEDIA_DIR).resolve()
+    if not m_root.is_dir():
+        return 0
+
+    if tenant_id is not None:
+        target_tids = [_validate_tenant_id(tenant_id)]
+    else:
+        target_tids = sorted(
+            int(p.name) for p in m_root.iterdir()
+            if p.is_dir() and p.name.isdigit() and int(p.name) >= 1
+        )
+
+    purged = 0
+    for tid in target_tids:
+        tenant_root = (m_root / str(tid)).resolve()
+        ind_dir = (tenant_root / clean_line / clean_ind).resolve()
+        if ind_dir.is_dir() and ind_dir.is_relative_to(tenant_root):
+            shutil.rmtree(ind_dir, ignore_errors=True)
+        manifest = _read_tenant_media_manifest(tid, m_root)
+        assets = list(manifest.get('assets') or [])
+        kept = [
+            a for a in assets
+            if not (isinstance(a, dict) and a.get('line') == clean_line and a.get('indicator_id') == clean_ind)
+        ]
+        removed_cnt = len(assets) - len(kept)
+        if removed_cnt > 0:
+            purged += removed_cnt
+            manifest['assets'] = kept
+            _atomic_write_json(_tenant_media_manifest_path(tid, m_root), manifest)
+    return purged
+
+
+def _overlay_media_on_entries(
+    entries: list[dict[str, Any]],
+    *,
+    tenant_id: Optional[int],
+    media_dir: Optional[str | Path],
+) -> list[dict[str, Any]]:
+    if tenant_id is None:
+        return [dict(e, media_assets=list(e.get('media_assets') or [])) for e in entries]
+    media_map = list_indicator_media_for_tenant(tenant_id, media_dir=media_dir)
+    out: list[dict[str, Any]] = []
+    for e in entries:
+        ne = dict(e)
+        ne['media_assets'] = list(media_map.get((str(e.get('line') or 'common'), str(e.get('indicator_id') or '')), []))
+        out.append(ne)
+    return out
+
+
 def get_biz_line_indicator_overview(
     biz_line: str = 'general',
     *,
     library_dir: Optional[str | Path] = None,
+    tenant_id: Optional[int] = None,
+    media_dir: Optional[str | Path] = None,
 ) -> dict[str, Any]:
-    """返回选定业务线的核心指标清单与典型评分标准参考（供前端预览卡片及接口直接透出）。"""
+    """返回选定业务线的核心指标清单与典型评分标准参考（传入 tenant_id 时叠加租户隔离配图）。"""
     norm_line = normalize_skill_biz_line(biz_line)
     lib_dir = Path(library_dir) if library_dir else DEFAULT_INDICATOR_LIBRARY_DIR
     target_lines = resolve_target_entry_lines(norm_line)
@@ -305,6 +715,7 @@ def get_biz_line_indicator_overview(
             scoring_summary.extend(payload.get('line_scoring_summary') or [])
         entries.extend(payload.get('entries') or [])
 
+    entries = _overlay_media_on_entries(entries, tenant_id=tenant_id, media_dir=media_dir)
     if review_statuses and all(s in ('approved', 'reviewed') for s in review_statuses):
         overall_review = 'approved' if 'approved' in review_statuses else 'reviewed'
     else:
@@ -361,8 +772,10 @@ def _format_line_record(payload: dict[str, Any]) -> dict[str, Any]:
 def list_indicator_lines(
     *,
     library_dir: Optional[str | Path] = None,
+    tenant_id: Optional[int] = None,
+    media_dir: Optional[str | Path] = None,
 ) -> list[dict[str, Any]]:
-    """E45 §2.1：列出全部可用指标库业务线（内置三线 + 同目录下合法自定义 `{line}_indicators.json`）。"""
+    """E45 + E52：列出全部可用指标库业务线（传入 tenant_id 时叠加该租户隔离配图）。"""
     lib_dir = Path(library_dir) if library_dir else DEFAULT_INDICATOR_LIBRARY_DIR
     discovered_keys: list[str] = list(VALID_ENTRY_LINES)
     if lib_dir.is_dir():
@@ -376,6 +789,13 @@ def list_indicator_lines(
         payload = _load_single_line_payload(lk, lib_dir)
         if not payload:
             continue
+        if tenant_id is not None:
+            payload = dict(payload)
+            payload['entries'] = _overlay_media_on_entries(
+                list(payload.get('entries') or []),
+                tenant_id=tenant_id,
+                media_dir=media_dir,
+            )
         lines_out.append(_format_line_record(payload))
     return lines_out
 
@@ -621,17 +1041,22 @@ def _format_entry_snippet(entry: dict[str, Any]) -> str:
 
 
 class IndicatorLibraryProvider:
-    """E41 0-Token 指标标准应答库检索适配器（实现 `KnowledgeSnippetProvider` 协议）。"""
+    """E41 + E52 0-Token 指标标准应答库检索适配器（实现 `KnowledgeSnippetProvider` 协议，支持租户截图叠加）。"""
 
     def __init__(
         self,
         biz_line: str = 'general',
         *,
         library_dir: Optional[str | Path] = None,
+        tenant_id: Optional[int] = None,
+        media_dir: Optional[str | Path] = None,
     ) -> None:
         self.biz_line = normalize_skill_biz_line(biz_line)
         self.target_lines = resolve_target_entry_lines(self.biz_line)
-        self._entries = load_indicator_library(self.biz_line, library_dir=library_dir)
+        self.tenant_id = _validate_tenant_id(tenant_id) if tenant_id is not None else None
+        self.media_dir = media_dir
+        raw_entries = load_indicator_library(self.biz_line, library_dir=library_dir)
+        self._entries = _overlay_media_on_entries(raw_entries, tenant_id=self.tenant_id, media_dir=media_dir)
         self._doc_tokens: list[list[str]] = [
             _tokenize_for_bm25(_build_entry_searchable_text(e), expand_syn=True)
             for e in self._entries
@@ -759,6 +1184,7 @@ class IndicatorLibraryProvider:
                 'indicator_name': entry['indicator_name'],
                 'scoring_ref': entry.get('scoring_ref') or {},
                 'param_slots': list(entry.get('param_slots') or []),
+                'media_assets': list(entry.get('media_assets') or []),
                 'notice': (
                     f"[公司标准指标应答参考｜{entry['indicator_name']}｜"
                     f"来源《{src_label}》｜仅供参考，须结合本项目实际参数人工核定]"

@@ -11,7 +11,9 @@ import type {
   BidTaskOut,
   BizLineIndicatorOverviewOut,
   BizLineType,
+  ChapterMediaCandidate,
   CleanBidExportOut,
+  ComposeBidRole,
   ComposeBlueprintData,
   ComposeBlueprintSection,
   ComposeDensityPreset,
@@ -23,6 +25,7 @@ import type {
   ComposeTableDensity,
   ComposerSkillOut,
   ComposerTemplateOut,
+  DraftMediaSelectionItem,
   SkillImportPreviewOut,
   SkillLayoutSpec,
 } from '@/api/types'
@@ -108,6 +111,7 @@ const targetSectionTopic = ref('')
 const targetSectionGuidance = ref('')
 const densityPreset = ref<ComposeDensityPreset>('standard')
 const tableDensity = ref<ComposeTableDensity>('rich')
+const bidRole = ref<ComposeBidRole>('backup')
 const showScoringFocusPanel = ref(false)
 const QUICK_SECTION_TOPICS = [
   '技术方案',
@@ -287,6 +291,110 @@ const activeBlueprint = computed<ComposeBlueprintData | null>(() => {
   if (!bp || !Array.isArray(bp.sections)) return null
   return bp
 })
+
+const draftHideMedia = computed<boolean>(() => {
+  const bp = activeBlueprint.value
+  if (!bp?.blind_bid_mode) return false
+  const rules = bp.blind_rules || []
+  return rules.length === 0 || rules.includes('hide_logo_media')
+})
+
+const chapterMediaThumbs = ref<Record<string, string>>({})
+const loadingChapterMediaKeys = new Set<string>()
+const mediaSelectionsDirty = ref(false)
+const savingMediaSelections = ref(false)
+
+function mediaThumbKey(mc: Pick<ChapterMediaCandidate, 'line' | 'indicator_id' | 'asset_id'>): string {
+  return `${mc.line}::${mc.indicator_id}::${mc.asset_id}`
+}
+
+function blockMediaCandidates(blk: Record<string, unknown>): ChapterMediaCandidate[] {
+  const raw = blk.media_candidates
+  if (!Array.isArray(raw)) return []
+  return raw.filter((item): item is ChapterMediaCandidate => Boolean(item && typeof item === 'object'))
+}
+
+const hasAnyMediaCandidates = computed<boolean>(() => {
+  const secs = activeBlueprint.value?.sections || []
+  return secs.some((sec) =>
+    (sec.content_blocks || []).some((blk) => blockMediaCandidates(blk).length > 0),
+  )
+})
+
+function toggleMediaCandidateSelection(mc: ChapterMediaCandidate, checked: boolean): void {
+  mc.selected = checked
+  mediaSelectionsDirty.value = true
+}
+
+async function preloadBlueprintMediaThumbs(bp: ComposeBlueprintData | null): Promise<void> {
+  if (!bp || !Array.isArray(bp.sections)) return
+  const queue: ChapterMediaCandidate[] = []
+  for (const sec of bp.sections) {
+    for (const blk of sec.content_blocks || []) {
+      for (const mc of blockMediaCandidates(blk)) {
+        const key = mediaThumbKey(mc)
+        if (!chapterMediaThumbs.value[key] && !loadingChapterMediaKeys.has(key)) {
+          queue.push(mc)
+        }
+      }
+    }
+  }
+  await Promise.all(
+    queue.slice(0, 32).map(async (mc) => {
+      const key = mediaThumbKey(mc)
+      loadingChapterMediaKeys.add(key)
+      try {
+        const url = await composerApi.fetchIndicatorMediaObjectUrl(
+          mc.line,
+          mc.indicator_id,
+          mc.asset_id,
+        )
+        chapterMediaThumbs.value = { ...chapterMediaThumbs.value, [key]: url }
+      } catch {
+        // 租户无该图或已清理时回退纯文字占位展示
+      } finally {
+        loadingChapterMediaKeys.delete(key)
+      }
+    }),
+  )
+}
+
+watch(
+  activeBlueprint,
+  (bp) => {
+    mediaSelectionsDirty.value = false
+    void preloadBlueprintMediaThumbs(bp)
+  },
+  { immediate: true },
+)
+
+async function handleSaveDraftMediaSelections(): Promise<void> {
+  if (!activeDraft.value || !activeBlueprint.value || savingMediaSelections.value) return
+  const selections: DraftMediaSelectionItem[] = []
+  for (const sec of activeBlueprint.value.sections || []) {
+    for (const blk of sec.content_blocks || []) {
+      const bid = String(blk.chapter_id || blk.topic_id || blk.bookmark_name || '')
+      for (const mc of blockMediaCandidates(blk)) {
+        selections.push({
+          section_id: sec.section_id,
+          block_id: bid || null,
+          indicator_id: mc.indicator_id,
+          asset_id: mc.asset_id,
+          selected: Boolean(mc.selected),
+        })
+      }
+    }
+  }
+  savingMediaSelections.value = true
+  try {
+    const updated = await composerApi.updateDraftMediaSelections(activeDraft.value.id, { selections })
+    activeDraft.value = updated
+    mediaSelectionsDirty.value = false
+    ElMessage.success('已保存配图选型确认，下载 .docx 将按最新勾选实时嵌图并写入 PAGEREF 域')
+  } finally {
+    savingMediaSelections.value = false
+  }
+}
 
 const manualGroupStats = computed(() => {
   const items: ComposeManualItem[] = activeBlueprint.value?.manual_checklist || []
@@ -605,6 +713,7 @@ async function handleGenerateDraft(): Promise<void> {
         composeScope.value === 'section' ? targetSectionGuidance.value.trim() : undefined,
       densityPreset: densityPreset.value,
       tableDensity: tableDensity.value,
+      bidRole: bidRole.value,
       title: composeTitle.value.trim() || undefined,
       packageNo: packageNo.value || undefined,
       skillId: selectedSkillId.value,
@@ -949,6 +1058,10 @@ onUnmounted(() => {
     window.clearTimeout(draftFocusTimer)
     draftFocusTimer = null
   }
+  for (const url of Object.values(chapterMediaThumbs.value)) {
+    if (url) window.URL.revokeObjectURL(url)
+  }
+  chapterMediaThumbs.value = {}
   stopDraftPoll()
 })
 </script>
@@ -1067,6 +1180,13 @@ onUnmounted(() => {
                       <el-radio-button value="rich">丰富表格</el-radio-button>
                       <el-radio-button value="moderate">适中表格</el-radio-button>
                       <el-radio-button value="none">纯文字无表</el-radio-button>
+                    </el-radio-group>
+                  </div>
+                  <div class="wps-density-row">
+                    <span class="wps-d-label">主副标定位</span>
+                    <el-radio-group v-model="bidRole" size="small" class="seg-group">
+                      <el-radio-button value="backup">副标（快速参考）</el-radio-button>
+                      <el-radio-button value="main">主标（框校精编）</el-radio-button>
                     </el-radio-group>
                   </div>
                 </div>
@@ -1395,7 +1515,7 @@ onUnmounted(() => {
               <span class="sum-chip">{{ selectedSkill ? selectedSkill.name : '未选 Skill' }}</span>
               <span v-if="selectedTemplate" class="sum-chip on">母版：{{ selectedTemplate.name }}</span>
               <span class="sum-chip">{{ composeScope === 'section' ? `单章：${targetSectionTopic || '未指定'}` : '完整投标文件' }}</span>
-              <span class="sum-chip">{{ densityPreset === 'concise' ? '简明' : densityPreset === 'detailed' ? '详尽' : '标准' }}篇幅 · {{ tableDensity === 'rich' ? '丰富表格' : tableDensity === 'moderate' ? '适中表格' : '纯文字' }}</span>
+              <span class="sum-chip">{{ densityPreset === 'concise' ? '简明' : densityPreset === 'detailed' ? '详尽' : '标准' }}篇幅 · {{ tableDensity === 'rich' ? '丰富表格' : tableDensity === 'moderate' ? '适中表格' : '纯文字' }} · {{ bidRole === 'main' ? '主标精编' : '副标参考' }}</span>
               <span class="sum-chip" :class="{ on: useAi }">{{ useAi ? 'AI 撰稿' : '确定性骨架' }}</span>
               <span v-if="useIndicatorLibrary" class="sum-chip on">指标库</span>
               <span v-if="blindBidMode" class="sum-chip danger">暗标</span>
@@ -1570,6 +1690,13 @@ onUnmounted(() => {
                     >
                       暗标素颜（{{ (activeBlueprint.blind_rules || []).length || 6 }} 项屏蔽）
                     </span>
+                    <span class="meta-pill">
+                      {{
+                        (activeBlueprint.bid_role || activeDraft.bid_role) === 'main'
+                          ? '主标框校精编'
+                          : '副标快速成稿'
+                      }}
+                    </span>
                     <span
                       v-if="activeDraft.use_indicator_library || Boolean((activeBlueprint.stats as Record<string, unknown>)?.use_indicator_library)"
                       class="meta-pill"
@@ -1590,12 +1717,24 @@ onUnmounted(() => {
                     </span>
                   </div>
                 </div>
-                <el-button
-                  class="btn-download-docx"
-                  @click="handleDownloadDraft(activeDraft)"
-                >
-                  下载排版初稿 (.docx)
-                </el-button>
+                <div class="bp-header-actions">
+                  <el-button
+                    v-if="hasAnyMediaCandidates"
+                    type="success"
+                    plain
+                    :loading="savingMediaSelections"
+                    :disabled="!mediaSelectionsDirty || draftHideMedia"
+                    @click="handleSaveDraftMediaSelections"
+                  >
+                    {{ mediaSelectionsDirty ? '保存配图确认并更新导出*' : '已保存配图选型' }}
+                  </el-button>
+                  <el-button
+                    class="btn-download-docx"
+                    @click="handleDownloadDraft(activeDraft)"
+                  >
+                    下载排版初稿 (.docx)
+                  </el-button>
+                </div>
               </div>
 
               <!-- 招标评分细则要点原文对照折叠面板 -->
@@ -1763,8 +1902,27 @@ onUnmounted(() => {
                     <el-table :data="sectionBlocks(sec, 'deviation_row')" size="small" border>
                       <el-table-column prop="clause_no" label="条款号" width="110" />
                       <el-table-column prop="tender_requirement" label="招标实质要求" min-width="220" />
-                      <el-table-column prop="bid_response" label="我方响应（初稿）" min-width="220" />
-                      <el-table-column prop="deviation" label="状态" width="140" />
+                      <el-table-column prop="bid_response" label="我方响应（初稿）" min-width="200" />
+                      <el-table-column prop="deviation" label="状态" width="130" />
+                      <el-table-column label="投标响应位置（Word PAGEREF）" min-width="195">
+                        <template #default="{ row }">
+                          <div
+                            v-if="(row as Record<string, unknown>).target_bookmark"
+                            class="dev-target-cell"
+                          >
+                            <el-button
+                              size="small"
+                              link
+                              type="primary"
+                              @click="jumpToSection('sec_scoring')"
+                            >
+                              {{ (row as Record<string, unknown>).target_heading || '第五部分对应章节' }}
+                            </el-button>
+                            <span class="dev-pageref-hint">Word 打开/按 F9 自动带出实页码</span>
+                          </div>
+                          <span v-else class="dev-pageref-miss">[待人工核对页码]</span>
+                        </template>
+                      </el-table-column>
                     </el-table>
                   </template>
 
@@ -1836,6 +1994,57 @@ onUnmounted(() => {
                         </div>
                         <div class="rag-body">{{ sn.snippet }}</div>
                       </div>
+                      <div
+                        v-if="blockMediaCandidates(ch).length > 0"
+                        class="chap-media-panel"
+                      >
+                        <div class="chap-media-head">
+                          <b>指标绑定功能截图候选（默认不盲插，勾选后导出 .docx 自动居中嵌图）</b>
+                          <span v-if="draftHideMedia" class="chap-media-blind-warn">
+                            已启用暗标隐图规则：导出时全部配图自动转为纯文字占位
+                          </span>
+                        </div>
+                        <div class="chap-media-list">
+                          <div
+                            v-for="mc in blockMediaCandidates(ch)"
+                            :key="mediaThumbKey(mc)"
+                            class="chap-media-item"
+                            :class="{ selected: mc.selected && !draftHideMedia }"
+                          >
+                            <el-checkbox
+                              :model-value="Boolean(mc.selected)"
+                              :disabled="draftHideMedia"
+                              @change="(val: unknown) => toggleMediaCandidateSelection(mc, Boolean(val))"
+                            />
+                            <div class="chap-media-thumb">
+                              <img
+                                v-if="chapterMediaThumbs[mediaThumbKey(mc)]"
+                                :src="chapterMediaThumbs[mediaThumbKey(mc)]"
+                                :alt="mc.caption || mc.filename"
+                              />
+                              <span v-else class="chap-media-thumb-empty">预览</span>
+                            </div>
+                            <div class="chap-media-info">
+                              <div class="chap-media-title">
+                                {{ mc.caption || mc.indicator_name }}
+                                <span class="chap-media-ind">（指标：{{ mc.indicator_name }}）</span>
+                              </div>
+                              <div class="chap-media-sub">
+                                <el-tag
+                                  size="small"
+                                  :type="draftHideMedia ? 'info' : mc.selected ? 'success' : 'warning'"
+                                  effect="plain"
+                                >
+                                  {{ draftHideMedia ? '暗标隐图' : mc.selected ? '已勾选嵌入 Word' : '未选：导出保留 [待人工插图]' }}
+                                </el-tag>
+                                <span v-for="(ft, fi) in (mc.feature_tags || []).slice(0, 4)" :key="fi" class="chap-media-tag">
+                                  {{ ft }}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
                     </div>
 
                     <!-- 0-LLM 兜底评分大纲 -->
@@ -1869,6 +2078,57 @@ onUnmounted(() => {
                           <CopyActionBtn :text="String(sn.snippet || '')" label="参考片段" />
                         </div>
                         <div class="rag-body">{{ sn.snippet }}</div>
+                      </div>
+                      <div
+                        v-if="blockMediaCandidates(tp).length > 0"
+                        class="chap-media-panel"
+                      >
+                        <div class="chap-media-head">
+                          <b>指标绑定功能截图候选（默认不盲插，勾选后导出 .docx 自动居中嵌图）</b>
+                          <span v-if="draftHideMedia" class="chap-media-blind-warn">
+                            已启用暗标隐图规则：导出时全部配图自动转为纯文字占位
+                          </span>
+                        </div>
+                        <div class="chap-media-list">
+                          <div
+                            v-for="mc in blockMediaCandidates(tp)"
+                            :key="mediaThumbKey(mc)"
+                            class="chap-media-item"
+                            :class="{ selected: mc.selected && !draftHideMedia }"
+                          >
+                            <el-checkbox
+                              :model-value="Boolean(mc.selected)"
+                              :disabled="draftHideMedia"
+                              @change="(val: unknown) => toggleMediaCandidateSelection(mc, Boolean(val))"
+                            />
+                            <div class="chap-media-thumb">
+                              <img
+                                v-if="chapterMediaThumbs[mediaThumbKey(mc)]"
+                                :src="chapterMediaThumbs[mediaThumbKey(mc)]"
+                                :alt="mc.caption || mc.filename"
+                              />
+                              <span v-else class="chap-media-thumb-empty">预览</span>
+                            </div>
+                            <div class="chap-media-info">
+                              <div class="chap-media-title">
+                                {{ mc.caption || mc.indicator_name }}
+                                <span class="chap-media-ind">（指标：{{ mc.indicator_name }}）</span>
+                              </div>
+                              <div class="chap-media-sub">
+                                <el-tag
+                                  size="small"
+                                  :type="draftHideMedia ? 'info' : mc.selected ? 'success' : 'warning'"
+                                  effect="plain"
+                                >
+                                  {{ draftHideMedia ? '暗标隐图' : mc.selected ? '已勾选嵌入 Word' : '未选：导出保留 [待人工插图]' }}
+                                </el-tag>
+                                <span v-for="(ft, fi) in (mc.feature_tags || []).slice(0, 4)" :key="fi" class="chap-media-tag">
+                                  {{ ft }}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
                       </div>
                     </div>
                   </template>
@@ -3477,6 +3737,135 @@ onUnmounted(() => {
 .clean-task-select {
   width: 380px;
   max-width: 100%;
+}
+
+.bp-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dev-target-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.dev-pageref-hint {
+  font-size: 11px;
+  color: var(--txt-muted, #64748b);
+}
+
+.dev-pageref-miss {
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.chap-media-panel {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 7px;
+  background: #f8fafc;
+  border: 1px dashed #cbd5e1;
+}
+
+.chap-media-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: #1e293b;
+  margin-bottom: 8px;
+}
+
+.chap-media-blind-warn {
+  font-size: 11.5px;
+  color: #b45309;
+  font-weight: 600;
+}
+
+.chap-media-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chap-media-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+}
+
+.chap-media-item.selected {
+  border-color: #16a34a;
+  background: #f0fdf4;
+}
+
+.chap-media-thumb {
+  width: 56px;
+  height: 44px;
+  flex-shrink: 0;
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1px solid #e2e8f0;
+  background: #f1f5f9;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.chap-media-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.chap-media-thumb-empty {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.chap-media-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.chap-media-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.chap-media-ind {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: #64748b;
+}
+
+.chap-media-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.chap-media-tag {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #f1f5f9;
+  color: #475569;
+  font-size: 11px;
 }
 
 @media (max-width: 768px) {

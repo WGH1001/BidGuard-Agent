@@ -1146,10 +1146,27 @@ export interface SkillImportPreviewOut {
   used_fallback: boolean
 }
 
+export type ComposeBidRole = 'main' | 'backup'
+
 export interface IndicatorScoringRefOut {
   typical_points: string[]
   weight_hint: string
   high_score_tips: string
+}
+
+export interface IndicatorMediaAssetOut {
+  asset_id: string
+  line: string
+  indicator_id: string
+  caption: string
+  feature_tags: string[]
+  filename: string
+  ext: string
+  size_bytes: number
+  width?: number | null
+  height?: number | null
+  created_at?: string | null
+  media_url: string
 }
 
 export interface IndicatorEntryOut {
@@ -1162,6 +1179,7 @@ export interface IndicatorEntryOut {
   param_slots: string[]
   keywords: string[]
   source_ref: string
+  media_assets?: IndicatorMediaAssetOut[]
 }
 
 export interface LineScoringSummaryOut {
@@ -1272,6 +1290,7 @@ export interface ComposeBlueprintData {
   target_section_guidance?: string | null
   density_preset?: ComposeDensityPreset
   table_density?: ComposeTableDensity
+  bid_role?: ComposeBidRole | string
   tender_scoring_focus?: ComposeScoringFocusItem[]
   tender_filename: string
   skill_id?: number | null
@@ -1319,6 +1338,7 @@ export interface ComposeDraftSummaryOut {
   target_section_topic?: string | null
   density_preset?: ComposeDensityPreset | string
   table_density?: ComposeTableDensity | string
+  bid_role?: ComposeBidRole | string
   title: string
   status?: string
   progress?: number
@@ -1345,6 +1365,32 @@ export interface ComposeDraftDetailOut extends ComposeDraftSummaryOut {
 export interface ComposeDraftListOut {
   total: number
   items: ComposeDraftSummaryOut[]
+}
+
+export interface ChapterMediaCandidate {
+  asset_id: string
+  indicator_id: string
+  line: string
+  indicator_name: string
+  caption: string
+  feature_tags: string[]
+  filename: string
+  ext?: string
+  width?: number | null
+  height?: number | null
+  selected: boolean
+}
+
+export interface DraftMediaSelectionItem {
+  section_id?: string | null
+  block_id?: string | null
+  indicator_id: string
+  asset_id: string
+  selected: boolean
+}
+
+export interface DraftMediaSelectionsPayload {
+  selections: DraftMediaSelectionItem[]
 }
 
 export interface CleanBidAppliedItemOut {

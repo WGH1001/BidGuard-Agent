@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
@@ -10,6 +10,7 @@ import {
   type CustomRedlineItem,
   type IndicatorEntryOut,
   type IndicatorLineDetailOut,
+  type IndicatorMediaAssetOut,
   type RegulationArticleOut,
   type RegulationCrawlOut,
   type RegulationLawOut,
@@ -620,6 +621,148 @@ async function fetchIndicatorLines(keepSelected = true): Promise<void> {
   }
 }
 
+// ── E52：租户隔离的指标功能点 <-> 系统截图强绑定管理 ───────────────────────
+const mediaPreviewUrls = ref<Record<string, string>>({})
+const loadingMediaKeys = new Set<string>()
+const mediaUploadDialogVisible = ref(false)
+const uploadingIndicatorMedia = ref(false)
+const mediaPreviewModalVisible = ref(false)
+const mediaPreviewModalAsset = ref<IndicatorMediaAssetOut | null>(null)
+const mediaUploadTarget = ref<IndicatorEntryOut | null>(null)
+const mediaUploadFile = ref<File | null>(null)
+const mediaUploadForm = reactive({
+  caption: '',
+  feature_tags_text: '',
+})
+
+function mediaAssetCacheKey(asset: Pick<IndicatorMediaAssetOut, 'line' | 'indicator_id' | 'asset_id'>): string {
+  return `${asset.line}::${asset.indicator_id}::${asset.asset_id}`
+}
+
+async function ensureIndicatorMediaPreview(asset: IndicatorMediaAssetOut): Promise<void> {
+  const key = mediaAssetCacheKey(asset)
+  if (mediaPreviewUrls.value[key] || loadingMediaKeys.has(key)) return
+  loadingMediaKeys.add(key)
+  try {
+    const objUrl = await composerApi.fetchIndicatorMediaObjectUrl(
+      asset.line,
+      asset.indicator_id,
+      asset.asset_id,
+    )
+    mediaPreviewUrls.value = { ...mediaPreviewUrls.value, [key]: objUrl }
+  } catch {
+    // 忽略瞬时拉图失败，展示占位提示
+  } finally {
+    loadingMediaKeys.delete(key)
+  }
+}
+
+async function preloadIndicatorMediaUrls(entries: IndicatorEntryOut[]): Promise<void> {
+  const queue: IndicatorMediaAssetOut[] = []
+  for (const ind of entries) {
+    for (const a of ind.media_assets || []) {
+      const key = mediaAssetCacheKey(a)
+      if (!mediaPreviewUrls.value[key] && !loadingMediaKeys.has(key)) {
+        queue.push(a)
+      }
+    }
+  }
+  await Promise.all(queue.slice(0, 24).map((a) => ensureIndicatorMediaPreview(a)))
+}
+
+watch(
+  () => filteredIndicators.value,
+  (list) => {
+    void preloadIndicatorMediaUrls(list)
+  },
+  { immediate: true },
+)
+
+function openIndicatorMediaUploadDialog(entry: IndicatorEntryOut): void {
+  mediaUploadTarget.value = entry
+  mediaUploadFile.value = null
+  mediaUploadForm.caption = ''
+  mediaUploadForm.feature_tags_text = (entry.keywords || []).slice(0, 4).join('，')
+  mediaUploadDialogVisible.value = true
+}
+
+function handleIndicatorMediaFileSelect(ev: Event): void {
+  const input = ev.target as HTMLInputElement
+  const f = input.files?.[0]
+  input.value = ''
+  if (!f) return
+  const ext = f.name.split('.').pop()?.toLowerCase() || ''
+  if (!['png', 'jpg', 'jpeg', 'webp', 'bmp'].includes(ext)) {
+    ElMessage.warning('仅支持 PNG / JPG / WEBP / BMP 格式的系统功能截图')
+    return
+  }
+  if (f.size > 20 * 1024 * 1024) {
+    ElMessage.warning('单张截图体积不能超过 20MB')
+    return
+  }
+  mediaUploadFile.value = f
+  if (!mediaUploadForm.caption.trim()) {
+    mediaUploadForm.caption = f.name.replace(/\.[^.]+$/, '')
+  }
+}
+
+async function handleSubmitIndicatorMedia(): Promise<void> {
+  const target = mediaUploadTarget.value
+  const f = mediaUploadFile.value
+  if (!target || !f) {
+    ElMessage.warning('请先选择待绑定的系统截图文件')
+    return
+  }
+  uploadingIndicatorMedia.value = true
+  try {
+    const lineKey = target.line || currentIndicatorLine.value?.line || 'common'
+    const asset = await composerApi.uploadIndicatorMedia(target.indicator_id, f, {
+      line: lineKey,
+      caption: mediaUploadForm.caption.trim(),
+      featureTags: splitKeywordsClean(mediaUploadForm.feature_tags_text),
+    })
+    ElMessage.success(`已为指标「${target.indicator_name}」绑定部门截图`)
+    mediaUploadDialogVisible.value = false
+    await fetchIndicatorLines(true)
+    void ensureIndicatorMediaPreview(asset)
+  } finally {
+    uploadingIndicatorMedia.value = false
+  }
+}
+
+function openMediaLightbox(asset: IndicatorMediaAssetOut): void {
+  mediaPreviewModalAsset.value = asset
+  mediaPreviewModalVisible.value = true
+  void ensureIndicatorMediaPreview(asset)
+}
+
+async function handleDeleteIndicatorMedia(entry: IndicatorEntryOut, asset: IndicatorMediaAssetOut): Promise<void> {
+  try {
+    await ElMessageBox.confirm(
+      `确认从当前部门指标「${entry.indicator_name}」解绑截图「${asset.caption || asset.filename}」吗？`,
+      '确认删除指标配图',
+      {
+        type: 'warning',
+        confirmButtonText: '确认删除',
+        cancelButtonText: '取消',
+      },
+    )
+  } catch {
+    return
+  }
+  await composerApi.deleteIndicatorMedia(entry.indicator_id, asset.asset_id, asset.line)
+  const key = mediaAssetCacheKey(asset)
+  const prevUrl = mediaPreviewUrls.value[key]
+  if (prevUrl) {
+    window.URL.revokeObjectURL(prevUrl)
+    const next = { ...mediaPreviewUrls.value }
+    delete next[key]
+    mediaPreviewUrls.value = next
+  }
+  ElMessage.success('已解绑并删除该指标截图')
+  await fetchIndicatorLines(true)
+}
+
 function handleSelectIndicatorLine(lineKey: string): void {
   selectedLineKey.value = lineKey
   indicatorCategoryFilter.value = ''
@@ -813,6 +956,13 @@ onMounted(() => {
   void fetchCerts()
   void fetchLaws(true)
   void fetchIndicatorLines(true)
+})
+
+onBeforeUnmount(() => {
+  for (const url of Object.values(mediaPreviewUrls.value)) {
+    if (url) window.URL.revokeObjectURL(url)
+  }
+  mediaPreviewUrls.value = {}
 })
 </script>
 <template>
@@ -1468,6 +1618,14 @@ onMounted(() => {
                           label="标准应答"
                           btn-text="复制应答"
                         />
+                        <el-button
+                          size="small"
+                          link
+                          type="success"
+                          @click="openIndicatorMediaUploadDialog(ind)"
+                        >
+                          绑定截图 ({{ ind.media_assets?.length || 0 }})
+                        </el-button>
                         <template v-if="authStore.isAdmin">
                           <el-button
                             size="small"
@@ -1518,6 +1676,63 @@ onMounted(() => {
                       >
                         #{{ kw }}
                       </span>
+                    </div>
+
+                    <!-- E52：本部门绑定的系统功能截图清单（全体部门成员可自助上传与解绑） -->
+                    <div
+                      v-if="ind.media_assets && ind.media_assets.length > 0"
+                      class="ind-media-strip"
+                    >
+                      <div class="ind-media-strip-head">
+                        <span>本部门已绑定功能截图（{{ ind.media_assets.length }} 张 · 编制时可人工确认嵌入 Word）</span>
+                      </div>
+                      <div class="ind-media-grid">
+                        <div
+                          v-for="asset in ind.media_assets"
+                          :key="asset.asset_id"
+                          class="ind-media-card"
+                        >
+                          <div class="ind-media-thumb" @click="openMediaLightbox(asset)">
+                            <img
+                              v-if="mediaPreviewUrls[mediaAssetCacheKey(asset)]"
+                              :src="mediaPreviewUrls[mediaAssetCacheKey(asset)]"
+                              :alt="asset.caption || asset.filename"
+                            />
+                            <span v-else class="ind-media-loading">加载预览…</span>
+                          </div>
+                          <div class="ind-media-meta">
+                            <div class="ind-media-cap" :title="asset.caption || asset.filename">
+                              {{ asset.caption || asset.filename }}
+                            </div>
+                            <div class="ind-media-sub mono-num">
+                              <span v-if="asset.width && asset.height">{{ asset.width }}×{{ asset.height }}</span>
+                              <span>{{ (asset.ext || 'png').toUpperCase() }}</span>
+                            </div>
+                            <div v-if="asset.feature_tags?.length" class="ind-media-tags">
+                              <span
+                                v-for="(ft, fIdx) in asset.feature_tags"
+                                :key="fIdx"
+                                class="ind-kw-chip"
+                              >
+                                {{ ft }}
+                              </span>
+                            </div>
+                            <div class="ind-media-actions">
+                              <el-button size="small" link type="primary" @click="openMediaLightbox(asset)">
+                                大图
+                              </el-button>
+                              <el-button
+                                size="small"
+                                link
+                                type="danger"
+                                @click="handleDeleteIndicatorMedia(ind, asset)"
+                              >
+                                删除
+                              </el-button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
                     </div>
                   </div>
 
@@ -1656,6 +1871,82 @@ onMounted(() => {
           保存指标条目
         </el-button>
       </template>
+    </el-dialog>
+
+    <!-- E52：为指标条目上传绑定系统截图弹窗（部门租户隔离） -->
+    <el-dialog
+      v-model="mediaUploadDialogVisible"
+      title="为技术/商务指标绑定系统功能截图（部门私有）"
+      width="520px"
+      append-to-body
+    >
+      <div v-if="mediaUploadTarget" class="ind-media-upload-box">
+        <div class="ind-anti-forgery-alert">
+          所传截图仅当前部门可见并按原始字节保留；图题与匹配标签用于标书编制时人工点选绑定，<strong>严禁出现具体人民币投标报价数字</strong>。
+        </div>
+        <div class="ind-media-target-meta">
+          <span class="art-no">{{ mediaUploadTarget.indicator_id }}</span>
+          <b>{{ mediaUploadTarget.indicator_name }}</b>
+        </div>
+        <el-form label-position="top">
+          <el-form-item label="选择功能截图原件（PNG / JPG / WEBP / BMP · 上限 20MB）" required>
+            <label class="ind-upload-drop">
+              <input
+                type="file"
+                accept=".png,.jpg,.jpeg,.webp,.bmp"
+                style="display: none"
+                @change="handleIndicatorMediaFileSelect"
+              />
+              <span>
+                {{
+                  mediaUploadFile
+                    ? `已选：${mediaUploadFile.name} (${(mediaUploadFile.size / 1024).toFixed(1)} KB)`
+                    : '点击选择系统功能截图原件…'
+                }}
+              </span>
+            </label>
+          </el-form-item>
+          <el-form-item label="图表图题说明 (caption)">
+            <el-input
+              v-model="mediaUploadForm.caption"
+              placeholder="例如：GPU 虚拟化切分与算力监控控制台截图"
+            />
+          </el-form-item>
+          <el-form-item label="功能特征匹配标签 (feature_tags · 逗号分隔)">
+            <el-input
+              v-model="mediaUploadForm.feature_tags_text"
+              placeholder="例如：GPU算力调度，MIG切分，监控大屏"
+            />
+          </el-form-item>
+        </el-form>
+      </div>
+      <template #footer>
+        <el-button @click="mediaUploadDialogVisible = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="uploadingIndicatorMedia"
+          @click="handleSubmitIndicatorMedia"
+        >
+          上传并绑定截图
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 截图大图预览弹窗 -->
+    <el-dialog
+      v-model="mediaPreviewModalVisible"
+      :title="mediaPreviewModalAsset?.caption || mediaPreviewModalAsset?.filename || '指标绑定截图预览'"
+      width="720px"
+      append-to-body
+    >
+      <div v-if="mediaPreviewModalAsset" class="ind-media-lightbox">
+        <img
+          v-if="mediaPreviewUrls[mediaAssetCacheKey(mediaPreviewModalAsset)]"
+          :src="mediaPreviewUrls[mediaAssetCacheKey(mediaPreviewModalAsset)]"
+          :alt="mediaPreviewModalAsset.caption || mediaPreviewModalAsset.filename"
+        />
+        <div v-else class="ind-media-loading">正在加载高清原图…</div>
+      </div>
     </el-dialog>
 
     <!-- 新增/编辑证照弹窗 -->
@@ -2372,6 +2663,138 @@ onMounted(() => {
   color: #92400e;
   font-size: 12px;
   line-height: 1.6;
+}
+
+.ind-media-strip {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #f8fafc;
+  border: 1px solid var(--border-subtle, #e2e8f0);
+}
+
+.ind-media-strip-head {
+  font-size: 11.5px;
+  color: var(--txt-sec);
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.ind-media-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.ind-media-card {
+  display: flex;
+  gap: 8px;
+  padding: 6px;
+  border-radius: 6px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+}
+
+.ind-media-thumb {
+  width: 68px;
+  height: 52px;
+  flex-shrink: 0;
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1px solid #e2e8f0;
+  background: #f1f5f9;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.ind-media-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.ind-media-loading {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.ind-media-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ind-media-cap {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--txt-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ind-media-sub {
+  display: flex;
+  gap: 6px;
+  font-size: 11px;
+  color: #64748b;
+}
+
+.ind-media-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ind-media-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.ind-media-upload-box {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ind-media-target-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: #f8fafc;
+  border-radius: 6px;
+}
+
+.ind-upload-drop {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 14px 12px;
+  border: 1px dashed #94a3b8;
+  border-radius: 6px;
+  background: #f8fafc;
+  cursor: pointer;
+  color: var(--txt-sec);
+  font-size: 13px;
+}
+
+.ind-media-lightbox {
+  display: flex;
+  justify-content: center;
+  max-height: 70vh;
+  overflow: auto;
+}
+
+.ind-media-lightbox img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 4px;
 }
 
 .la-search-input {

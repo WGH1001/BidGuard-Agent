@@ -21,6 +21,7 @@ import type {
   CertificateUpsertRequest,
   ChangePasswordRequest,
   CleanBidExportOut,
+  ComposeBidRole,
   ComposeDensityPreset,
   ComposeDraftDetailOut,
   ComposeDraftListOut,
@@ -34,6 +35,7 @@ import type {
   DashboardStatsOut,
   DeliverIncludeKey,
   DeviationExportOut,
+  DraftMediaSelectionsPayload,
   ExtractChecklistOut,
   FindingFeedbackRequest,
   FindingListOut,
@@ -44,6 +46,7 @@ import type {
   IndicatorLineCreatePayload,
   IndicatorLineDetailOut,
   IndicatorLineListOut,
+  IndicatorMediaAssetOut,
   LoginRequest,
   LoginResponse,
   ModelConfigOut,
@@ -714,6 +717,43 @@ export const composerApi = {
   approveIndicatorLine(payload: IndicatorApprovePayload): Promise<IndicatorLineDetailOut> {
     return post<IndicatorLineDetailOut>('/composer/indicators/approve', payload)
   },
+  uploadIndicatorMedia(
+    indicatorId: string,
+    file: File,
+    options?: {
+      line?: string
+      caption?: string
+      featureTags?: string[]
+    },
+  ): Promise<IndicatorMediaAssetOut> {
+    const fd = new FormData()
+    fd.append('file', file, file.name)
+    fd.append('line', options?.line || 'common')
+    if (options?.caption && options.caption.trim()) {
+      fd.append('caption', options.caption.trim())
+    }
+    if (options?.featureTags && options.featureTags.length > 0) {
+      fd.append('feature_tags', JSON.stringify(options.featureTags))
+    }
+    return post<IndicatorMediaAssetOut>(
+      `/composer/indicators/entries/${encodeURIComponent(indicatorId)}/media`,
+      fd,
+      { headers: { 'Content-Type': 'multipart/form-data' } },
+    )
+  },
+  deleteIndicatorMedia(indicatorId: string, assetId: string, line = 'common'): Promise<OkResponse> {
+    return del<OkResponse>(
+      `/composer/indicators/entries/${encodeURIComponent(indicatorId)}/media/${encodeURIComponent(assetId)}`,
+      { params: { line } },
+    )
+  },
+  async fetchIndicatorMediaObjectUrl(line: string, indicatorId: string, assetId: string): Promise<string> {
+    const response = await http.get<Blob>(
+      `/composer/indicators/media/${encodeURIComponent(line)}/${encodeURIComponent(indicatorId)}/${encodeURIComponent(assetId)}`,
+      { responseType: 'blob' },
+    )
+    return window.URL.createObjectURL(response.data)
+  },
   listSkills(): Promise<ComposerSkillListOut> {
     return get<ComposerSkillListOut>('/composer/skills')
   },
@@ -771,6 +811,7 @@ export const composerApi = {
     targetSectionGuidance?: string | null
     densityPreset?: ComposeDensityPreset
     tableDensity?: ComposeTableDensity
+    bidRole?: ComposeBidRole
     title?: string
     packageNo?: number | null
     skillId?: number | null
@@ -802,6 +843,7 @@ export const composerApi = {
     }
     fd.append('density_preset', payload.densityPreset || 'standard')
     fd.append('table_density', payload.tableDensity || 'rich')
+    fd.append('bid_role', payload.bidRole || 'backup')
     if (payload.title && payload.title.trim()) {
       fd.append('title', payload.title.trim())
     }
@@ -837,6 +879,12 @@ export const composerApi = {
   },
   getDraft(draftId: number): Promise<ComposeDraftDetailOut> {
     return get<ComposeDraftDetailOut>(`/composer/drafts/${draftId}`)
+  },
+  updateDraftMediaSelections(
+    draftId: number,
+    payload: DraftMediaSelectionsPayload,
+  ): Promise<ComposeDraftDetailOut> {
+    return put<ComposeDraftDetailOut>(`/composer/drafts/${draftId}/media-selections`, payload)
   },
   downloadDraft(draftId: number, fallbackName = `${draftId}_投标文件初稿.docx`): Promise<string> {
     return downloadFromApi(`/composer/drafts/${draftId}/download`, fallbackName)

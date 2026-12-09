@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import io
 import json
 from pathlib import Path
 import re
@@ -40,6 +41,7 @@ from core.composer_skills import (
     normalize_layout_spec,
 )
 from core.hybrid_retriever import _tokenize_for_bm25, hybrid_retrieve_windows
+from core.indicator_library import resolve_indicator_media_file
 from core.parser import parse_document
 from core.price_extractor import extract_price_cap
 from core.qualification_scanner import match_required_certificates_with_ledger
@@ -222,6 +224,7 @@ class BidBlueprint:
     target_section_guidance: Optional[str] = None
     density_preset: str = 'standard'
     table_density: str = 'rich'
+    bid_role: str = 'backup'
     tender_scoring_focus: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -251,6 +254,7 @@ class BidBlueprint:
             'target_section_guidance': self.target_section_guidance,
             'density_preset': str(self.density_preset or 'standard'),
             'table_density': str(self.table_density or 'rich'),
+            'bid_role': str(self.bid_role or 'backup'),
             'tender_scoring_focus': list(self.tender_scoring_focus),
         }
 
@@ -1059,6 +1063,153 @@ def _align_snippet_with_llm_optional(
         return None
 
 
+_DEV_MATCH_STOP_TOKENS = frozenset({
+    '要求', '投标人', '应满足', '满足', '提供', '系统', '功能', '支持', '响应', '无偏离',
+    '符合', '实质', '条款', '承诺', '方案', '说明', '服务', '设备', '软件', '平台', '项目',
+    '技术', '采购', '招标', '投标', '文件', '格式', '以及', '具备', '包括', '不少于', '不低于',
+})
+
+
+def _collect_chapter_media_candidates(
+    refs: list[dict[str, Any]],
+    *,
+    max_items: int = 6,
+) -> list[dict[str, Any]]:
+    """从章节匹配的指标/参考片段中收集配图候选（默认 selected=False，防 AI 盲插）。"""
+    candidates: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for sn in refs or []:
+        if not isinstance(sn, dict):
+            continue
+        assets = sn.get('media_assets') or []
+        if not isinstance(assets, list) or not assets:
+            continue
+        sn_line = str(sn.get('line') or '').strip()
+        sn_ind_id = str(sn.get('indicator_id') or '').strip()
+        sn_ind_name = str(sn.get('indicator_name') or sn.get('source_filename') or '').strip()
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            aid = str(asset.get('asset_id') or '').strip()
+            line = str(asset.get('line') or sn_line).strip()
+            ind_id = str(asset.get('indicator_id') or sn_ind_id).strip()
+            if not (aid and line and ind_id):
+                continue
+            key = (line, ind_id, aid)
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append({
+                'asset_id': aid,
+                'indicator_id': ind_id,
+                'line': line,
+                'indicator_name': sn_ind_name or ind_id,
+                'caption': str(asset.get('caption') or asset.get('filename') or ind_id).strip(),
+                'feature_tags': list(asset.get('feature_tags') or []),
+                'filename': str(asset.get('filename') or '').strip(),
+                'ext': str(asset.get('ext') or '').strip(),
+                'width': asset.get('width'),
+                'height': asset.get('height'),
+                'selected': False,
+            })
+            if len(candidates) >= max_items:
+                return candidates
+    return candidates
+
+
+def _extract_dev_match_terms(text: str) -> set[str]:
+    norm = normalize_zh(text or '')
+    if not norm:
+        return set()
+    tokens: set[str] = set()
+    for tk in _tokenize_for_bm25(norm):
+        tk_clean = str(tk or '').strip().lower()
+        if len(tk_clean) >= 2 and tk_clean not in _DEV_MATCH_STOP_TOKENS:
+            tokens.add(tk_clean)
+    for m in re.finditer(r'[a-zA-Z0-9][a-zA-Z0-9_.\-/]{1,31}', norm):
+        tokens.add(m.group(0).lower())
+    for m in re.finditer(r'[\u4e00-\u9fff]{2,}', norm):
+        seq = m.group(0)
+        for n in (2, 3, 4):
+            if len(seq) >= n:
+                for i in range(len(seq) - n + 1):
+                    sub = seq[i:i + n]
+                    if sub not in _DEV_MATCH_STOP_TOKENS:
+                        tokens.add(sub)
+    return tokens
+
+
+def _match_deviation_to_s5_target(
+    dev_row: dict[str, Any],
+    s5_blocks: list[dict[str, Any]],
+) -> Optional[dict[str, str]]:
+    """0-Token 确定性将偏离行定位至第五部分最匹配的章节与书签（须在 s5_blocks 暗标脱敏后调用）。"""
+    clause_no = str(dev_row.get('clause_no') or '').strip()
+    req_txt = str(dev_row.get('tender_requirement') or '').strip()
+    resp_txt = str(dev_row.get('bid_response') or '').strip()
+    if '[待人工' in resp_txt:
+        resp_txt = ''
+    dev_terms = _extract_dev_match_terms(f"{clause_no} {req_txt} {resp_txt[:160]}")
+    if not dev_terms:
+        return None
+    clause_nums = [
+        m.group(0).lower()
+        for m in re.finditer(r'\d+(?:\.\d+)+|[a-zA-Z0-9]{2,}', clause_no)
+    ]
+
+    best_score = 0.0
+    best_hit: Optional[dict[str, str]] = None
+    for sb in s5_blocks:
+        bm_name = str(sb.get('bookmark_name') or '').strip()
+        if not bm_name:
+            continue
+        kind = sb.get('kind')
+        if kind == 'ai_chapter':
+            heading = f"{sb.get('chapter_no') or ''} {sb.get('title') or ''}".strip()
+            sec_id = str(sb.get('chapter_id') or bm_name)
+            head_txt = f"{sb.get('title') or ''} {' '.join(str(x) for x in (sb.get('covered_topics') or []))}"
+            body_parts = [str(p) for p in (sb.get('paragraphs') or [])[:3]]
+        elif kind == 'scoring_topic':
+            heading = str(sb.get('title') or '').strip()
+            sec_id = str(sb.get('topic_id') or bm_name)
+            head_txt = heading
+            body_parts = [str(sb.get('tender_quote') or '')] + [
+                str(ln) for ln in (sb.get('sub_outline') or [])
+            ]
+        else:
+            continue
+
+        for sn in sb.get('reference_snippets') or []:
+            body_parts.append(str(sn.get('indicator_name') or ''))
+            body_parts.append(str(sn.get('snippet') or '')[:200])
+        body_txt = ' '.join(body_parts)
+        head_terms = _extract_dev_match_terms(head_txt)
+        body_terms = _extract_dev_match_terms(body_txt)
+
+        score = 0.0
+        for tk in dev_terms:
+            tk_weight = 2.0 if (len(tk) >= 3 or re.search(r'[a-z0-9]', tk)) else 1.2
+            if tk in head_terms:
+                score += 3.0 * tk_weight
+            elif tk in body_terms:
+                score += 1.0 * tk_weight
+
+        full_sb_low = f"{head_txt} {body_txt}".lower()
+        for cn in clause_nums:
+            if cn and cn in full_sb_low:
+                score += 2.5
+
+        if score > best_score:
+            best_score = score
+            best_hit = {
+                'target_section_id': sec_id,
+                'target_heading': heading or bm_name,
+                'target_bookmark': bm_name,
+            }
+
+    return best_hit if best_score >= 2.0 else None
+
+
 def compose_bid_blueprint(
     tender_path: str | Path,
     *,
@@ -1083,13 +1234,18 @@ def compose_bid_blueprint(
     target_section_guidance: Optional[str] = None,
     density_preset: str = 'standard',
     table_density: str = 'rich',
+    bid_role: str = 'backup',
     template_docx_path: Optional[str | Path] = None,
     progress_cb: Optional[Callable[[int, str], None]] = None,
     cancel_check: Optional[Callable[[], None]] = None,
 ) -> BidBlueprint:
-    """E37 + E38 + E43 + E45 + E46：生成受写作 Skill 与可选 AI 驱动的统一投标蓝图 IR（支持暗标双模式、单章补写与企业母版前置冲突守卫）。"""
+    """E37 + E38 + E43 + E45 + E46 + E52：生成受写作 Skill 与可选 AI 驱动的统一投标蓝图 IR（支持暗标双模式、单章补写、企业母版互斥与图文绑定/书签页码锚定）。"""
     if compose_mode not in ('skeleton_v1', 'knowledge_draft_v2'):
         raise ValueError(f"不支持的编制模式 compose_mode={compose_mode!r}")
+
+    bid_role_clean = str(bid_role or 'backup').strip().lower()
+    if bid_role_clean not in ('main', 'backup'):
+        raise ValueError(f"不支持的主/副标定位 bid_role={bid_role!r}（仅支持 'main' 或 'backup'）")
 
     scope_clean = str(compose_scope or 'full').strip().lower()
     if scope_clean not in ('full', 'section'):
@@ -1624,6 +1780,9 @@ def compose_bid_blueprint(
                     'llm_aligned': aligned is not None,
                     'is_indicator_ref': is_ind,
                     'indicator_id': h.get('indicator_id'),
+                    'line': h.get('line'),
+                    'indicator_name': h.get('indicator_name'),
+                    'media_assets': list(h.get('media_assets') or []),
                     'scoring_ref': h.get('scoring_ref'),
                     'notice': custom_notice or f"[参考片段 · 来源《{src_fn}》 · 待人工确认改写，严禁直接照搬年份与金额]",
                 })
@@ -1642,6 +1801,15 @@ def compose_bid_blueprint(
 
     s5_blocks: list[dict[str, Any]] = []
     s5_manual: list[dict[str, Any]] = []
+    if bid_role_clean == 'main':
+        s5_manual.append(
+            _add_manual(
+                'sec_scoring',
+                '主标技术方案终审提醒',
+                '当前为主标框校精编模式，请技术负责人逐章复核核心指标、配图与偏离响应口径后封标',
+                skill_name,
+            )
+        )
     planned_chapters: list[dict[str, Any]] = []
 
     if ai_active:
@@ -1729,8 +1897,11 @@ def compose_bid_blueprint(
                 if d_res.get('ai_generated'):
                     ai_ok_cnt += 1
                 ch_refs: list[dict[str, Any]] = []
+                ch_all_refs: list[dict[str, Any]] = []
                 for tid in ch_item.get('focus_topic_ids') or []:
-                    ch_refs.extend(topic_snippets.get(tid, [])[:2 if scope_clean == 'section' else 1])
+                    t_refs = topic_snippets.get(tid, [])
+                    ch_all_refs.extend(t_refs)
+                    ch_refs.extend(t_refs[:2 if scope_clean == 'section' else 1])
                 mapped_titles = [topic_map[tid]['title'] for tid in ch_item.get('focus_topic_ids') or [] if tid in topic_map]
                 for mn in d_res.get('needs_manual') or []:
                     s5_manual.append(_add_manual('sec_scoring', f"{ch_item['chapter_no']} {ch_item['title'][:20]}", mn, 'AI提示需人工补齐或核验'))
@@ -1747,6 +1918,7 @@ def compose_bid_blueprint(
                     'paragraphs': d_res.get('paragraphs') or [],
                     'table': None if tbl_density_clean == 'none' else d_res.get('table'),
                     'reference_snippets': ch_refs[:3 if scope_clean == 'section' else 2],
+                    'media_candidates': _collect_chapter_media_candidates(ch_all_refs, max_items=6),
                     'ai_generated': bool(d_res.get('ai_generated')),
                     'highlight': not bool(d_res.get('ai_generated')),
                 })
@@ -1777,6 +1949,7 @@ def compose_bid_blueprint(
                 'tender_quote': t['tender_quote'],
                 'sub_outline': sub_outline,
                 'reference_snippets': ref_snippets,
+                'media_candidates': _collect_chapter_media_candidates(ref_snippets, max_items=6),
                 'highlight': True,
             })
 
@@ -1803,6 +1976,24 @@ def compose_bid_blueprint(
                 sn['snippet'] = _san(sn.get('snippet'))
                 sn['raw_quote'] = _san(sn.get('raw_quote'))
                 sn['notice'] = _san(sn.get('notice'))
+            for mc in sb.get('media_candidates') or []:
+                mc['caption'] = _san(mc.get('caption'))
+                mc['indicator_name'] = _san(mc.get('indicator_name'))
+
+    for idx_sb, sb in enumerate(s5_blocks, start=1):
+        sb['bookmark_name'] = f"bg_resp_{idx_sb:03d}"
+
+    if scope_clean == 'full':
+        for r in s4_blocks:
+            hit = _match_deviation_to_s5_target(r, s5_blocks)
+            if hit:
+                r['target_section_id'] = hit['target_section_id']
+                r['target_heading'] = hit['target_heading']
+                r['target_bookmark'] = hit['target_bookmark']
+            else:
+                r['target_section_id'] = None
+                r['target_heading'] = None
+                r['target_bookmark'] = None
 
     sec_scoring_title = (
         f"第二部分 {_san(raw_target_topic)}（专项高分应答方案）"
@@ -1919,6 +2110,7 @@ def compose_bid_blueprint(
         'target_section_topic': raw_target_topic if scope_clean == 'section' else None,
         'density_preset': density_clean,
         'table_density': tbl_density_clean,
+        'bid_role': bid_role_clean,
         'section_count': len(sections),
         'required_cert_count': 0 if scope_clean == 'section' else len(matched_certs),
         'deviation_row_count': 0 if scope_clean == 'section' else len(s4_blocks),
@@ -1966,6 +2158,7 @@ def compose_bid_blueprint(
         target_section_guidance=guidance_clean if scope_clean == 'section' else None,
         density_preset=density_clean,
         table_density=tbl_density_clean,
+        bid_role=bid_role_clean,
         tender_scoring_focus=tender_scoring_focus,
     )
 
@@ -2141,7 +2334,7 @@ def _add_doc_heading(
     heading_font_zh: str,
     accent_rgb: RGBColor,
     plain_blind: bool = False,
-) -> None:
+) -> Any:
     style_name = f"Heading {level}"
     if style_name in doc.styles:
         h = doc.add_heading('', level=level)
@@ -2151,6 +2344,225 @@ def _add_doc_heading(
     r = h.add_run(text)
     sz = 15.0 if level == 1 else (12.5 if level == 2 else 11.5)
     _set_run_font(r, name_zh=heading_font_zh, size_pt=sz, bold=not plain_blind, color=accent_rgb, plain_blind=plain_blind)
+    return h
+
+
+def _scan_max_bookmark_id(doc: Document) -> int:
+    """E52：扫描文档正文与所有页眉页脚已有 w:bookmarkStart/End 的最大整型 w:id，防母版套打冲突。"""
+    max_id = 0
+    roots: list[Any] = [doc.element]
+    seen_ids: set[int] = {id(doc.element)}
+    for sec in doc.sections:
+        for attr in (
+            'header',
+            'footer',
+            'first_page_header',
+            'first_page_footer',
+            'even_page_header',
+            'even_page_footer',
+        ):
+            hf = getattr(sec, attr, None)
+            el = getattr(hf, '_element', None)
+            if el is not None and id(el) not in seen_ids:
+                seen_ids.add(id(el))
+                roots.append(el)
+    for root in roots:
+        for tag_name in ('w:bookmarkStart', 'w:bookmarkEnd'):
+            for bm in root.iter(qn(tag_name)):
+                raw_id = bm.get(qn('w:id'))
+                if raw_id is None:
+                    continue
+                try:
+                    val = int(str(raw_id).strip())
+                    if val > max_id:
+                        max_id = val
+                except (ValueError, TypeError):
+                    continue
+    return max(0, max_id)
+
+
+def _next_bookmark_id(counter: list[int]) -> int:
+    counter[0] += 1
+    return counter[0]
+
+
+def _sanitize_bookmark_name(raw_name: Any, fallback: str = 'bg_resp_001') -> str:
+    clean = re.sub(r'[^A-Za-z0-9_]', '_', str(raw_name or '').strip())
+    if not clean or clean[0].isdigit():
+        clean = f"bm_{clean}" if clean else fallback
+    return clean[:40]
+
+
+def _attach_ooxml_bookmark(para, *, bookmark_id: int, bookmark_name: str) -> None:
+    p_el = para._p
+    clean_name = _sanitize_bookmark_name(bookmark_name)
+    bm_start = OxmlElement('w:bookmarkStart')
+    bm_start.set(qn('w:id'), str(bookmark_id))
+    bm_start.set(qn('w:name'), clean_name)
+    bm_end = OxmlElement('w:bookmarkEnd')
+    bm_end.set(qn('w:id'), str(bookmark_id))
+    pPr = p_el.find(qn('w:pPr'))
+    if pPr is not None:
+        p_el.insert(list(p_el).index(pPr) + 1, bm_start)
+    else:
+        p_el.insert(0, bm_start)
+    p_el.append(bm_end)
+
+
+def _append_pageref_field(
+    para,
+    *,
+    bookmark_name: str,
+    fallback_text: str = '待更新',
+    font_zh: str = '仿宋',
+    size_pt: float = 8.5,
+    plain_blind: bool = False,
+) -> None:
+    clean_name = _sanitize_bookmark_name(bookmark_name)
+    r_prefix = para.add_run('第 ')
+    _set_run_font(r_prefix, name_zh=font_zh, size_pt=size_pt, color=_COLOR_NAVY, plain_blind=plain_blind)
+
+    r_begin = para.add_run()
+    fld_begin = OxmlElement('w:fldChar')
+    fld_begin.set(qn('w:fldCharType'), 'begin')
+    r_begin._r.append(fld_begin)
+
+    r_instr = para.add_run()
+    instr = OxmlElement('w:instrText')
+    instr.set(qn('xml:space'), 'preserve')
+    instr.text = f" PAGEREF {clean_name} \\h "
+    r_instr._r.append(instr)
+
+    r_sep = para.add_run()
+    fld_sep = OxmlElement('w:fldChar')
+    fld_sep.set(qn('w:fldCharType'), 'separate')
+    r_sep._r.append(fld_sep)
+
+    r_val = para.add_run(fallback_text)
+    _set_run_font(r_val, name_zh=font_zh, size_pt=size_pt, color=_COLOR_NAVY, plain_blind=plain_blind)
+
+    r_end = para.add_run()
+    fld_end = OxmlElement('w:fldChar')
+    fld_end.set(qn('w:fldCharType'), 'end')
+    r_end._r.append(fld_end)
+
+    r_suffix = para.add_run(' 页')
+    _set_run_font(r_suffix, name_zh=font_zh, size_pt=size_pt, color=_COLOR_NAVY, plain_blind=plain_blind)
+
+
+def _ensure_docx_update_fields(doc: Document) -> None:
+    """E52：注入 word/settings.xml <w:updateFields w:val=\"true\"/>，提示 Word/WPS 打开时自动刷新域。"""
+    settings_el = doc.settings.element
+    upd = settings_el.find(qn('w:updateFields'))
+    if upd is None:
+        upd = OxmlElement('w:updateFields')
+        settings_el.append(upd)
+    upd.set(qn('w:val'), 'true')
+
+
+def _add_picture_safe(run, img_path: Path, *, width_in: float = 5.2) -> None:
+    if img_path.suffix.lower() == '.webp':
+        from PIL import Image
+
+        buf = io.BytesIO()
+        with Image.open(str(img_path)) as im:
+            im.convert('RGB').save(buf, format='PNG')
+        buf.seek(0)
+        run.add_picture(buf, width=Inches(width_in))
+        return
+    run.add_picture(str(img_path), width=Inches(width_in))
+
+
+def _render_chapter_media_candidates(
+    doc: Document,
+    media_candidates: list[dict[str, Any]],
+    *,
+    font_zh: str,
+    font_size: float,
+    is_blind: bool,
+    hide_media: bool,
+    tenant_id: Optional[int] = None,
+    media_dir: Optional[str | Path] = None,
+) -> None:
+    if not media_candidates:
+        return
+    for fig_idx, mc in enumerate(media_candidates, start=1):
+        if not isinstance(mc, dict):
+            continue
+        caption = str(mc.get('caption') or mc.get('indicator_name') or '功能点截图').strip()
+        ind_name = str(mc.get('indicator_name') or '').strip()
+        label = f"{caption}（{ind_name}）" if ind_name and ind_name not in caption else caption
+        if hide_media:
+            _add_styled_paragraph(
+                doc,
+                f"[暗标模式纯文字占位：已按暗标规则隐去配图（{label}）]",
+                font_zh=font_zh,
+                font_size=max(9.0, font_size - 1.5),
+                plain_blind=is_blind,
+            )
+            continue
+
+        if not mc.get('selected'):
+            _add_styled_paragraph(
+                doc,
+                f"[待人工插图：{label}]",
+                font_zh=font_zh,
+                highlight_manual=True,
+                font_size=max(9.0, font_size - 1.5),
+                plain_blind=is_blind,
+            )
+            continue
+
+        img_path: Optional[Path] = None
+        if tenant_id is not None:
+            try:
+                img_path = resolve_indicator_media_file(
+                    tenant_id,
+                    str(mc.get('line') or ''),
+                    str(mc.get('indicator_id') or ''),
+                    str(mc.get('asset_id') or ''),
+                    media_dir=media_dir,
+                )
+            except Exception:
+                img_path = None
+
+        if img_path is None:
+            _add_styled_paragraph(
+                doc,
+                f"[待人工插图：{label}（未定位到租户配图文件，请核对指标库）]",
+                font_zh=font_zh,
+                highlight_manual=True,
+                font_size=max(9.0, font_size - 1.5),
+                plain_blind=is_blind,
+            )
+            continue
+
+        try:
+            p_pic = doc.add_paragraph()
+            p_pic.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            _apply_para_spacing(p_pic, space_before=6, space_after=4)
+            _add_picture_safe(p_pic.add_run(), img_path, width_in=5.2)
+
+            p_cap = doc.add_paragraph()
+            p_cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            _apply_para_spacing(p_cap, space_before=2, space_after=6)
+            r_cap = p_cap.add_run(f"图 {fig_idx}：{label}")
+            _set_run_font(
+                r_cap,
+                name_zh=font_zh,
+                size_pt=9.5,
+                color=_COLOR_MUTED,
+                plain_blind=is_blind,
+            )
+        except Exception:
+            _add_styled_paragraph(
+                doc,
+                f"[待人工插图：{label}（截图渲染失败，请手工粘贴原图）]",
+                font_zh=font_zh,
+                highlight_manual=True,
+                font_size=max(9.0, font_size - 1.5),
+                plain_blind=is_blind,
+            )
 
 
 # ── E46 · 企业自有 `.docx` 母版占位符扫描、跨 Run 保样替换与锚点防重插引擎 ──
@@ -2360,6 +2772,9 @@ def _render_blueprint_section(
     hdr_bg: str,
     is_blind: bool,
     hide_media: bool,
+    tenant_id: Optional[int] = None,
+    media_dir: Optional[str | Path] = None,
+    bm_counter: Optional[list[int]] = None,
 ) -> None:
     """将单个 BlueprintSection 渲染追加至目标 Document（供默认排版与母版套打复用）。"""
     def _run(run, *, name_zh: str = font_zh, size_pt: float = 10.5, bold: bool = False, color: Optional[RGBColor] = None) -> None:
@@ -2565,18 +2980,18 @@ def _render_blueprint_section(
     elif slot_type == 'deviation_table':
         dev_rows = [b for b in blocks if b.get('kind') == 'deviation_row']
         if dev_rows:
-            tbl = doc.add_table(rows=1, cols=5)
+            tbl = doc.add_table(rows=1, cols=6)
             _apply_table_grid_style(tbl)
             tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-            col_w = (0.55, 0.95, 2.2, 1.75, 0.85)
-            for i, h in enumerate(('序号', '条款号', '招标实质性要求', '我方响应（初稿）', '偏离状态')):
+            col_w = (0.45, 0.85, 1.95, 1.50, 0.70, 0.85)
+            for i, h in enumerate(('序号', '条款号', '招标实质性要求', '我方响应（初稿）', '偏离状态', '投标响应页码')):
                 c = tbl.rows[0].cells[i]
                 _style_table_cell(c, width_in=col_w[i])
                 _shade(c, hdr_bg)
                 _run(c.paragraphs[0].add_run(h), name_zh=heading_font, size_pt=9.5, bold=True, color=_COLOR_NAVY)
             for b in dev_rows:
                 rc = tbl.add_row().cells
-                for i in range(5):
+                for i in range(6):
                     _style_table_cell(rc[i], width_in=col_w[i])
                 _run(rc[0].paragraphs[0].add_run(str(b.get('seq') or '')), name_zh=font_zh, size_pt=9.0)
                 _run(rc[1].paragraphs[0].add_run(str(b.get('clause_no') or '')), name_zh=font_zh, size_pt=9.0)
@@ -2587,13 +3002,26 @@ def _render_blueprint_section(
                 if is_hl:
                     r_resp.font.highlight_color = WD_COLOR_INDEX.YELLOW
                 _run(rc[4].paragraphs[0].add_run(str(b.get('deviation') or '')), name_zh=font_zh, size_pt=9.0)
+                bm_target = str(b.get('target_bookmark') or '').strip()
+                if bm_target:
+                    _append_pageref_field(
+                        rc[5].paragraphs[0],
+                        bookmark_name=bm_target,
+                        fallback_text='按F9更新',
+                        font_zh=font_zh,
+                        size_pt=8.5,
+                        plain_blind=is_blind,
+                    )
+                else:
+                    _run(rc[5].paragraphs[0].add_run('[待人工核对页码]'), name_zh=font_zh, size_pt=8.5, color=_COLOR_MUTED)
         else:
             _add_styled_paragraph(doc, '[待人工补充：请结合第四章技术与商务要求核填偏离表]', font_zh=font_zh, highlight_manual=True, plain_blind=is_blind)
 
     elif slot_type == 'scoring_response_outline':
+        local_bm_counter = bm_counter if bm_counter is not None else [_scan_max_bookmark_id(doc)]
         for b in blocks:
             if b.get('kind') == 'ai_chapter':
-                _add_doc_heading(
+                h_para = _add_doc_heading(
                     doc,
                     f"{b.get('chapter_no', '')} {b.get('title', '')}".strip(),
                     level=2,
@@ -2601,6 +3029,12 @@ def _render_blueprint_section(
                     accent_rgb=accent_rgb,
                     plain_blind=is_blind,
                 )
+                if b.get('bookmark_name'):
+                    _attach_ooxml_bookmark(
+                        h_para,
+                        bookmark_id=_next_bookmark_id(local_bm_counter),
+                        bookmark_name=str(b['bookmark_name']),
+                    )
                 covered = b.get('covered_topics') or []
                 if covered:
                     _add_styled_paragraph(
@@ -2661,11 +3095,21 @@ def _render_blueprint_section(
                     _shade(cell, 'F8FAFC')
                     _run(cell.paragraphs[0].add_run(str(sn.get('notice') or '') + '\n'), name_zh=font_zh, size_pt=9.0, bold=True, color=_COLOR_AMBER)
                     _run(cell.add_paragraph().add_run(str(sn.get('snippet') or '')), name_zh=font_zh, size_pt=9.0, color=_COLOR_MUTED)
+                _render_chapter_media_candidates(
+                    doc,
+                    list(b.get('media_candidates') or []),
+                    font_zh=font_zh,
+                    font_size=font_size,
+                    is_blind=is_blind,
+                    hide_media=hide_media,
+                    tenant_id=tenant_id,
+                    media_dir=media_dir,
+                )
                 continue
 
             if b.get('kind') != 'scoring_topic':
                 continue
-            _add_doc_heading(
+            h_topic = _add_doc_heading(
                 doc,
                 f"{b.get('title')}（{b.get('score_points')}）",
                 level=2,
@@ -2673,6 +3117,12 @@ def _render_blueprint_section(
                 accent_rgb=accent_rgb,
                 plain_blind=is_blind,
             )
+            if b.get('bookmark_name'):
+                _attach_ooxml_bookmark(
+                    h_topic,
+                    bookmark_id=_next_bookmark_id(local_bm_counter),
+                    bookmark_name=str(b['bookmark_name']),
+                )
             if b.get('tender_quote'):
                 _add_styled_paragraph(
                     doc,
@@ -2702,6 +3152,16 @@ def _render_blueprint_section(
                 _run(p_notice.add_run(str(sn.get('notice') or '') + '\n'), name_zh=font_zh, size_pt=9.0, bold=True, color=_COLOR_AMBER)
                 p_snip = cell.add_paragraph()
                 _run(p_snip.add_run(str(sn.get('snippet') or '')), name_zh=font_zh, size_pt=9.0, color=_COLOR_MUTED)
+            _render_chapter_media_candidates(
+                doc,
+                list(b.get('media_candidates') or []),
+                font_zh=font_zh,
+                font_size=font_size,
+                is_blind=is_blind,
+                hide_media=hide_media,
+                tenant_id=tenant_id,
+                media_dir=media_dir,
+            )
 
     elif slot_type == 'cert_ledger_appendix':
         for b in blocks:
@@ -2754,13 +3214,16 @@ def _export_with_company_template(
     accent_rgb: RGBColor,
     hdr_bg: str,
     output_path: str | Path,
+    tenant_id: Optional[int] = None,
+    media_dir: Optional[str | Path] = None,
 ) -> Path:
-    """E46：基于企业自有 `.docx` 母版套打生成投标初稿（跨 Run 保样替换 + 锚点防重插 + 缺字槽位兜底）。"""
+    """E46 + E52：基于企业自有 `.docx` 母版套打生成投标初稿（跨 Run 保样替换 + 锚点防重插 + 书签不冲突 + 图文与 PAGEREF 渲染）。"""
     tpl_p = Path(template_docx_path)
     if not tpl_p.is_file():
         raise FileNotFoundError(f"企业 Word 母版文件不存在：{template_docx_path}")
 
     doc = Document(str(tpl_p))
+    bm_counter = [_scan_max_bookmark_id(doc)]
     meta_mapping = {
         'project_name': _resolve_template_meta_value('project_name', bp.get('project_name')),
         'project_code': _resolve_template_meta_value('project_code', bp.get('project_code')),
@@ -2837,6 +3300,9 @@ def _export_with_company_template(
                     hdr_bg=hdr_bg,
                     is_blind=False,
                     hide_media=False,
+                    tenant_id=tenant_id,
+                    media_dir=media_dir,
+                    bm_counter=bm_counter,
                 )
             insert_end_idx = len(body_el) - (1 if has_trailing_sect else 0)
             new_elems = list(body_el)[insert_start_idx:insert_end_idx]
@@ -2868,8 +3334,12 @@ def _export_with_company_template(
                 hdr_bg=hdr_bg,
                 is_blind=False,
                 hide_media=False,
+                tenant_id=tenant_id,
+                media_dir=media_dir,
+                bm_counter=bm_counter,
             )
 
+    _ensure_docx_update_fields(doc)
     out_p = Path(output_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(out_p))
@@ -2881,6 +3351,8 @@ def export_composed_bid_docx(
     output_path: str | Path,
     *,
     template_docx_path: Optional[str | Path] = None,
+    tenant_id: Optional[int] = None,
+    media_dir: Optional[str | Path] = None,
 ) -> Path:
     """按 Skill `skill_layout` 规范渲染独立封面 + 原生目录/标题 + 洁净标书正文 `.docx`（支持 E43 暗标素颜与 E46 企业母版套打）。"""
     bp = blueprint.to_dict() if isinstance(blueprint, BidBlueprint) else dict(blueprint)
@@ -2927,6 +3399,8 @@ def export_composed_bid_docx(
             accent_rgb=accent_rgb,
             hdr_bg=hdr_bg,
             output_path=output_path,
+            tenant_id=tenant_id,
+            media_dir=media_dir,
         )
 
     def _run(run, *, name_zh: str = font_zh, size_pt: float = 10.5, bold: bool = False, color: Optional[RGBColor] = None) -> None:
@@ -2937,6 +3411,7 @@ def export_composed_bid_docx(
             _shade_cell(cell, fill_hex)
 
     doc = Document()
+    bm_counter = [_scan_max_bookmark_id(doc)]
     normal_style = doc.styles['Normal']
     normal_style.font.name = font_zh
     normal_style.font.size = Pt(font_size)
@@ -3105,11 +3580,15 @@ def export_composed_bid_docx(
             hdr_bg=hdr_bg,
             is_blind=is_blind,
             hide_media=hide_media,
+            tenant_id=tenant_id,
+            media_dir=media_dir,
+            bm_counter=bm_counter,
         )
 
     if is_blind:
         _strip_docx_ooxml_special_styles(doc)
 
+    _ensure_docx_update_fields(doc)
     out_p = Path(output_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(out_p))

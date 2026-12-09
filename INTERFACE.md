@@ -393,11 +393,7 @@ compose_bid_blueprint(
     task_title: Optional[str] = None,
     package_no: Optional[int] = None,
     compose_mode: str = 'skeleton_v1',  # 'skeleton_v1' | 'knowledge_draft_v2'
-    compose_scope: str = 'full',        # 'full' | 'section'（E45 单章专项补写模式）
-    target_section_topic: Optional[str] = None,
-    target_section_guidance: Optional[str] = None,
-    density_preset: str = 'standard',   # 'concise' | 'standard' | 'detailed'
-    table_density: str = 'rich',        # 'rich' | 'moderate' | 'none'
+    bid_role: str = 'backup',           # 'main' | 'backup'（E52 主标/副标编制提示定位）
     knowledge_provider: Optional[KnowledgeSnippetProvider] = None,
     knowledge_paths: Optional[list[str | Path]] = None,
     client: Any = None,
@@ -408,16 +404,16 @@ compose_bid_blueprint(
     blind_rules: Optional[list[str]] = None,        # _BLIND_RULE_KEYS 子集，默认 6 项全启
     blind_custom_words: Optional[list[str]] = None,
     bidder_hints: Optional[list[str]] = None,
-    compose_scope: str = 'full',
+    compose_scope: str = 'full',        # 'full' | 'section'（E45 单章专项补写模式）
     target_section_topic: Optional[str] = None,
     target_section_guidance: Optional[str] = None,
-    density_preset: str = 'standard',
-    table_density: str = 'rich',
+    density_preset: str = 'standard',   # 'concise' | 'standard' | 'detailed'
+    table_density: str = 'rich',        # 'rich' | 'moderate' | 'none'
     template_docx_path: Optional[str | Path] = None,
     progress_cb: Optional[Callable[[int, str], None]] = None,
     cancel_check: Optional[Callable[[], None]] = None,
 ) -> BidBlueprint
-# E38/E39/E41/E43/E45/E46 接线契约：① 报价栏强制 `[待人工填报金额...]`；② _UNGROUNDED_MONEY_RE / _UNGROUNDED_CONTRACT_RE 防金额/合同幻觉；
+# E38/E39/E41/E43/E45/E46/E52 接线契约：① 报价栏强制 `[待人工填报金额...]`；② _UNGROUNDED_MONEY_RE / _UNGROUNDED_CONTRACT_RE 防金额/合同幻觉；
 # ③ _plan_chapters_with_llm 覆盖率兜底守卫 + 剥离 eval_rule/评分细则串行与目录/投标须知程序噪音，
 #    _draft_chapter_with_llm 并发单章最多 3 次尝试自动重试 + 剥离重复章标题首行 + 表行放宽至 36；_draft_deviation_with_llm 分批 12 条覆盖全量待核对偏离行；
 #    第二部分同名证书按角色合并去重；
@@ -425,7 +421,8 @@ compose_bid_blueprint(
 #    透传 is_indicator_ref/scoring_ref 与自定义 notice 且跳过招标原文强制回引重对齐，并在 stats 记录 biz_line / use_indicator_library / indicator_matched_topics；
 # ⑤ E43：blind_bid_mode=True 时注入暗标 Prompt 铁律并执行保守 _apply_blind_bid_sanitization（含 reference_snippets 的 snippet/raw_quote/notice，仅确定性替换机构提示/自定义屏蔽词/手机邮箱，非明确历史业绩与外部编号不强改而入人工清单），并在 hide_logo_media 时隐去第二部分证照扫描图；
 # ⑥ E45：compose_scope='section' 时跳过整书封面/资格附页/报价表/整书偏离表，仅构建 [sec_section_anchor, sec_scoring, sec_appendix] 点对点专项方案并透出 tender_scoring_focus，支持 knowledge_paths 多参考附件与 IndicatorLibraryProvider 协同注入、density_preset 篇幅缩放及 table_density='none' 纯文字模式；
-# ⑦ E46：template_docx_path 非空且 blind_bid_mode=True 或 compose_scope='section' 时在核心与路由双端硬互斥拦截（422 BLIND_BID_TEMPLATE_CONFLICT / SECTION_COMPOSE_TEMPLATE_UNSUPPORTED）
+# ⑦ E46：template_docx_path 非空且 blind_bid_mode=True 或 compose_scope='section' 时在核心与路由双端硬互斥拦截（422 BLIND_BID_TEMPLATE_CONFLICT / SECTION_COMPOSE_TEMPLATE_UNSUPPORTED）；
+# ⑧ E52：bid_role 写入 stats['bid_role']；s5_blocks 确定性挂载指标绑定候选图 media_candidates（默认 selected=False 防盲插）；在 s5_blocks 构建且完成 blind_bid_mode _san() 脱敏后，确定性完成 s4_blocks 偏离行到 s5_blocks 目标章节与 bookmark_name（bg_resp_NNN）及脱敏 target_heading 映射
 
 inspect_docx_template(template_path: str | Path) -> dict[str, Any]
 # E46：0-OCR 扫描企业 `.docx` 母版正文、cell._tc 去重表格与全部 Section 6 类页眉/页脚，返回 placeholders_detected / standard_meta_placeholders / content_anchors / unknown_placeholders / has_header_footer
@@ -435,12 +432,15 @@ export_composed_bid_docx(
     output_path: str | Path,
     *,
     template_docx_path: Optional[str | Path] = None,
+    tenant_id: Optional[int] = None,
+    media_dir: Optional[str | Path] = None,
 ) -> Path
 # 按 skill_layout 动态渲染独立居中封面（gov_clean/navy_business/tech_modern）、原生 Heading 1/2/3 与可选 TOC 域、
 # XML 表格列宽与单元格边距；E39 起第二部分输出「2.0 资格总览索引表 + 2.1~2.N 逐项独立附页（自动嵌台账 PNG/JPG 原件扫描图，PDF 示装订框，缺失示 A4 全幅粘贴框）」；
 # E43：blind_bid_mode=True 时强制素颜输出（去装饰封面、清空页眉页脚、blind_toc_forbidden 时跳过 TOC \o、隐去 word/media/、并调用 _strip_docx_ooxml_special_styles 剥离 word/document.xml 与 word/styles.xml 全部 w:shd/b/i/u/highlight 并强制纯黑 000000）；
 # E45：compose_scope='section' 时跳过整书封面与目录页，输出轻量专项章节抬头并同样兼容暗标素颜剥离；
 # E46：template_docx_path 非空时基于企业母版跨 <w:r> Run 拆分保样替换 {{project_name}}/{{project_code}}/{{buyer_name}}/{{open_date}}（缺失回退 `[待人工填报：...]` 无裸花括号），支持 {{BIDGUARD_BODY}}/{{BIDGUARD_PRICE}}/{{BIDGUARD_DEVIATION}}/{{BIDGUARD_CERTS}} 原位防重插（缺省文末分页追加）；
+# E52：写入偏离表第 6 列（`PAGEREF bg_resp_NNN \h` 原生域），第五部分章节注入成对书签（扫描已有 w:bookmarkStart/End 最大整型 id 后从 max_id+1 起增，兼顾 E46 母版不冲突）并注入 settings.xml `<w:updateFields w:val="true"/>`；已勾选 media_candidates（非 hide_media）居中嵌图带图题，未选留 `[待人工插图：...]`；
 # 依据 append_checklist_at_end 控制是否将内部待核对清单附于文末
 
 # core/redline.py —— 原位无损修订 Clean 定稿导出
@@ -503,18 +503,20 @@ sanitize_chat_messages(messages: list[Any], *, mask_contacts: Optional[bool] = N
 # 深拷贝 OpenAI messages 列表（仅脱敏 text/tool_calls 文本，完整保留 E24 image_url 多模态结构）
 ```
 
-### 1.15 E41 / E45 双业务线专精指标与常见指标标准应答库（`core/indicator_library.py`）
+### 1.15 E41 / E45 / E52 双业务线专精指标、图文强绑定与常见指标标准应答库（`core/indicator_library.py`）
 
 ```python
-# core/indicator_library.py —— 0-Token 三层+自定义业务线指标检索 + 防报价硬锁 + 在线 CRUD 与人工终审签批
+# core/indicator_library.py —— 0-Token 三层+自定义业务线指标检索 + 防报价硬锁 + 在线 CRUD、终审签批与租户隔离图文绑定
 validate_indicator_line_key(line: Any) -> str                # '^[a-z][a-z0-9_]{1,23}$' 防路径穿越
 normalize_skill_biz_line(raw: Any) -> str                    # 'general' | 'security' | 'maas' | 自定义业务线标识
 resolve_target_entry_lines(biz_line: Any) -> tuple[str, ...] # security->('security','common'); maas->('maas','common'); custom->(custom,'common'); general->('common',)
 load_indicator_library(biz_line: str = 'general', *, library_dir: Optional[str | Path] = None) -> list[dict[str, Any]]
-get_biz_line_indicator_overview(biz_line: str = 'general', *, library_dir: Optional[str | Path] = None) -> dict[str, Any]
-# 返回业务线概览、review_status、line_scoring_summary（典型评分权重参考）与全部指标条目（含 scoring_ref / param_slots）
+get_biz_line_indicator_overview(biz_line: str = 'general', *, library_dir: Optional[str | Path] = None,
+                                tenant_id: Optional[int] = None, media_dir: Optional[str | Path] = None) -> dict[str, Any]
+# 返回业务线概览、review_status、line_scoring_summary 与全部指标条目（含 scoring_ref / param_slots；传入 tenant_id 时叠加该租户 media_assets）
 
-list_indicator_lines(*, library_dir: Optional[str | Path] = None) -> list[dict[str, Any]]
+list_indicator_lines(*, library_dir: Optional[str | Path] = None,
+                         tenant_id: Optional[int] = None, media_dir: Optional[str | Path] = None) -> list[dict[str, Any]]
 create_indicator_line(line_key: Optional[str] = None, display_name: str = '', description: str = '',
                       line_scoring_summary: Optional[list[dict[str, Any]]] = None, *,
                       line: Optional[str] = None, library_dir: Optional[str | Path] = None) -> dict[str, Any]
@@ -526,12 +528,22 @@ delete_indicator_entry(line_key: Optional[str] = None, indicator_id: str = '', *
 approve_indicator_line(line_key: Optional[str] = None, reviewed_by: str = 'admin', *,
                        line: Optional[str] = None, review_note: Optional[str] = None,
                        library_dir: Optional[str | Path] = None) -> dict[str, Any]
-# E45 在线维护与人工终审：所有写入字段强制执行 sanitize_indicator_text（_BID_MONEY_RE 金额防造假锁，禁止绕过）并 os.replace 原子写盘；
-# 若业务线已 approved 且条目 content_hash 发生变更，自动打回 pending_human_review
+
+# E52 租户隔离指标配图管理（受控落盘 data/indicator_media/{tenant_id}/，caption/feature_tags 强制过 _BID_MONEY_RE 锁）：
+attach_indicator_media(tenant_id: int, line: str, indicator_id: str, filename: str, raw_bytes: bytes, *,
+                       caption: str = '', feature_tags: Optional[Sequence[str] | str] = None,
+                       library_dir: Optional[str | Path] = None, media_dir: Optional[str | Path] = None) -> dict[str, Any]
+list_indicator_media_for_tenant(tenant_id: int, *, line: Optional[str] = None, indicator_id: Optional[str] = None,
+                                    media_dir: Optional[str | Path] = None) -> dict[tuple[str, str], list[dict[str, Any]]]
+delete_indicator_media(tenant_id: int, line: str, indicator_id: str, asset_id: str, *,
+                           media_dir: Optional[str | Path] = None) -> bool
+purge_indicator_entry_media(line: str, indicator_id: str, *, tenant_id: Optional[int] = None,
+                                media_dir: Optional[str | Path] = None) -> int
+resolve_indicator_media_file(tenant_id: int, line: str, indicator_id: str, asset_id: str, *,
+                                 media_dir: Optional[str | Path] = None) -> Path
 
 class IndicatorLibraryProvider:  # 实现 KnowledgeSnippetProvider 协议（has_documents / retrieve）
-    # 0-Token BM25 + 同义词扩展 + keywords/category 精确门控；严格跨业务线隔离（专精线仅命中 line+common）；
-    # 片段携带 [公司标准应答参考｜...] 与 [评分标准参考]；严格禁止具体投标报价金额数字
+    # 接受可选 tenant_id / media_dir，命中片段透出 media_assets（不含宿主绝对路径）供 compose_bid_blueprint 挂载候选配图槽
     ...
 
 class CompositeKnowledgeSnippetProvider:
@@ -636,6 +648,7 @@ export_score_estimate_docx(
 - E49 F1/F4 极速防卡死与双书传反拦截：`POST /api/checks` 新增可选 `ignore_role_check: bool = Form(default=False)`，上传期以 `ocr_images=False` 一次性解析并复用于传反检测与脱敏计数；命中双侧强倒挂立即回滚事务、清理上传临时目录并返回 `HTTP 422 (detail.code='ROLE_REVERSED', tender_filename, bid_filename, tender_detected_role, bid_detected_role, tender_evidence, bid_evidence, ...)`；前端 `checksApi.create` 增加可选 `ignoreRoleCheck?: boolean`，`CheckTaskList.vue` 经现有 `ElMessageBox.confirm` 提供「一键互换并创建」与「仍按原顺序强制创建」；`backend/worker.py` 为 `_on_f4_progress` 补齐 5 秒节流 `_emit_stage` 心跳并落库 F1 `>3000` 字 `NEED_MANUAL` 告警（`source_module='F1'`）；`core/hybrid_retriever.py` 对 L2 Embedding 启用 `batch_size=32` 分片调用；
 - E46 企业自有 `.docx` 母版上传与样式套打：`backend/schemas.py` 新增 `ComposerTemplateOut`/`ComposerTemplateListOut` 并扩展 `ComposeDraftSummaryOut`（`template_id`/`template_name`）；`backend/routers/composer.py` 新增 `GET /api/composer/templates`、`POST /api/composer/templates`（1MB 分块流式限流 50MB、ZIP `PK\x03\x04` 魔数校验、0-OCR `inspect_docx_template` 扫描、租户目录 `data/composer_templates/{tenant_id}/` + `manifest.json` 原子落盘并禁止外泄宿主路径）与 `DELETE /api/composer/templates/{template_id}`（跨租户 404）；`POST /api/composer/generate` 新增 `template_id` 并置入双端硬互斥守卫（与 `blind_bid_mode=True` 返回 `422 BLIND_BID_TEMPLATE_CONFLICT`、与 `compose_scope='section'` 返回 `422 SECTION_COMPOSE_TEMPLATE_UNSUPPORTED`）；
 - E51 查重分组、可视化直跳对照与公开围标规则扩充：`backend/models.py` 为 `SimilarityReport` 新增 `custom_keywords_json` 与 `analysis_meta_json`（经 `_E51_SIMILARITY_NEW_COLS` 接入 `ensure_similarity_reports_columns` 与 `apply_sqlite_pragmas` 平滑迁移）；`backend/routers/similarity.py` `POST /api/similarity/compare` 新增 `groups_json` / `custom_keywords` 并在落盘与 `db.flush()` 前完成 `422 NO_COMPARABLE_GROUP` 校验（单文件组跳过不报错）、`POST /api/similarity/{id}/rerun` 保留 `group_name`/`custom_keywords` 且清理旧 `media/`、`GET /api/similarity/{id}/export` 透传 `analysis_meta_json`、新增 `GET /api/similarity/{id}/media/{image_key}`（租户隔离、`^[0-9a-f]{12,64}\.[a-z0-9]{2,5}$` 与 `is_relative_to` 穿越拦截、`nosniff` 及非网页预览格式转 `octet-stream` 下载）；`DELETE /api/similarity/{id}` 连同 `upload_dir/media` 级联删盘；
+- E52 技术指标图文强绑定与偏离表正文 `PAGEREF` 动态页码：`backend/routers/composer.py` `/indicators` 与 `/indicators/lines` 透传当前 `tenant_id`、`POST /generate` 新增 `bid_role`（`'main'|'backup'`）与 `IndicatorLibraryProvider(..., tenant_id=tenant_id)`、`DELETE /indicators/entries/{indicator_id}` 连带调用 `purge_indicator_entry_media(..., tenant_id=None)` 清理全部租户孤儿截图；新增 `POST/DELETE /api/composer/indicators/entries/{indicator_id}/media`（`Depends(get_current_user)` + 严格 `tenant_id` 隔离 + `AuditLog`）、`GET /api/composer/indicators/media/{line}/{indicator_id}/{asset_id}`（租户鉴权、`nosniff`、防穿越）、`PUT /api/composer/drafts/{draft_id}/media-selections`（深拷贝 `blueprint_json` + `flag_modified` 并清缓存 `.docx`）；`GET /api/composer/drafts/{draft_id}/download` 触发按需重导前先内存深拷贝并从 `CompanyCertificate` 按 `matched_cert_id` 回填 `attachment_path`（`hide_media` 跳过，绝不写回 DB）且透传 `tenant_id=tenant_id` 保留 E39 证照图与 E52 选图；
 - 其余鉴权、多租户隔离、SSE 进度流、文件存储布局与统一错误格式约定保持不变。
 
 ---
@@ -686,3 +699,4 @@ export_score_estimate_docx(
 | 2026-11-24 | E49 F1/F4 极速防卡死与双书传反拦截卡：`core/tender_extractor.py` 对 `Pattern C` 超长块按子节头/换行句号收口 `<=1800` 字并新增 0-Token `detect_tender_bid_role` / `check_tender_bid_role_swap`（前 25,000 字剥离招标空白格式章）；`core/tender_llm.py` 判定窗 `<=2000` 字囊括全部后果句、`>=800` 字免默写直留原文、单条 `except Exception` 降级透传 `BaseException`、`>3000` 字标 `need_manual`；`core/llm_gateway.py` 扩展 `chat(..., timeout, max_retries, retry_on_timeout)` 与 `embed(..., timeout=15.0)`（隔离 E40 三出口并保 E22/E24/E47 400 自愈）；`core/response_checker.py` 压缩去重 Prompt 且必保 E48 前提条件句、长条款直留 `raw_req_quote`、默认 `BIDGUARD_F4_CONCURRENCY=8`、F1/F4 统一读取 `BIDGUARD_BATCH_LLM_TIMEOUT`（默认 `45.0s` + `retry_on_timeout=False`）；`core/hybrid_retriever.py` 增加 `batch_size=32` 向量分片；`backend/worker.py` 补 `_on_f4_progress` 5 秒心跳与 F1 `NEED_MANUAL` 落库；`backend/routers/checks.py` 新增 `ignore_role_check` 与 `422 ROLE_REVERSED`；前端 `types.ts`/`index.ts`/`CheckTaskList.vue` 接入一键互换（零模板新组件） | 实现 + 验收 |
 | 2026-11-24 | E46 F8 企业自有 `.docx` 母版上传与样式套打卡：`core/bid_composer.py` 新增 `inspect_docx_template`（正文/`cell._tc` 表格/6 类页眉页脚 0-OCR 占位符扫描）、`_replace_placeholders_in_paragraph` 跨 `<w:r>` 保样替换与 `[待人工填报：...]` 缺省兜底、`_render_blueprint_section` 与 `_export_with_company_template`（`{{BIDGUARD_*}}` 原位防重插 + 无锚点文末分页追加 + 缺失样式兜底）及 `blind_bid_mode` / `compose_scope='section'` 互斥守卫；`backend/schemas.py` + `backend/routers/composer.py` 新增 `/api/composer/templates` CRUD（流式 50MB 限流/`PK\x03\x04` 校验/租户目录隔离/`manifest.json` 原子写盘）与 `/generate` `template_id` 双端 `422` 硬互斥；前端 `types.ts`/`index.ts`/`BidComposerView.vue` 完成母版管理与互斥联动（零新增 Element Plus 组件） | 实现 + 验收 |
 | 2026-12-09 | E51 查重分组、可视化直跳对照与公开围标规则扩充卡：`core/bid_similarity.py` 扩展 `extract_file_fingerprint`（纯只读采入扩展名统一小写+`jpeg->jpg`、`previewable`、尺寸/页码/`r:embed` 偏移、`app.xml` `template` 与 `w:ins`/`w:del`/`comments` 修订作者）、`analyze_bid_similarity`（`group_name` 同组配对+单文件组跳过、`custom_keywords` 上限 50 词脱敏上下文、`media_output_dir` 按需落盘上限 60 组+`truncated`、`CUSTOM_KEYWORD_COLLISION` / `SAME_DOC_TOOL_PRODUCER` / `SAME_REVISION_AUTHOR` / `ABNORMAL_ZERO_PRICE_SYNC` 护栏规则、`_find_shared_passages` 增补 60 字脱敏前后文）与 `export_similarity_report_docx`；`backend/models.py` 扩展 `SimilarityReport` `custom_keywords_json`/`analysis_meta_json` 及 `ensure_similarity_reports_columns` / `apply_sqlite_pragmas` 迁移；`backend/routers/similarity.py` + `schemas.py` 完成前置 `422 NO_COMPARABLE_GROUP`、重跑清理与恢复、`export` 透传、`/media/{image_key}` 鉴权拉取；前端 `types.ts`/`index.ts`/`SimilarityCheckView.vue` 完成目录批量导入（`.docx`/`.pdf`/`.txt`）、分组敏感词上传、总览直跳与左右原图/文本高亮对照 | 实现 + 验收 |
+| 2026-12-09 | E52 技术指标图文强绑定与偏离表动态页码卡：`core/indicator_library.py` 新增按 `tenant_id` 隔离的指标截图仓（`data/indicator_media/{tenant_id}/`，`jpeg->jpg` 归一、`caption`/`feature_tags` 强制过 `_BID_MONEY_RE` 防造假锁、`attach_indicator_media` / `list_indicator_media_for_tenant` / `delete_indicator_media` / `purge_indicator_entry_media` / `resolve_indicator_media_file`）并扩展 `IndicatorLibraryProvider`/`get_biz_line_indicator_overview`/`list_indicator_lines` 接收 `tenant_id`/`media_dir`；`core/bid_composer.py` 新增 `bid_role`（`'main'|'backup'`）、第五部分挂载 `media_candidates`（默认 `selected=False` 防盲插，确定性嵌图带图题或留占位槽，暗标严禁嵌图）、在 `s5_blocks` 构建且完成 `_san()` 脱敏后映射 `s4_blocks` 偏离表目标章节与 `bg_resp_NNN` 书签，以及 `export_composed_bid_docx`/`_export_with_company_template` 新增 `tenant_id`/`media_dir` 参数、扫描现有 `w:bookmarkStart/End` 最大整型 `w:id` 从 `max_id+1` 注入成对书签、偏离表第 6 列写入原生 `PAGEREF` 域及 `settings.xml` `<w:updateFields w:val="true"/>`；`backend/routers/composer.py` + `schemas.py` 开放登录态租户媒体上传删除拉取端点、管理员全局删条跨租户清孤儿媒体、草稿 `PUT /media-selections`（深拷贝+`flag_modified`+清缓存）及 `/download` 按需重导内存回填 `CompanyCertificate.attachment_path`（`hide_media` 跳过）；前端 `types.ts`/`index.ts`/`RulesAndCertsView.vue`/`BidComposerView.vue` 完成自助截图管理、主副标切换、选图确认与偏离表正文引用展示 | 实现 + 验收 |

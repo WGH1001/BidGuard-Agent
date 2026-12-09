@@ -820,6 +820,28 @@ class IndicatorScoringRefOut(BaseModel):
     high_score_tips: str = ''
 
 
+class IndicatorMediaAssetOut(BaseModel):
+    asset_id: str
+    line: str = 'common'
+    indicator_id: str
+    caption: str = ''
+    feature_tags: list[str] = Field(default_factory=list)
+    filename: str = ''
+    ext: str = 'png'
+    size_bytes: int = 0
+    width: Optional[int] = None
+    height: Optional[int] = None
+    created_at: Optional[str] = None
+    media_url: str = ''
+
+
+class IndicatorMediaListOut(BaseModel):
+    line: str = 'common'
+    indicator_id: str
+    total: int = 0
+    items: list[IndicatorMediaAssetOut] = Field(default_factory=list)
+
+
 class IndicatorEntryOut(BaseModel):
     indicator_id: str
     line: str = 'common'
@@ -830,6 +852,7 @@ class IndicatorEntryOut(BaseModel):
     param_slots: list[str] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
     source_ref: str = ''
+    media_assets: list[IndicatorMediaAssetOut] = Field(default_factory=list)
 
 
 class LineScoringSummaryOut(BaseModel):
@@ -904,6 +927,18 @@ class IndicatorApproveRequest(BaseModel):
     review_note: Optional[str] = Field(default=None, max_length=500)
 
 
+class ComposerDraftMediaSelectionItem(BaseModel):
+    section_id: Optional[str] = Field(default=None, max_length=64)
+    block_id: Optional[str] = Field(default=None, max_length=64)
+    indicator_id: str = Field(..., min_length=1, max_length=64)
+    asset_id: str = Field(..., min_length=1, max_length=64)
+    selected: bool = True
+
+
+class ComposerDraftMediaSelectionsRequest(BaseModel):
+    selections: list[ComposerDraftMediaSelectionItem] = Field(default_factory=list, max_length=200)
+
+
 class ComposerTemplateOut(BaseModel):
     template_id: str
     name: str
@@ -936,6 +971,7 @@ class ComposeDraftSummaryOut(BaseModel):
     target_section_topic: Optional[str] = None
     density_preset: str = 'standard'
     table_density: str = 'rich'
+    bid_role: Literal['main', 'backup'] = 'backup'
     title: str
     status: str = 'completed'
     progress: int = 100

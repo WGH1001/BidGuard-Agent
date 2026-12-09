@@ -2,6 +2,7 @@
 """E37 + E38 · 第 13 组路由：/api/composer（写作 Skills 管理/GitHub·Gitee·本地导入 + 异步/AI 动态编制 + 取消/下载/清理）。"""
 from __future__ import annotations
 
+import copy
 from datetime import datetime, timezone
 import json
 import os
@@ -15,6 +16,7 @@ import uuid
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from backend.auth import AuthUser, get_current_user, record_audit, require_admin
 from backend.database import PROJECT_ROOT, get_db
@@ -34,6 +36,7 @@ from backend.schemas import (
     ComposerSkillUpsertRequest,
     ComposerTemplateListOut,
     ComposerTemplateOut,
+    ComposerDraftMediaSelectionsRequest,
     ComposeDraftDetailOut,
     ComposeDraftListOut,
     ComposeDraftSummaryOut,
@@ -43,6 +46,7 @@ from backend.schemas import (
     IndicatorLineCreateRequest,
     IndicatorLineDetailOut,
     IndicatorLineListOut,
+    IndicatorMediaAssetOut,
     OkResponse,
     SkillImportPreviewOut,
     SkillImportUrlRequest,
@@ -73,12 +77,18 @@ from core.composer_skills import (
 from core.indicator_library import (
     CompositeKnowledgeSnippetProvider,
     IndicatorLibraryProvider,
+    MAX_INDICATOR_MEDIA_BYTES,
     approve_indicator_line,
+    attach_indicator_media,
     create_indicator_line,
     delete_indicator_entry,
+    delete_indicator_media,
     get_biz_line_indicator_overview,
     list_indicator_lines,
+    list_indicator_media_for_tenant,
     normalize_skill_biz_line,
+    purge_indicator_entry_media,
+    resolve_indicator_media_file,
     upsert_indicator_entry,
 )
 
@@ -93,6 +103,13 @@ _COMPOSER_UPLOADS_ROOT = (PROJECT_ROOT / 'data' / 'uploads' / 'composer').resolv
 _COMPOSER_TEMPLATES_ROOT = (PROJECT_ROOT / 'data' / 'composer_templates').resolve()
 _COMPOSER_OUTPUT_ROOT = (PROJECT_ROOT / 'output' / 'composer').resolve()
 _DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+_INDICATOR_MEDIA_MIMES: dict[str, str] = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.bmp': 'image/bmp',
+}
 _TEMPLATE_MANIFEST_LOCK = threading.Lock()
 _SAFE_STEM_RE = re.compile(r'[^0-9A-Za-z\u4e00-\u9fff_-]+')
 
@@ -233,6 +250,7 @@ def _to_summary_out(row: BidComposeDraft) -> ComposeDraftSummaryOut:
         target_section_topic=(bp.get('target_section_topic') or stats.get('target_section_topic')),
         density_preset=str(bp.get('density_preset') or stats.get('density_preset') or 'standard'),
         table_density=str(bp.get('table_density') or stats.get('table_density') or 'rich'),
+        bid_role=('main' if str(bp.get('bid_role') or stats.get('bid_role') or 'backup').strip().lower() == 'main' else 'backup'),
         title=row.title,
         status=str(row.status or 'completed'),
         progress=int(row.progress if row.progress is not None else 100),
@@ -266,19 +284,22 @@ def _to_detail_out(row: BidComposeDraft) -> ComposeDraftDetailOut:
 @router.get('/indicators', response_model=BizLineIndicatorOverviewOut)
 def get_composer_indicators_overview(
     biz_line: str = 'general',
-    _current_user: AuthUser = Depends(get_current_user),
+    current_user: AuthUser = Depends(get_current_user),
 ) -> BizLineIndicatorOverviewOut:
-    """E41 + E45：按业务线（general/security/maas 或自定义业务线）预览常见/专精指标标准应答与典型评分标准参考。"""
-    overview = get_biz_line_indicator_overview(biz_line)
+    """E41 + E45 + E52：按业务线（general/security/maas 或自定义业务线）预览常见/专精指标标准应答与当前租户图文绑定信息。"""
+    overview = get_biz_line_indicator_overview(
+        biz_line,
+        tenant_id=int(current_user.tenant_id),
+    )
     return BizLineIndicatorOverviewOut(**overview)
 
 
 @router.get('/indicators/lines', response_model=IndicatorLineListOut)
 def get_indicator_lines_api(
-    _current_user: AuthUser = Depends(get_current_user),
+    current_user: AuthUser = Depends(get_current_user),
 ) -> IndicatorLineListOut:
-    """E45：列出全部业务线指标库文件（common / security / maas 及自定义业务线）、终审状态与待确认槽位数。"""
-    items = list_indicator_lines()
+    """E45 + E52：列出全部业务线指标库文件（common / security / maas 及自定义业务线）、终审状态、待确认槽位数及当前租户配图列表。"""
+    items = list_indicator_lines(tenant_id=int(current_user.tenant_id))
     return IndicatorLineListOut(
         total=len(items),
         items=[IndicatorLineDetailOut(**it) for it in items],
@@ -346,6 +367,14 @@ def create_indicator_entry_api(
         ) from exc
 
     entry_obj = res['entry']
+    media_map = list_indicator_media_for_tenant(
+        int(current_user.tenant_id),
+        line=str(res.get('line') or body.line),
+        indicator_id=str(entry_obj.get('indicator_id') or ''),
+    )
+    entry_obj['media_assets'] = list(
+        media_map.get((str(res.get('line') or body.line), str(entry_obj.get('indicator_id') or '')), [])
+    )
     record_audit(
         db,
         action='indicator_entry_create',
@@ -389,6 +418,14 @@ def update_indicator_entry_api(
         ) from exc
 
     entry_obj = res['entry']
+    media_map = list_indicator_media_for_tenant(
+        int(current_user.tenant_id),
+        line=str(res.get('line') or body.line),
+        indicator_id=str(entry_obj.get('indicator_id') or ''),
+    )
+    entry_obj['media_assets'] = list(
+        media_map.get((str(res.get('line') or body.line), str(entry_obj.get('indicator_id') or '')), [])
+    )
     record_audit(
         db,
         action='indicator_entry_update',
@@ -413,7 +450,7 @@ def delete_indicator_entry_api(
     current_user: AuthUser = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> OkResponse:
-    """E45：从指定业务线删除指标条目（仅 admin）。"""
+    """E45 + E52：从指定业务线删除指标条目（仅 admin），并跨全部租户清理该条目对应的孤儿截图。"""
     try:
         delete_indicator_entry(line=line, indicator_id=indicator_id)
     except (FileNotFoundError, KeyError) as exc:
@@ -427,15 +464,159 @@ def delete_indicator_entry_api(
             detail={'code': 'INVALID_INDICATOR_LINE', 'message': str(exc)},
         ) from exc
 
+    purged_media = purge_indicator_entry_media(
+        line=line,
+        indicator_id=indicator_id,
+        tenant_id=None,
+    )
     record_audit(
         db,
         action='indicator_entry_delete',
         tenant_id=int(current_user.tenant_id),
         user_id=current_user.get('id'),
         target=f"indicator:{line}:{indicator_id}",
-        detail_json={'line': line, 'indicator_id': indicator_id},
+        detail_json={
+            'line': line,
+            'indicator_id': indicator_id,
+            'purged_media_count': purged_media,
+        },
     )
     return OkResponse(ok=True, message=f"指标条目 {indicator_id} 已从 {line} 业务线删除")
+
+
+def _parse_indicator_media_tags(raw: Optional[str]) -> Optional[list[str] | str]:
+    if raw is None or not str(raw).strip():
+        return None
+    txt = str(raw).strip()
+    if txt.startswith('['):
+        try:
+            parsed = json.loads(txt)
+            if isinstance(parsed, list):
+                return [str(x) for x in parsed if x is not None]
+        except Exception:
+            pass
+    return txt
+
+
+@router.post('/indicators/entries/{indicator_id}/media', response_model=IndicatorMediaAssetOut)
+def upload_indicator_entry_media_api(
+    indicator_id: str,
+    file: UploadFile = File(...),
+    line: str = Form(default='common'),
+    caption: str = Form(default=''),
+    feature_tags: Optional[str] = Form(default=None),
+    current_user: AuthUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> IndicatorMediaAssetOut:
+    """E52：部门业务人员为指定指标条目上传/绑定功能系统截图（严格 tenant_id 隔离 + 魔数检验 + _BID_MONEY_RE 锁）。"""
+    tenant_id = int(current_user.tenant_id)
+    raw_bytes = read_upload_bytes_limited(
+        file,
+        max_bytes=MAX_INDICATOR_MEDIA_BYTES,
+        empty_message='上传的指标配图文件为空',
+        too_large_message='单张指标配图文件不能超过 20MB',
+    )
+    parsed_tags = _parse_indicator_media_tags(feature_tags)
+    try:
+        asset = attach_indicator_media(
+            tenant_id,
+            line,
+            indicator_id,
+            file.filename or 'screenshot.png',
+            raw_bytes,
+            caption=caption,
+            feature_tags=parsed_tags,
+        )
+    except (FileNotFoundError, KeyError) as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={'code': 'INDICATOR_NOT_FOUND', 'message': str(exc)},
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={'code': 'INVALID_INDICATOR_MEDIA', 'message': str(exc)},
+        ) from exc
+
+    record_audit(
+        db,
+        action='indicator_media_upload',
+        tenant_id=tenant_id,
+        user_id=current_user.get('id'),
+        target=f"indicator_media:{asset['line']}:{indicator_id}:{asset['asset_id']}",
+        detail_json={
+            'line': asset['line'],
+            'indicator_id': indicator_id,
+            'asset_id': asset['asset_id'],
+            'filename': asset['filename'],
+            'size_bytes': asset['size_bytes'],
+        },
+    )
+    return IndicatorMediaAssetOut(**asset)
+
+
+@router.delete('/indicators/entries/{indicator_id}/media/{asset_id}', response_model=OkResponse)
+def delete_indicator_entry_media_api(
+    indicator_id: str,
+    asset_id: str,
+    line: str = 'common',
+    current_user: AuthUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> OkResponse:
+    """E52：删除当前租户为指定指标条目绑定的单张功能截图。"""
+    tenant_id = int(current_user.tenant_id)
+    try:
+        delete_indicator_media(tenant_id, line, indicator_id, asset_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={'code': 'INDICATOR_MEDIA_NOT_FOUND', 'message': str(exc)},
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={'code': 'INVALID_INDICATOR_MEDIA', 'message': str(exc)},
+        ) from exc
+
+    record_audit(
+        db,
+        action='indicator_media_delete',
+        tenant_id=tenant_id,
+        user_id=current_user.get('id'),
+        target=f"indicator_media:{line}:{indicator_id}:{asset_id}",
+        detail_json={'line': line, 'indicator_id': indicator_id, 'asset_id': asset_id},
+    )
+    return OkResponse(ok=True, message='指标配图已解绑删除')
+
+
+@router.get('/indicators/media/{line}/{indicator_id}/{asset_id}')
+def get_indicator_media_file_api(
+    line: str,
+    indicator_id: str,
+    asset_id: str,
+    current_user: AuthUser = Depends(get_current_user),
+):
+    """E52：受租户鉴权与路径穿越防护保护的指标截图原件读取接口。"""
+    tenant_id = int(current_user.tenant_id)
+    try:
+        img_path = resolve_indicator_media_file(tenant_id, line, indicator_id, asset_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={'code': 'INDICATOR_MEDIA_NOT_FOUND', 'message': str(exc)},
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={'code': 'INVALID_INDICATOR_MEDIA', 'message': str(exc)},
+        ) from exc
+
+    mime = _INDICATOR_MEDIA_MIMES.get(img_path.suffix.lower(), 'application/octet-stream')
+    return FileResponse(
+        str(img_path),
+        media_type=mime,
+        headers={'X-Content-Type-Options': 'nosniff'},
+    )
 
 
 @router.post('/indicators/approve', response_model=IndicatorLineDetailOut)
@@ -990,6 +1171,7 @@ def generate_composed_draft(
     target_section_guidance: Optional[str] = Form(default=None),
     density_preset: str = Form(default='standard'),
     table_density: str = Form(default='rich'),
+    bid_role: str = Form(default='backup'),
     title: Optional[str] = Form(default=None),
     package_no: Optional[int] = Form(default=None),
     skill_id: Optional[int] = Form(default=None),
@@ -1041,6 +1223,12 @@ def generate_composed_draft(
     table_density_clean = (table_density or 'rich').strip().lower()
     if table_density_clean not in ('rich', 'moderate', 'none'):
         table_density_clean = 'rich'
+    bid_role_clean = (bid_role or 'backup').strip().lower()
+    if bid_role_clean not in ('main', 'backup'):
+        raise HTTPException(
+            status_code=422,
+            detail={'code': 'INVALID_BID_ROLE', 'message': f"非法主/副标定位: {bid_role_clean}，仅支持 main / backup"},
+        )
 
     parsed_blind_rules = _parse_blind_json_list(blind_rules_json, 'blind_rules_json')
     parsed_custom_words = _parse_blind_json_list(blind_custom_words_json, 'blind_custom_words_json')
@@ -1150,6 +1338,7 @@ def generate_composed_draft(
             'target_section_topic': topic_clean,
             'density_preset': density_clean,
             'table_density': table_density_clean,
+            'bid_role': bid_role_clean,
         },
         started_at=_utc_now(),
     )
@@ -1253,7 +1442,7 @@ def generate_composed_draft(
 
             effective_provider: Any = None
             if should_use_indicator_lib:
-                ind_provider = IndicatorLibraryProvider(biz_line=skill_biz_line)
+                ind_provider = IndicatorLibraryProvider(biz_line=skill_biz_line, tenant_id=tenant_id)
                 if saved_k_paths:
                     local_provider = LocalKnowledgeSnippetProvider(saved_k_paths, client=llm_client)
                     effective_provider = CompositeKnowledgeSnippetProvider([ind_provider, local_provider])
@@ -1283,6 +1472,7 @@ def generate_composed_draft(
                 target_section_guidance=guidance_clean,
                 density_preset=density_clean,
                 table_density=table_density_clean,
+                bid_role=bid_role_clean,
                 knowledge_provider=effective_provider,
                 knowledge_paths=saved_k_paths,
                 client=llm_client,
@@ -1306,12 +1496,13 @@ def generate_composed_draft(
             bp_stats['target_section_topic'] = topic_clean
             bp_stats['density_preset'] = density_clean
             bp_stats['table_density'] = table_density_clean
+            bp_stats['bid_role'] = bid_role_clean
 
             _COMPOSER_OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
             out_docx_abs = (_COMPOSER_OUTPUT_ROOT / f"{tenant_id}_{draft_id}_投标文件初稿骨架.docx").resolve()
             if not out_docx_abs.is_relative_to(_COMPOSER_OUTPUT_ROOT):
                 raise RuntimeError('非法输出路径')
-            export_composed_bid_docx(bp_dict, out_docx_abs, template_docx_path=tpl_abs)
+            export_composed_bid_docx(bp_dict, out_docx_abs, template_docx_path=tpl_abs, tenant_id=tenant_id)
             out_rel = out_docx_abs.relative_to(PROJECT_ROOT.resolve()).as_posix()
 
             # 持久化前剔除宿主机本地磁盘路径，避免 DB/API 暴露服务器存储结构
@@ -1464,13 +1655,86 @@ def get_composed_draft(
     return _to_detail_out(row)
 
 
+@router.put('/drafts/{draft_id}/media-selections', response_model=ComposeDraftDetailOut)
+def update_draft_media_selections(
+    draft_id: int,
+    body: ComposerDraftMediaSelectionsRequest,
+    current_user: AuthUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ComposeDraftDetailOut:
+    """E52：人工确认/取消章节配图选型（深拷贝 + flag_modified 并清缓存 .docx 触发按需重导）。"""
+    tenant_id = int(current_user.tenant_id)
+    row = _get_tenant_draft_or_404(db, draft_id, tenant_id)
+    if row.status in ('queued', 'running'):
+        raise HTTPException(
+            status_code=409,
+            detail={'code': 'COMPOSER_TASK_RUNNING', 'message': '标书初稿正在生成中，请完成后再确认配图'},
+        )
+
+    bp_copy = copy.deepcopy(row.blueprint_json or {})
+    updated_count = 0
+    for sel in body.selections:
+        sec_filter = str(sel.section_id or '').strip()
+        blk_filter = str(sel.block_id or '').strip()
+        target_ind = str(sel.indicator_id or '').strip()
+        target_aid = str(sel.asset_id or '').strip()
+        for sec in bp_copy.get('sections') or []:
+            if not isinstance(sec, dict):
+                continue
+            if sec_filter and str(sec.get('section_id') or '') != sec_filter:
+                continue
+            for blk in sec.get('content_blocks') or []:
+                if not isinstance(blk, dict):
+                    continue
+                if blk_filter:
+                    blk_keys = {
+                        str(blk.get('chapter_id') or '').strip(),
+                        str(blk.get('topic_id') or '').strip(),
+                        str(blk.get('bookmark_name') or '').strip(),
+                    }
+                    if blk_filter not in blk_keys:
+                        continue
+                for mc in blk.get('media_candidates') or []:
+                    if not isinstance(mc, dict):
+                        continue
+                    if (
+                        str(mc.get('indicator_id') or '').strip() == target_ind
+                        and str(mc.get('asset_id') or '').strip() == target_aid
+                    ):
+                        mc['selected'] = bool(sel.selected)
+                        updated_count += 1
+
+    row.blueprint_json = bp_copy
+    flag_modified(row, 'blueprint_json')
+    row.updated_at = _utc_now()
+    db.commit()
+    db.refresh(row)
+
+    out_file = (_COMPOSER_OUTPUT_ROOT / f"{tenant_id}_{row.id}_投标文件初稿骨架.docx").resolve()
+    if out_file.is_file() and out_file.is_relative_to(_COMPOSER_OUTPUT_ROOT):
+        out_file.unlink(missing_ok=True)
+
+    record_audit(
+        db,
+        action='composer_media_selections_update',
+        tenant_id=tenant_id,
+        user_id=current_user.get('id'),
+        target=f"composer:{draft_id}",
+        detail_json={
+            'selection_count': len(body.selections),
+            'updated_count': updated_count,
+        },
+    )
+    return _to_detail_out(row)
+
+
 @router.get('/drafts/{draft_id}/download')
 def download_composed_draft(
     draft_id: int,
     current_user: AuthUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """下载生成的《投标文件初稿.docx》。"""
+    """下载生成的《投标文件初稿.docx》（支持 E52 选图更新后按需重导并内存回填证照原件扫描图）。"""
     tenant_id = int(current_user.tenant_id)
     row = _get_tenant_draft_or_404(db, draft_id, tenant_id)
     if row.status in ('queued', 'running'):
@@ -1495,7 +1759,49 @@ def download_composed_draft(
                 _, regen_tpl_abs = _resolve_tenant_template_or_404(tenant_id, regen_tpl_id)
             except HTTPException:
                 regen_tpl_abs = None
-        export_composed_bid_docx(row.blueprint_json or {}, out_file, template_docx_path=regen_tpl_abs)
+        bp_for_export = copy.deepcopy(row.blueprint_json or {})
+        blind_mode = bool(bp_for_export.get('blind_bid_mode'))
+        blind_rules = set(bp_for_export.get('blind_rules') or ())
+        hide_media = blind_mode and (('hide_logo_media' in blind_rules) or not blind_rules)
+        if not hide_media:
+            cert_ids: set[int] = set()
+            for sec in bp_for_export.get('sections') or []:
+                for blk in sec.get('content_blocks') or []:
+                    if isinstance(blk, dict) and blk.get('matched_cert_id'):
+                        try:
+                            cert_ids.add(int(blk['matched_cert_id']))
+                        except (TypeError, ValueError):
+                            continue
+            if cert_ids:
+                cert_rows = (
+                    db.query(CompanyCertificate)
+                    .filter(
+                        CompanyCertificate.tenant_id == tenant_id,
+                        CompanyCertificate.id.in_(list(cert_ids)),
+                    )
+                    .all()
+                )
+                cert_path_map = {
+                    int(c.id): str(c.attachment_path or '').strip()
+                    for c in cert_rows
+                    if str(c.attachment_path or '').strip()
+                }
+                for sec in bp_for_export.get('sections') or []:
+                    for blk in sec.get('content_blocks') or []:
+                        if isinstance(blk, dict) and blk.get('matched_cert_id'):
+                            try:
+                                cid = int(blk['matched_cert_id'])
+                            except (TypeError, ValueError):
+                                continue
+                            att_p = cert_path_map.get(cid)
+                            if att_p:
+                                blk['attachment_path'] = att_p
+        export_composed_bid_docx(
+            bp_for_export,
+            out_file,
+            template_docx_path=regen_tpl_abs,
+            tenant_id=tenant_id,
+        )
 
     record_audit(
         db,
