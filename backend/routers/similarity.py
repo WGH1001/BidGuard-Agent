@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import json
 from pathlib import Path
+import re
 import shutil
 import time
 from typing import Any, Optional
@@ -33,7 +34,7 @@ from backend.schemas import (
     SimilarityReportSummaryOut,
 )
 from backend.worker import PipelineCancelled, get_worker, resolve_effective_llm_client
-from core.bid_similarity import analyze_bid_similarity, export_similarity_report_docx
+from core.bid_similarity import analyze_bid_similarity, export_similarity_report_docx, normalize_custom_keywords
 
 router = APIRouter(prefix='/api/similarity', tags=['similarity'])
 
@@ -42,6 +43,14 @@ _MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100MB
 _SIMILARITY_UPLOADS_ROOT = (PROJECT_ROOT / 'data' / 'uploads' / 'similarity').resolve()
 _SIMILARITY_OUTPUT_ROOT = (PROJECT_ROOT / 'output' / 'similarity').resolve()
 _DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+_MEDIA_KEY_RE = re.compile(r'^[0-9a-f]{12,64}\.[a-z0-9]{1,5}$')
+_PREVIEW_MEDIA_MIME = {
+    'png': 'image/png',
+    'jpg': 'image/jpeg',
+    'gif': 'image/gif',
+    'webp': 'image/webp',
+    'bmp': 'image/bmp',
+}
 
 
 def _utc_now() -> datetime:
@@ -90,6 +99,41 @@ def _parse_labels_json(raw: Optional[str]) -> list[str]:
     return []
 
 
+def _parse_groups_json(raw: Optional[str], total_count: int) -> list[str]:
+    """解析 files 对应的分组映射（支持列表按索引对齐或 dict 按索引字符串对齐），缺省回退 '默认组'。"""
+    groups = ['默认组'] * total_count
+    if not raw or not raw.strip():
+        return groups
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            for idx in range(min(total_count, len(parsed))):
+                g = str(parsed[idx] or '').strip()[:32]
+                if g:
+                    groups[idx] = g
+        elif isinstance(parsed, dict):
+            for idx in range(total_count):
+                if str(idx) in parsed or idx in parsed:
+                    val = parsed.get(str(idx), parsed.get(idx))
+                    g = str(val or '').strip()[:32]
+                    if g:
+                        groups[idx] = g
+    except Exception:
+        pass
+    return groups
+
+
+def _extract_analysis_meta(row: SimilarityReport) -> dict[str, list[dict[str, Any]]]:
+    raw_meta = getattr(row, 'analysis_meta_json', None)
+    if not isinstance(raw_meta, dict):
+        return {'groups_summary': [], 'skipped_groups': [], 'keyword_hits_summary': []}
+    return {
+        'groups_summary': list(raw_meta.get('groups_summary') or []),
+        'skipped_groups': list(raw_meta.get('skipped_groups') or []),
+        'keyword_hits_summary': list(raw_meta.get('keyword_hits_summary') or []),
+    }
+
+
 def _get_tenant_report_or_404(db: Session, report_id: int, tenant_id: int) -> SimilarityReport:
     row = (
         db.query(SimilarityReport)
@@ -133,12 +177,18 @@ def _to_detail_out(row: SimilarityReport) -> SimilarityReportDetailOut:
     pairs = [SimilarityPairOut(**p) for p in (row.pair_matrix_json or [])]
     findings = [SimilarityFindingOut(**f) for f in (row.findings_json or [])]
     ai_rev_obj = SimilarityAiReviewOut(**row.ai_review_json) if isinstance(row.ai_review_json, dict) else None
+    custom_kws = [str(k) for k in (getattr(row, 'custom_keywords_json', None) or []) if str(k).strip()]
+    meta = _extract_analysis_meta(row)
     return SimilarityReportDetailOut(
         **summary.model_dump(),
         bidders=bidders,
         pair_matrix=pairs,
         findings=findings,
         ai_review=ai_rev_obj,
+        custom_keywords=custom_kws,
+        groups_summary=meta['groups_summary'],
+        skipped_groups=meta['skipped_groups'],
+        keyword_hits_summary=meta['keyword_hits_summary'],
         export_url=f"/api/similarity/{row.id}/export",
     )
 
@@ -149,21 +199,34 @@ def compare_bids(
     tender_file: Optional[UploadFile] = File(default=None),
     title: Optional[str] = Form(default=None),
     labels_json: Optional[str] = Form(default=None),
+    groups_json: Optional[str] = Form(default=None),
+    custom_keywords: Optional[str] = Form(default=None),
     enable_ai_review: bool = Form(default=False),
     async_run: bool = Form(default=False),
     current_user: AuthUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> SimilarityReportDetailOut:
-    """上传 >=2 份参选投标文件（取消 6 份上限）执行五维交叉比对与可选 AI 深层语义复核（支持后台异步）。"""
+    """上传 >=2 份参选投标文件（支持分组与自定义敏感词）执行多维交叉比对与可选 AI 深层语义复核。"""
     if len(bid_files) < 2:
         raise HTTPException(
             status_code=422,
             detail={'code': 'INVALID_BID_FILE_COUNT', 'message': '请至少上传 2 份投标文件进行交叉比对'},
         )
 
+    custom_groups = _parse_groups_json(groups_json, len(bid_files))
+    group_counts: dict[str, int] = {}
+    for g in custom_groups:
+        group_counts[g] = group_counts.get(g, 0) + 1
+    if not any(cnt >= 2 for cnt in group_counts.values()):
+        raise HTTPException(
+            status_code=422,
+            detail={'code': 'NO_COMPARABLE_GROUP', 'message': '请至少在同一个比对分组中上传 2 份投标文件'},
+        )
+
     tenant_id = int(current_user.tenant_id)
     user_id = current_user.get('id')
     custom_labels = _parse_labels_json(labels_json)
+    parsed_keywords = normalize_custom_keywords(custom_keywords, max_count=50)
 
     clean_title = (title or '').strip()
     if not clean_title:
@@ -180,6 +243,8 @@ def compare_bids(
         bidders_json=[],
         pair_matrix_json=[],
         findings_json=[],
+        custom_keywords_json=parsed_keywords,
+        analysis_meta_json={},
         max_similarity_pct=Decimal('0.00'),
         risk_level='low',
         started_at=_utc_now(),
@@ -188,6 +253,7 @@ def compare_bids(
     db.flush()
 
     report_dir = (_SIMILARITY_UPLOADS_ROOT / str(tenant_id) / str(report.id)).resolve()
+    media_dir = (report_dir / 'media').resolve()
     try:
         tender_abs: Optional[Path] = None
         if tender_file is not None and (tender_file.filename or '').strip():
@@ -204,18 +270,21 @@ def compare_bids(
                 if idx < len(custom_labels) and custom_labels[idx]
                 else Path(orig_fn).stem
             )
+            gname = custom_groups[idx]
             bid_specs.append({
                 'label': lbl[:64],
+                'group_name': gname,
                 'filename': orig_fn,
                 'path': b_abs,
                 'rel_path': b_rel,
             })
 
-        # 预填基础参选名单，便于异步任务进行中列表中即时显示文件份数，并保留 rel_path 供中断后重新比对
+        # 预填基础参选名单，便于异步任务进行中列表中即时显示文件份数与分组，并保留 rel_path 供中断后重新比对
         report.bidders_json = [
             {
                 'index': i,
                 'label': s['label'],
+                'group_name': s['group_name'],
                 'filename': s['filename'],
                 'rel_path': s['rel_path'],
                 'chars': 0,
@@ -293,6 +362,8 @@ def compare_bids(
                 client=llm_client,
                 progress_cb=_on_prog,
                 cancel_check=lambda: worker.check_cancelled(job_key, cancel_ev),
+                custom_keywords=parsed_keywords,
+                media_output_dir=media_dir,
             )
 
             worker.check_cancelled(job_key, cancel_ev)
@@ -306,6 +377,12 @@ def compare_bids(
             r_row.pair_matrix_json = result['pair_matrix']
             r_row.findings_json = result['findings']
             r_row.ai_review_json = result.get('ai_review')
+            r_row.custom_keywords_json = result.get('custom_keywords') or parsed_keywords
+            r_row.analysis_meta_json = {
+                'groups_summary': result.get('groups_summary') or [],
+                'skipped_groups': result.get('skipped_groups') or [],
+                'keyword_hits_summary': result.get('keyword_hits_summary') or [],
+            }
             r_row.max_similarity_pct = Decimal(str(result['max_similarity_pct']))
             r_row.risk_level = result['risk_level']
             r_row.status = 'completed'
@@ -393,7 +470,8 @@ def rerun_similarity_report(
             detail={'code': 'SIMILARITY_TASK_RUNNING', 'message': '比对任务正在运行中，请勿重复发起'},
         )
 
-    report_dir = (_SIMILARITY_UPLOAD_ROOT / str(tenant_id) / str(report_id)).resolve()
+    report_dir = (_SIMILARITY_UPLOADS_ROOT / str(tenant_id) / str(report_id)).resolve()
+    media_dir = (report_dir / 'media').resolve()
     tender_abs: Optional[Path] = None
     if row.tender_path:
         cand_t = (PROJECT_ROOT / row.tender_path).resolve()
@@ -420,6 +498,7 @@ def rerun_similarity_report(
             )
         bid_specs.append({
             'label': str(b.get('label') or f"标书#{idx + 1}")[:64],
+            'group_name': str(b.get('group_name') or '默认组')[:32] or '默认组',
             'filename': str(b.get('filename') or cand_b.name),
             'path': cand_b,
             'rel_path': rel_p,
@@ -431,6 +510,11 @@ def rerun_similarity_report(
             detail={'code': 'SIMILARITY_SOURCE_MISSING', 'message': '有效投标文件不足 2 份，请重新上传发起比对'},
         )
 
+    # 重跑前清空旧 media/ 目录防止历史脏图残留
+    if media_dir.is_dir() and media_dir.is_relative_to(_SIMILARITY_UPLOADS_ROOT):
+        shutil.rmtree(media_dir, ignore_errors=True)
+
+    rerun_keywords = [str(k) for k in (getattr(row, 'custom_keywords_json', None) or []) if str(k).strip()]
     use_ai = bool(enable_ai_review) if enable_ai_review is not None else (row.ai_review_json is not None)
     now_utc = _utc_now()
     row.status = 'queued'
@@ -494,6 +578,8 @@ def rerun_similarity_report(
                 client=llm_client,
                 progress_cb=_on_prog,
                 cancel_check=lambda: worker.check_cancelled(job_key, cancel_ev),
+                custom_keywords=rerun_keywords,
+                media_output_dir=media_dir,
             )
 
             worker.check_cancelled(job_key, cancel_ev)
@@ -507,6 +593,12 @@ def rerun_similarity_report(
             r_row.pair_matrix_json = result['pair_matrix']
             r_row.findings_json = result['findings']
             r_row.ai_review_json = result.get('ai_review')
+            r_row.custom_keywords_json = result.get('custom_keywords') or rerun_keywords
+            r_row.analysis_meta_json = {
+                'groups_summary': result.get('groups_summary') or [],
+                'skipped_groups': result.get('skipped_groups') or [],
+                'keyword_hits_summary': result.get('keyword_hits_summary') or [],
+            }
             r_row.max_similarity_pct = Decimal(str(result['max_similarity_pct']))
             r_row.risk_level = result['risk_level']
             r_row.status = 'completed'
@@ -619,6 +711,7 @@ def export_similarity_report(
     if not out_file.is_relative_to(_SIMILARITY_OUTPUT_ROOT):
         raise HTTPException(status_code=422, detail={'code': 'PATH_TRAVERSAL', 'message': '非法导出路径'})
 
+    meta = _extract_analysis_meta(row)
     export_similarity_report_docx(
         {
             'title': row.title,
@@ -627,6 +720,10 @@ def export_similarity_report(
             'pair_matrix': row.pair_matrix_json or [],
             'findings': row.findings_json or [],
             'ai_review': row.ai_review_json,
+            'custom_keywords': [str(k) for k in (getattr(row, 'custom_keywords_json', None) or []) if str(k).strip()],
+            'groups_summary': meta['groups_summary'],
+            'skipped_groups': meta['skipped_groups'],
+            'keyword_hits_summary': meta['keyword_hits_summary'],
             'max_similarity_pct': f"{Decimal(str(row.max_similarity_pct or '0.00')):.2f}",
             'risk_level': row.risk_level,
         },
@@ -643,6 +740,62 @@ def export_similarity_report(
         str(out_file),
         media_type=_DOCX_MIME,
         filename=f"{row.title}_交叉比对分析报告.docx",
+    )
+
+
+@router.get('/{report_id}/media/{image_key:path}')
+def get_similarity_matched_media(
+    report_id: int,
+    image_key: str,
+    current_user: AuthUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """安全拉取本租户交叉比对命中的重复图片原图（严格租户隔离 + 路径穿越防线 + nosniff）。"""
+    tenant_id = int(current_user.tenant_id)
+    row = _get_tenant_report_or_404(db, report_id, tenant_id)
+    clean_key = (image_key or '').strip()
+    if '/' in clean_key or '\\' in clean_key or '..' in clean_key or not _MEDIA_KEY_RE.fullmatch(clean_key):
+        raise HTTPException(
+            status_code=422,
+            detail={'code': 'INVALID_MEDIA_KEY', 'message': '非法媒体文件标识'},
+        )
+    media_dir = (_SIMILARITY_UPLOADS_ROOT / str(tenant_id) / str(row.id) / 'media').resolve()
+    if not media_dir.is_relative_to(_SIMILARITY_UPLOADS_ROOT):
+        raise HTTPException(
+            status_code=422,
+            detail={'code': 'PATH_TRAVERSAL', 'message': '非法媒体存储路径'},
+        )
+    target_file = (media_dir / clean_key).resolve()
+    if not target_file.is_relative_to(media_dir):
+        raise HTTPException(
+            status_code=422,
+            detail={'code': 'PATH_TRAVERSAL', 'message': '非法媒体存储路径'},
+        )
+    if not target_file.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail={'code': 'SIMILARITY_MEDIA_NOT_FOUND', 'message': '对应比对图片不存在或已清理'},
+        )
+
+    ext = target_file.suffix.lstrip('.').lower()
+    if ext == 'jpeg':
+        ext = 'jpg'
+    headers = {
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'private, max-age=300',
+    }
+    if ext in _PREVIEW_MEDIA_MIME:
+        return FileResponse(
+            str(target_file),
+            media_type=_PREVIEW_MEDIA_MIME[ext],
+            headers=headers,
+        )
+    headers['Content-Disposition'] = f'attachment; filename="{clean_key}"'
+    return FileResponse(
+        str(target_file),
+        media_type='application/octet-stream',
+        filename=clean_key,
+        headers=headers,
     )
 
 

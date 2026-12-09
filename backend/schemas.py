@@ -667,6 +667,7 @@ class ModelConfigTestOut(BaseModel):
 class SimilarityBidderOut(BaseModel):
     index: int
     label: str
+    group_name: str = '默认组'
     filename: str
     chars: int = 0
     net_chars: int = 0
@@ -681,9 +682,11 @@ class SimilarityPairOut(BaseModel):
     b_index: int
     a_label: str
     b_label: str
+    group_name: str = '默认组'
     net_similarity_pct: float = 0.0
     raw_similarity_pct: float = 0.0
     risk_level: Literal['low', 'medium', 'high'] = 'low'
+    shared_image_count: int = 0
     shared_passage_count: int = 0
     shared_passages: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -737,6 +740,10 @@ class SimilarityReportDetailOut(SimilarityReportSummaryOut):
     pair_matrix: list[SimilarityPairOut] = Field(default_factory=list)
     findings: list[SimilarityFindingOut] = Field(default_factory=list)
     ai_review: Optional[SimilarityAiReviewOut] = None
+    custom_keywords: list[str] = Field(default_factory=list)
+    groups_summary: list[dict[str, Any]] = Field(default_factory=list)
+    skipped_groups: list[dict[str, Any]] = Field(default_factory=list)
+    keyword_hits_summary: list[dict[str, Any]] = Field(default_factory=list)
     export_url: str = ''
 
 

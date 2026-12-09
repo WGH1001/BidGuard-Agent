@@ -331,11 +331,14 @@ import_regulation_file(session, file_path: str | Path, law_name_hint: Optional[s
 crawl_all_configured_sources(session, yaml_path: Optional[str | Path] = None) -> dict
 ```
 
-### 1.11 E36/E38 多标书交叉比对与相似度分析（`SimilarityCheckView` / `/api/similarity`）
+### 1.11 E36/E38/E51 多标书交叉比对与相似度分析（`SimilarityCheckView` / `/api/similarity`）
 
 ```python
-# core/bid_similarity.py —— 0 Token 确定性五维比对 + 可选 AI 语义深层复核引擎（禁洗稿改写/禁伪造元数据）
+# core/bid_similarity.py —— 0 Token 确定性多维比对 + 可选 AI 语义深层复核引擎（禁洗稿改写/禁伪造元数据）
+MAX_EXTRACTED_MEDIA_PER_REPORT = 60
 extract_file_fingerprint(file_path: str | Path) -> dict[str, Any]
+# 纯只读零落盘，返回 metadata（含 app.xml company/application/template 与 docx w:ins/w:del/comments 修订残留）/ media_hashes / media_count / media_meta（ext 统一小写且 jpeg->jpg、previewable、size_bytes、width、height、pages、offsets）
+
 analyze_bid_similarity(
     bid_files: list[dict[str, Any]],
     *,
@@ -344,10 +347,14 @@ analyze_bid_similarity(
     client: Any = None,
     progress_cb: Optional[Callable[[int, str], None]] = None,
     cancel_check: Optional[Callable[[], None]] = None,
+    custom_keywords: Optional[list[str]] = None,
+    media_output_dir: Optional[str | Path] = None,
 ) -> dict[str, Any]
-# 接收 >=2 份投标书（E38 解除 6 份上限，含 label/path）+ 可选 tender_path 剥离公共条款，
-# 返回 bidders / pair_matrix / findings / max_similarity_pct / risk_level / ai_review
-# 隐私红线：手机号/18 位身份证号仅保留 hash 键与前 3 后 4 位脱敏文本，quotes 同步强制脱敏
+# 接收 >=2 份投标书（含 label/path/rel_path/可选 group_name）+ 可选 tender_path 剥离公共条款；
+# 按 group_name 分组执行同组内两两配对（单文件组跳过并记入 skipped_groups + SINGLE_FILE_GROUP_SKIPPED，全部分组均 <2 份抛 ValueError('NO_COMPARABLE_GROUP: ...')）；
+# 仅当 media_output_dir 非空且同组命中 SAME_EMBEDDED_IMAGE 时按需落盘碰撞图（上限 60 组，超限标 truncated=True，image_key 规范化为 <sha256[:16]>.<ext>）；
+# 返回 bidders（保留 group_name/rel_path）/ pair_matrix（含 group_name/shared_image_count）/ findings（含 CUSTOM_KEYWORD_COLLISION / SAME_DOC_TOOL_PRODUCER / SAME_REVISION_AUTHOR / ABNORMAL_ZERO_PRICE_SYNC 等）/ max_similarity_pct / risk_level / ai_review / custom_keywords / groups_summary / skipped_groups / keyword_hits_summary
+# 隐私红线：手机号/18 位身份证号仅保留 hash 键与前 3 后 4 位脱敏文本，quotes 及前后文上下文同步强制脱敏
 
 run_similarity_ai_review(
     parsed_bids: list[dict[str, Any]],
@@ -361,7 +368,7 @@ run_similarity_ai_review(
 # 严禁输出规避清标/洗稿/伪造指纹文案；产出 'ai_review'（status='done'|'skipped'|'failed'）与 'SEMANTIC_ISOMORPHISM' findings
 
 export_similarity_report_docx(report: dict[str, Any], output_path: str | Path) -> Path
-# ai_review.status == 'done' 时追加「五、AI 语义深层复核与误报排查综述」章节
+# E51 同步展示所属分组、相同图片数、敏感词单标命中/跳过分组摘要与新增围标规则证据；ai_review.status == 'done' 时追加「AI 语义深层复核与误报排查综述」章节
 ```
 
 ### 1.12 E37/E38/E41/E43 标书编制输出与无损修订交付（`BidComposerView` / `/api/composer` & `/api/reports/{task_id}/clean-bid`）
@@ -600,7 +607,7 @@ export_score_estimate_docx(
 | 9 | `user_model_configs` | 用户级自定义模型配置 | `user_id`(唯一 FK)、`base_url`、`api_key_encrypted`、`model_flash`、`model_flagship`、`model_embedding`(可空，E44 复用主 URL/Key)、`supports_reasoning_effort`(bool)、`supports_vision`(bool) |
 | 10 | `regulation_laws` | E4 招投标法规主表 | `name`（唯一《...》全称）、`issuing_body`、`effective_date`、`source_url`、`article_count`、`content_hash`、`fetched_at`、`is_seed`(bool) |
 | 11 | `regulation_articles` | E4 法规条文表 | `law_id` FK(级联删除)、`article_no`("第X条")、`article_title`(可空)、`content`(Text)、`content_hash`、`UNIQUE(law_id, article_no)` |
-| 12 | `similarity_reports` | E36/E38 多标书交叉比对报告 | `tenant_id`、`user_id`、`title`、`status`、`progress`、`stage_detail`、`error_msg`、`tender_filename`、`tender_path`、`bidders_json`、`pair_matrix_json`、`findings_json`、`ai_review_json`、`max_similarity_pct`(Numeric 5,2)、`risk_level`(low/medium/high)、`started_at`、`finished_at` |
+| 12 | `similarity_reports` | E36/E38/E51 多标书交叉比对报告 | `tenant_id`、`user_id`、`title`、`status`、`progress`、`stage_detail`、`error_msg`、`tender_filename`、`tender_path`、`bidders_json`、`pair_matrix_json`、`findings_json`、`ai_review_json`、`custom_keywords_json`、`analysis_meta_json`、`max_similarity_pct`(Numeric 5,2)、`risk_level`(low/medium/high)、`started_at`、`finished_at` |
 | 13 | `bid_compose_drafts` | E37/E38 标书编制草稿与蓝图 | `tenant_id`、`user_id`、`skill_id`(可空)、`title`、`status`、`progress`、`stage_detail`、`error_msg`、`tender_filename`、`tender_path`、`compose_mode`(skeleton_v1/knowledge_draft_v2)、`blueprint_json`、`output_path`、`stats_json`、`started_at`、`finished_at` |
 | 14 | `composer_skills` | E38/E41 F8 标书写作 Skill 规范库 | `tenant_id`、`user_id`、`name`、`description`、`biz_line`(general/security/maas)、`source_type`(builtin/custom/github/gitee/file)、`source_url`、`writing_instructions`(Text)、`layout_spec_json`、`is_builtin`、`is_default` |
 
@@ -628,6 +635,7 @@ export_score_estimate_docx(
 - E45 企业指标库终审台、F8 单章专项补写与合规脱敏扩展：`backend/routers/composer.py` 新增 6 个指标库管理端点 `GET/POST /api/composer/indicators/lines`、`POST /api/composer/indicators/entries`、`PUT/DELETE /api/composer/indicators/entries/{indicator_id}`、`POST /api/composer/indicators/approve`（写操作与签批均要求 `require_admin`、记 `AuditLog`、强制经 `_BID_MONEY_RE` 防造假锁，保持 14 表不变）；`POST /api/composer/generate` 与 `ComposeDraftSummaryOut` 新增 `compose_scope`（`'full' | 'section'`）、`target_section_topic`、`target_section_guidance`、`density_preset`（`'concise' | 'standard' | 'detailed'`）、`table_density`（`'rich' | 'moderate' | 'none'`）；`PrivacyStatsOut` 新增 `@model_serializer` 按需序列化 `phone_masked`/`email_masked`（`PRIVACY_MASK_CONTACT_ENABLED` 默认关闭时保持 2 键零回归，开启时输出 4 键，`LLMClient.total_usage()` 同步记录 `privacy_phone_masked`/`privacy_email_masked`）；
 - E49 F1/F4 极速防卡死与双书传反拦截：`POST /api/checks` 新增可选 `ignore_role_check: bool = Form(default=False)`，上传期以 `ocr_images=False` 一次性解析并复用于传反检测与脱敏计数；命中双侧强倒挂立即回滚事务、清理上传临时目录并返回 `HTTP 422 (detail.code='ROLE_REVERSED', tender_filename, bid_filename, tender_detected_role, bid_detected_role, tender_evidence, bid_evidence, ...)`；前端 `checksApi.create` 增加可选 `ignoreRoleCheck?: boolean`，`CheckTaskList.vue` 经现有 `ElMessageBox.confirm` 提供「一键互换并创建」与「仍按原顺序强制创建」；`backend/worker.py` 为 `_on_f4_progress` 补齐 5 秒节流 `_emit_stage` 心跳并落库 F1 `>3000` 字 `NEED_MANUAL` 告警（`source_module='F1'`）；`core/hybrid_retriever.py` 对 L2 Embedding 启用 `batch_size=32` 分片调用；
 - E46 企业自有 `.docx` 母版上传与样式套打：`backend/schemas.py` 新增 `ComposerTemplateOut`/`ComposerTemplateListOut` 并扩展 `ComposeDraftSummaryOut`（`template_id`/`template_name`）；`backend/routers/composer.py` 新增 `GET /api/composer/templates`、`POST /api/composer/templates`（1MB 分块流式限流 50MB、ZIP `PK\x03\x04` 魔数校验、0-OCR `inspect_docx_template` 扫描、租户目录 `data/composer_templates/{tenant_id}/` + `manifest.json` 原子落盘并禁止外泄宿主路径）与 `DELETE /api/composer/templates/{template_id}`（跨租户 404）；`POST /api/composer/generate` 新增 `template_id` 并置入双端硬互斥守卫（与 `blind_bid_mode=True` 返回 `422 BLIND_BID_TEMPLATE_CONFLICT`、与 `compose_scope='section'` 返回 `422 SECTION_COMPOSE_TEMPLATE_UNSUPPORTED`）；
+- E51 查重分组、可视化直跳对照与公开围标规则扩充：`backend/models.py` 为 `SimilarityReport` 新增 `custom_keywords_json` 与 `analysis_meta_json`（经 `_E51_SIMILARITY_NEW_COLS` 接入 `ensure_similarity_reports_columns` 与 `apply_sqlite_pragmas` 平滑迁移）；`backend/routers/similarity.py` `POST /api/similarity/compare` 新增 `groups_json` / `custom_keywords` 并在落盘与 `db.flush()` 前完成 `422 NO_COMPARABLE_GROUP` 校验（单文件组跳过不报错）、`POST /api/similarity/{id}/rerun` 保留 `group_name`/`custom_keywords` 且清理旧 `media/`、`GET /api/similarity/{id}/export` 透传 `analysis_meta_json`、新增 `GET /api/similarity/{id}/media/{image_key}`（租户隔离、`^[0-9a-f]{12,64}\.[a-z0-9]{2,5}$` 与 `is_relative_to` 穿越拦截、`nosniff` 及非网页预览格式转 `octet-stream` 下载）；`DELETE /api/similarity/{id}` 连同 `upload_dir/media` 级联删盘；
 - 其余鉴权、多租户隔离、SSE 进度流、文件存储布局与统一错误格式约定保持不变。
 
 ---
@@ -677,3 +685,4 @@ export_score_estimate_docx(
 | 2026-11-23 | E48 F3/F4 废标真雷扩展与附条件条款降级及偏离拆码卡：`core/qualification_scanner.py` 新增 `extract_tender_buyer_and_sme_policy`、`extract_bidder_company_name` 与 `_scan_declaration_entity_mismatch` 产出 `DECLARATION_ENTITY_MISMATCH`（自填投标人恒判 `error`，错填第三方命中专门面向中小企业升级 `error`）；`core/response_checker.py` 新增附条件条款 `NEED_MANUAL`（`warning`）诚实降级、进度/里程碑表 `T+n` 横向及跨招标交付期交叉比对（`CONTRADICTION`，排除时区/分钟/钟点/清算）与 `scope` 拆分；`core/deviation_exporter.py` 兼容 `NEGATIVE_DEVIATION`/`NEED_MANUAL`；`backend/worker.py` 规范落库拆码并分流 `resolve_f3_suggestion`/`resolve_f4_category_and_suggestion`；`frontend/src/components/RiskCard.vue` + `CheckDetailView.vue` + `core/bid_scorer.py` 更新标签与双栏摘录框标题 | 实现 + 验收 |
 | 2026-11-24 | E49 F1/F4 极速防卡死与双书传反拦截卡：`core/tender_extractor.py` 对 `Pattern C` 超长块按子节头/换行句号收口 `<=1800` 字并新增 0-Token `detect_tender_bid_role` / `check_tender_bid_role_swap`（前 25,000 字剥离招标空白格式章）；`core/tender_llm.py` 判定窗 `<=2000` 字囊括全部后果句、`>=800` 字免默写直留原文、单条 `except Exception` 降级透传 `BaseException`、`>3000` 字标 `need_manual`；`core/llm_gateway.py` 扩展 `chat(..., timeout, max_retries, retry_on_timeout)` 与 `embed(..., timeout=15.0)`（隔离 E40 三出口并保 E22/E24/E47 400 自愈）；`core/response_checker.py` 压缩去重 Prompt 且必保 E48 前提条件句、长条款直留 `raw_req_quote`、默认 `BIDGUARD_F4_CONCURRENCY=8`、F1/F4 统一读取 `BIDGUARD_BATCH_LLM_TIMEOUT`（默认 `45.0s` + `retry_on_timeout=False`）；`core/hybrid_retriever.py` 增加 `batch_size=32` 向量分片；`backend/worker.py` 补 `_on_f4_progress` 5 秒心跳与 F1 `NEED_MANUAL` 落库；`backend/routers/checks.py` 新增 `ignore_role_check` 与 `422 ROLE_REVERSED`；前端 `types.ts`/`index.ts`/`CheckTaskList.vue` 接入一键互换（零模板新组件） | 实现 + 验收 |
 | 2026-11-24 | E46 F8 企业自有 `.docx` 母版上传与样式套打卡：`core/bid_composer.py` 新增 `inspect_docx_template`（正文/`cell._tc` 表格/6 类页眉页脚 0-OCR 占位符扫描）、`_replace_placeholders_in_paragraph` 跨 `<w:r>` 保样替换与 `[待人工填报：...]` 缺省兜底、`_render_blueprint_section` 与 `_export_with_company_template`（`{{BIDGUARD_*}}` 原位防重插 + 无锚点文末分页追加 + 缺失样式兜底）及 `blind_bid_mode` / `compose_scope='section'` 互斥守卫；`backend/schemas.py` + `backend/routers/composer.py` 新增 `/api/composer/templates` CRUD（流式 50MB 限流/`PK\x03\x04` 校验/租户目录隔离/`manifest.json` 原子写盘）与 `/generate` `template_id` 双端 `422` 硬互斥；前端 `types.ts`/`index.ts`/`BidComposerView.vue` 完成母版管理与互斥联动（零新增 Element Plus 组件） | 实现 + 验收 |
+| 2026-12-09 | E51 查重分组、可视化直跳对照与公开围标规则扩充卡：`core/bid_similarity.py` 扩展 `extract_file_fingerprint`（纯只读采入扩展名统一小写+`jpeg->jpg`、`previewable`、尺寸/页码/`r:embed` 偏移、`app.xml` `template` 与 `w:ins`/`w:del`/`comments` 修订作者）、`analyze_bid_similarity`（`group_name` 同组配对+单文件组跳过、`custom_keywords` 上限 50 词脱敏上下文、`media_output_dir` 按需落盘上限 60 组+`truncated`、`CUSTOM_KEYWORD_COLLISION` / `SAME_DOC_TOOL_PRODUCER` / `SAME_REVISION_AUTHOR` / `ABNORMAL_ZERO_PRICE_SYNC` 护栏规则、`_find_shared_passages` 增补 60 字脱敏前后文）与 `export_similarity_report_docx`；`backend/models.py` 扩展 `SimilarityReport` `custom_keywords_json`/`analysis_meta_json` 及 `ensure_similarity_reports_columns` / `apply_sqlite_pragmas` 迁移；`backend/routers/similarity.py` + `schemas.py` 完成前置 `422 NO_COMPARABLE_GROUP`、重跑清理与恢复、`export` 透传、`/media/{image_key}` 鉴权拉取；前端 `types.ts`/`index.ts`/`SimilarityCheckView.vue` 完成目录批量导入（`.docx`/`.pdf`/`.txt`）、分组敏感词上传、总览直跳与左右原图/文本高亮对照 | 实现 + 验收 |

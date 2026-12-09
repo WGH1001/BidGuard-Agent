@@ -9,10 +9,12 @@ import CopyActionBtn from '@/components/CopyActionBtn.vue'
 import {
   formatMoneyDisplay,
   formatPageOrOffset,
+  type SimilarityMatchedImageItem,
   type SimilarityPairOut,
   type SimilarityReportDetailOut,
   type SimilarityReportSummaryOut,
   type SimilarityRiskLevel,
+  type SimilaritySharedPassageItem,
 } from '@/api/types'
 
 defineOptions({ name: 'SimilarityCheckView' })
@@ -43,11 +45,37 @@ interface PendingBidItem {
   id: string
   file: File
   label: string
+  groupName: string
+  relHint?: string
+}
+
+interface PassageIndexEntry {
+  key: string
+  pair: SimilarityPairOut
+  passage: SimilaritySharedPassageItem
+  idxInPair: number
+}
+
+interface MatchedImageDialogEntry {
+  key: string
+  aLabel: string
+  bLabel: string
+  aGroup: string
+  bGroup: string
+  aFilename: string
+  bFilename: string
+  truncated: boolean
+  totalMatchedCount: number
+  image: SimilarityMatchedImageItem
 }
 
 const titleInput = ref('')
 const tenderFile = ref<File | null>(null)
 const pendingBids = ref<PendingBidItem[]>([])
+const uploadMode = ref<'single' | 'grouped'>('single')
+const targetGroup = ref<string>('商务组')
+const customGroupInput = ref<string>('')
+const customKeywordsInput = ref<string>('')
 const enableAiReview = ref(true)
 const comparing = ref(false)
 const cancelling = ref(false)
@@ -60,15 +88,24 @@ const activeReport = ref<SimilarityReportDetailOut | null>(null)
 const activeTab = ref<'findings' | 'passages' | 'bidders'>('findings')
 const dimFilter = ref<string>('ALL')
 const selectedPairKey = ref<string>('ALL')
+const selectedPassageKey = ref<string>('')
+
+const imageDialogVisible = ref(false)
+const currentImageIdx = ref(0)
+const blobUrlCache = ref<Record<string, string>>({})
+const blobLoadingKeys = ref<Record<string, boolean>>({})
+const blobErrorKeys = ref<Record<string, boolean>>({})
 
 let pollTimer: number | null = null
 
 const DIMENSION_LABELS: Record<string, string> = {
-  metadata_fingerprint: '元数据与内嵌图片',
+  metadata_fingerprint: '元数据、软件与修订指纹',
   net_text_similarity: '净正文相似度',
   fingerprint_error: '异常指纹与外部串名',
   entity_collision: '主体与脱敏隐私号碰撞',
-  price_regularity: '报价规律性关联',
+  price_regularity: '报价规律与异常零元同步',
+  custom_keyword: '自定义敏感词碰撞',
+  group_validation: '分组校验提示',
   ai_semantic_review: 'AI 语义深层复核',
 }
 
@@ -163,16 +200,60 @@ function schedulePoll(reportId: number): void {
   }, 1500)
 }
 
-function onBidsSelect(ev: Event): void {
-  const input = ev.target as HTMLInputElement
-  const files = Array.from(input.files || [])
-  input.value = ''
-  if (files.length === 0) return
+function clearMediaBlobCache(): void {
+  for (const url of Object.values(blobUrlCache.value)) {
+    try {
+      window.URL.revokeObjectURL(url)
+    } catch {
+      // ignore
+    }
+  }
+  blobUrlCache.value = {}
+  blobLoadingKeys.value = {}
+  blobErrorKeys.value = {}
+}
 
+function activeTargetGroupName(): string {
+  if (uploadMode.value !== 'grouped') return '默认组'
+  const g = (customGroupInput.value.trim() || targetGroup.value.trim() || '默认组').slice(0, 32)
+  return g || '默认组'
+}
+
+const groupStatsList = computed(() => {
+  const counts = new Map<string, number>()
+  for (const item of pendingBids.value) {
+    const g = uploadMode.value === 'grouped' ? (item.groupName.trim() || '默认组') : '默认组'
+    counts.set(g, (counts.get(g) || 0) + 1)
+  }
+  return Array.from(counts.entries()).map(([groupName, count]) => ({ groupName, count }))
+})
+
+const hasComparableGroup = computed(() => groupStatsList.value.some((g) => g.count >= 2))
+
+const singleFileWarningGroups = computed(() =>
+  groupStatsList.value.filter((g) => g.count === 1).map((g) => g.groupName),
+)
+
+function appendPendingBidFiles(files: File[], fromFolder = false): void {
+  const gName = activeTargetGroupName()
+  let added = 0
+  let skipped = 0
+  let duplicated = 0
   for (const f of files) {
     const chk = validateUploadFile(f)
     if (!chk.valid) {
-      ElMessage.warning(chk.message)
+      if (!fromFolder) {
+        ElMessage.warning(chk.message)
+      }
+      skipped += 1
+      continue
+    }
+    const relPath = (f as File & { webkitRelativePath?: string }).webkitRelativePath || ''
+    const exists = pendingBids.value.some(
+      (it) => it.file.name === f.name && it.file.size === f.size && it.groupName === gName,
+    )
+    if (exists) {
+      duplicated += 1
       continue
     }
     const stem = f.name.includes('.') ? f.name.slice(0, f.name.lastIndexOf('.')) : f.name
@@ -180,8 +261,36 @@ function onBidsSelect(ev: Event): void {
       id: `${f.name}-${f.size}-${Date.now()}-${Math.random()}`,
       file: f,
       label: stem.slice(0, 32) || `标书${pendingBids.value.length + 1}`,
+      groupName: gName,
+      relHint: relPath || undefined,
     })
+    added += 1
   }
+  if (fromFolder) {
+    if (added > 0) {
+      const skipMsg = skipped > 0 ? `，过滤非支持格式或异常文件 ${skipped} 份` : ''
+      const dupMsg = duplicated > 0 ? `，跳过重复 ${duplicated} 份` : ''
+      ElMessage.success(`已从文件夹导入 ${added} 份标书至「${gName}」${skipMsg}${dupMsg}`)
+    } else {
+      ElMessage.warning(`目录中未发现可比对的有效文件（仅支持 .docx / .pdf / .txt，跳过 ${skipped + duplicated} 项）`)
+    }
+  }
+}
+
+function onBidsSelect(ev: Event): void {
+  const input = ev.target as HTMLInputElement
+  const files = Array.from(input.files || [])
+  input.value = ''
+  if (files.length === 0) return
+  appendPendingBidFiles(files, false)
+}
+
+function onBidsFolderSelect(ev: Event): void {
+  const input = ev.target as HTMLInputElement
+  const files = Array.from(input.files || [])
+  input.value = ''
+  if (files.length === 0) return
+  appendPendingBidFiles(files, true)
 }
 
 function removePendingBid(idx: number): void {
@@ -206,6 +315,11 @@ async function fetchHistory(): Promise<void> {
 
 async function loadReportDetail(reportId: number): Promise<void> {
   const detail = await similarityApi.detail(reportId)
+  if (activeReport.value?.id !== detail.id) {
+    clearMediaBlobCache()
+    imageDialogVisible.value = false
+    currentImageIdx.value = 0
+  }
   activeReport.value = detail
   dimFilter.value = 'ALL'
   selectedPairKey.value = 'ALL'
@@ -219,16 +333,26 @@ async function handleRunCompare(): Promise<void> {
     ElMessage.warning('请至少上传 2 份参选投标文件进行交叉比对')
     return
   }
+  if (!hasComparableGroup.value) {
+    ElMessage.warning('当前所有分组均不足 2 份文件，请至少在同一分组下放置 2 份投标文件')
+    return
+  }
   comparing.value = true
   try {
+    const effectiveGroups = pendingBids.value.map((x) =>
+      uploadMode.value === 'grouped' ? x.groupName.trim() || '默认组' : '默认组',
+    )
     const detail = await similarityApi.compare({
       bidFiles: pendingBids.value.map((x) => x.file),
       labels: pendingBids.value.map((x) => x.label.trim() || x.file.name),
+      groups: effectiveGroups,
+      customKeywords: customKeywordsInput.value.trim() || undefined,
       tenderFile: tenderFile.value,
       title: titleInput.value.trim() || undefined,
       enableAiReview: enableAiReview.value,
       asyncRun: true,
     })
+    clearMediaBlobCache()
     activeReport.value = detail
     dimFilter.value = 'ALL'
     selectedPairKey.value = 'ALL'
@@ -286,6 +410,7 @@ async function handleRerunActive(): Promise<void> {
   if (!activeReport.value || rerunning.value) return
   rerunning.value = true
   try {
+    clearMediaBlobCache()
     const detail = await similarityApi.rerun(activeReport.value.id, enableAiReview.value)
     activeReport.value = detail
     const listRes = await similarityApi.list()
@@ -338,6 +463,7 @@ async function handleDeleteReport(item: SimilarityReportSummaryOut): Promise<voi
   await similarityApi.remove(item.id)
   ElMessage.success('已删除比对记录')
   if (activeReport.value?.id === item.id) {
+    clearMediaBlobCache()
     activeReport.value = null
   }
   await fetchHistory()
@@ -381,6 +507,204 @@ const filteredPairs = computed(() => {
   if (selectedPairKey.value === 'ALL') return pairs
   return pairs.filter((p) => pairKey(p.a_label, p.b_label) === selectedPairKey.value)
 })
+
+const hasMultipleGroups = computed(() => {
+  const bidders = activeReport.value?.bidders || []
+  const distinct = new Set(bidders.map((b) => b.group_name || '默认组'))
+  return distinct.size > 1 || (distinct.size === 1 && !distinct.has('默认组'))
+})
+
+const passageIndexList = computed<PassageIndexEntry[]>(() => {
+  const out: PassageIndexEntry[] = []
+  filteredPairs.value.forEach((pr, pIdx) => {
+    ;(pr.shared_passages || []).forEach((ps, sIdx) => {
+      out.push({
+        key: `${pr.a_index}-${pr.b_index}-${pIdx}-${sIdx}`,
+        pair: pr,
+        passage: ps,
+        idxInPair: sIdx + 1,
+      })
+    })
+  })
+  return out
+})
+
+watch(
+  passageIndexList,
+  (list) => {
+    if (list.length === 0) {
+      selectedPassageKey.value = ''
+      return
+    }
+    if (!list.some((it) => it.key === selectedPassageKey.value)) {
+      selectedPassageKey.value = list[0].key
+    }
+  },
+  { immediate: true },
+)
+
+const activePassageItem = computed<PassageIndexEntry | null>(() => {
+  if (passageIndexList.value.length === 0) return null
+  return (
+    passageIndexList.value.find((it) => it.key === selectedPassageKey.value) ||
+    passageIndexList.value[0]
+  )
+})
+
+const bidderByLabelMap = computed(() => {
+  const map = new Map<string, { filename: string; groupName: string }>()
+  for (const b of activeReport.value?.bidders || []) {
+    map.set(b.label, { filename: b.filename, groupName: b.group_name || '默认组' })
+  }
+  return map
+})
+
+const matchedImageEntries = computed<MatchedImageDialogEntry[]>(() => {
+  const findings = activeReport.value?.findings || []
+  const entries: MatchedImageDialogEntry[] = []
+  for (const f of findings) {
+    if (f.code !== 'SAME_EMBEDDED_IMAGE') continue
+    if (selectedPairKey.value !== 'ALL') {
+      const k1 = pairKey(f.a_label, f.b_label)
+      const k2 = pairKey(f.b_label, f.a_label)
+      if (k1 !== selectedPairKey.value && k2 !== selectedPairKey.value) continue
+    }
+    const detail = (f.detail || {}) as Record<string, unknown>
+    const imgs = Array.isArray(detail.matched_images)
+      ? (detail.matched_images as SimilarityMatchedImageItem[])
+      : []
+    const truncated = Boolean(detail.truncated)
+    const totalMatchedCount = Number(detail.total_matched_count || detail.shared_count || imgs.length || 0)
+    const metaA = bidderByLabelMap.value.get(f.a_label)
+    const metaB = bidderByLabelMap.value.get(f.b_label)
+    imgs.forEach((img, idx) => {
+      entries.push({
+        key: `${f.a_label}-${f.b_label}-${img.sha256_prefix}-${idx}`,
+        aLabel: f.a_label,
+        bLabel: f.b_label,
+        aGroup: metaA?.groupName || String(detail.group_name || '默认组'),
+        bGroup: metaB?.groupName || String(detail.group_name || '默认组'),
+        aFilename: metaA?.filename || f.a_label,
+        bFilename: metaB?.filename || f.b_label,
+        truncated,
+        totalMatchedCount,
+        image: img,
+      })
+    })
+  }
+  return entries
+})
+
+const activeImageEntry = computed<MatchedImageDialogEntry | null>(() => {
+  const list = matchedImageEntries.value
+  if (list.length === 0) return null
+  const idx = Math.max(0, Math.min(currentImageIdx.value, list.length - 1))
+  return list[idx]
+})
+
+const summaryMetrics = computed(() => {
+  const rep = activeReport.value
+  if (!rep) {
+    return {
+      passages: 0,
+      images: 0,
+      keywords: 0,
+      singleKeywordHits: 0,
+      metadata: 0,
+      price: 0,
+    }
+  }
+  const passages = (rep.pair_matrix || []).reduce((acc, p) => acc + (p.shared_passage_count || 0), 0)
+  let images = 0
+  let kwCollisions = 0
+  let metadata = 0
+  let price = 0
+  for (const f of rep.findings || []) {
+    if (f.code === 'SAME_EMBEDDED_IMAGE') {
+      const det = (f.detail || {}) as Record<string, unknown>
+      images += Number(det.total_matched_count || det.shared_count || 0)
+    } else if (f.dimension === 'custom_keyword') {
+      kwCollisions += 1
+    } else if (f.dimension === 'metadata_fingerprint') {
+      metadata += 1
+    } else if (f.dimension === 'price_regularity') {
+      price += 1
+    }
+  }
+  const singleKeywordHits = (rep.keyword_hits_summary || []).reduce((acc, s) => acc + (s.total_hits || 0), 0)
+  return {
+    passages,
+    images,
+    keywords: kwCollisions,
+    singleKeywordHits,
+    metadata,
+    price,
+  }
+})
+
+async function ensureImageLoaded(entry: MatchedImageDialogEntry | null): Promise<void> {
+  if (!entry || !activeReport.value) return
+  const imgKey = entry.image.image_key
+  if (!entry.image.previewable || !imgKey) return
+  if (blobUrlCache.value[imgKey] || blobLoadingKeys.value[imgKey]) return
+  blobLoadingKeys.value = { ...blobLoadingKeys.value, [imgKey]: true }
+  blobErrorKeys.value = { ...blobErrorKeys.value, [imgKey]: false }
+  try {
+    const objUrl = await similarityApi.fetchMediaObjectUrl(activeReport.value.id, imgKey)
+    blobUrlCache.value = { ...blobUrlCache.value, [imgKey]: objUrl }
+  } catch {
+    blobErrorKeys.value = { ...blobErrorKeys.value, [imgKey]: true }
+  } finally {
+    blobLoadingKeys.value = { ...blobLoadingKeys.value, [imgKey]: false }
+  }
+}
+
+watch(
+  [imageDialogVisible, activeImageEntry],
+  ([visible, entry]) => {
+    if (visible && entry) {
+      void ensureImageLoaded(entry)
+    }
+  },
+)
+
+function openImageCompareDialog(pairScope?: { aLabel: string; bLabel: string }): void {
+  if (pairScope) {
+    selectedPairKey.value = pairKey(pairScope.aLabel, pairScope.bLabel)
+  }
+  if (matchedImageEntries.value.length === 0) {
+    ElMessage.info('当前筛选范围内暂无可对照的相同内嵌图片')
+    return
+  }
+  currentImageIdx.value = 0
+  imageDialogVisible.value = true
+  void ensureImageLoaded(matchedImageEntries.value[0])
+}
+
+async function handleDownloadMatchedMedia(imageKey?: string | null): Promise<void> {
+  if (!activeReport.value || !imageKey) return
+  try {
+    const fn = await similarityApi.downloadMediaFile(activeReport.value.id, imageKey)
+    ElMessage.success(`已下载原始图文件：${fn}`)
+  } catch {
+    ElMessage.error('下载原始图文件失败')
+  }
+}
+
+function jumpBySummaryCard(target: 'passages' | 'images' | 'keywords' | 'metadata' | 'price'): void {
+  if (target === 'images') {
+    openImageCompareDialog()
+    return
+  }
+  if (target === 'passages') {
+    activeTab.value = 'passages'
+    return
+  }
+  activeTab.value = 'findings'
+  if (target === 'keywords') dimFilter.value = 'custom_keyword'
+  else if (target === 'metadata') dimFilter.value = 'metadata_fingerprint'
+  else if (target === 'price') dimFilter.value = 'price_regularity'
+}
 
 async function focusSimilarityReportTarget(rawReportId: unknown): Promise<void> {
   if (route.path !== '/similarity') return
@@ -440,6 +764,7 @@ onUnmounted(() => {
     reportFocusTimer = null
   }
   stopPolling()
+  clearMediaBlobCache()
 })
 </script>
 
@@ -466,7 +791,7 @@ onUnmounted(() => {
             type="primary"
             class="sim-run-btn"
             :loading="comparing"
-            :disabled="pendingBids.length < 2"
+            :disabled="!hasComparableGroup"
             @click="handleRunCompare"
           >
             {{ comparing ? '正在提交后台队列…' : `开始交叉比对 (${pendingBids.length} 份)` }}
@@ -475,10 +800,10 @@ onUnmounted(() => {
       </div>
 
       <div class="sim-upload-grid">
-        <!-- 左：可选招标底稿 -->
+        <!-- 左：可选招标底稿与自定义敏感词 -->
         <div class="sim-drop-box tender-box">
           <div class="box-title">
-            <span>① 可选参照：《招标文件》</span>
+            <span>① 可选参照：《招标文件》与重点敏感词</span>
             <el-tag size="small" type="info">防误报核心</el-tag>
           </div>
           <p class="box-desc">上传招标书后，比对引擎会自动扣除招标原条款与格式要求，只算真正自编正文的净相似度。</p>
@@ -491,38 +816,117 @@ onUnmounted(() => {
               <span class="fn">{{ tenderFile.name }}</span>
               <el-button link type="danger" size="small" @click="tenderFile = null">移除</el-button>
             </div>
+            <div class="kw-input-wrap">
+              <div class="kw-input-lbl">自定义重点排查敏感词（可选，逗号/顿号/换行分隔，最多 50 词）</div>
+              <el-input
+                v-model="customKeywordsInput"
+                type="textarea"
+                :rows="2"
+                placeholder="例如：陪标代写人名、特定项目简称、历史业主名称…"
+                resize="none"
+              />
+            </div>
           </div>
         </div>
 
-        <!-- 右：2~6 份参选投标书 -->
+        <!-- 右：不限份数参选投标书（支持分组与目录批量导入） -->
         <div class="sim-drop-box bids-box">
           <div class="box-title">
-            <span>② 参选投标文件列表（至少 2 份，不限上限）</span>
-            <label class="pick-btn primary">
-              <span>+ 添加投标书（可多选）</span>
-              <input
-                type="file"
-                multiple
-                accept=".docx,.pdf,.txt"
-                style="display: none"
-                @change="onBidsSelect"
+            <span>② 参选投标文件列表（支持分组与文件夹批量导入）</span>
+            <div class="upload-btns-row">
+              <label class="pick-btn primary">
+                <span>+ 添加文件（多选）</span>
+                <input
+                  type="file"
+                  multiple
+                  accept=".docx,.pdf,.txt"
+                  style="display: none"
+                  @change="onBidsSelect"
+                />
+              </label>
+              <label class="pick-btn">
+                <span>批量导入文件夹</span>
+                <input
+                  type="file"
+                  multiple
+                  webkitdirectory
+                  style="display: none"
+                  @change="onBidsFolderSelect"
+                />
+              </label>
+            </div>
+          </div>
+
+          <div class="group-mode-bar">
+            <el-radio-group v-model="uploadMode" size="small">
+              <el-radio-button value="single">单组全量比对</el-radio-button>
+              <el-radio-button value="grouped">按组分别比对（商务 / 技术组）</el-radio-button>
+            </el-radio-group>
+
+            <div v-if="uploadMode === 'grouped'" class="group-target-row">
+              <span class="gt-lbl">当前投入分组：</span>
+              <el-button
+                size="small"
+                :type="targetGroup === '商务组' && !customGroupInput.trim() ? 'primary' : 'default'"
+                @click="targetGroup = '商务组'; customGroupInput = ''"
+              >
+                商务组
+              </el-button>
+              <el-button
+                size="small"
+                :type="targetGroup === '技术组' && !customGroupInput.trim() ? 'primary' : 'default'"
+                @click="targetGroup = '技术组'; customGroupInput = ''"
+              >
+                技术组
+              </el-button>
+              <el-input
+                v-model="customGroupInput"
+                size="small"
+                placeholder="或输入自定义组名"
+                style="width: 140px"
+                clearable
               />
-            </label>
+            </div>
+          </div>
+
+          <div v-if="uploadMode === 'grouped' && groupStatsList.length > 0" class="group-pills-summary">
+            <el-tag
+              v-for="gs in groupStatsList"
+              :key="gs.groupName"
+              size="small"
+              :type="gs.count >= 2 ? 'success' : 'warning'"
+              effect="plain"
+            >
+              {{ gs.groupName }}：{{ gs.count }} 份{{ gs.count < 2 ? '（不足2份将跳过）' : '' }}
+            </el-tag>
+          </div>
+
+          <div v-if="singleFileWarningGroups.length > 0 && hasComparableGroup" class="group-warn-inline">
+            提示：{{ singleFileWarningGroups.join('、') }} 仅 1 份文件，提交后将自动跳过该组组内配对。
           </div>
 
           <div v-if="pendingBids.length === 0" class="empty-bids-hint">
-            尚未选择投标书，请点击右上角选择至少 2 份参选文件（支持任意数量与自定义简称）。
+            尚未选择投标书，请在右上角多选文件或选择文件夹批量导入至少 2 份参选文件（支持 .docx / .pdf / .txt）。
           </div>
           <div v-else class="pending-bid-list">
             <div v-for="(item, idx) in pendingBids" :key="item.id" class="pending-bid-row">
               <span class="idx-badge mono-num">#{{ idx + 1 }}</span>
               <el-input
+                v-if="uploadMode === 'grouped'"
+                v-model="item.groupName"
+                size="small"
+                placeholder="组名"
+                style="width: 96px"
+              />
+              <el-input
                 v-model="item.label"
                 size="small"
                 placeholder="文件简称（如：单位A）"
-                style="width: 150px"
+                style="width: 145px"
               />
-              <span class="fn-txt" :title="item.file.name">{{ item.file.name }}</span>
+              <span class="fn-txt" :title="item.relHint || item.file.name">
+                {{ item.relHint || item.file.name }}
+              </span>
               <el-button link type="danger" size="small" @click="removePendingBid(idx)">移除</el-button>
             </div>
           </div>
@@ -642,19 +1046,88 @@ onUnmounted(() => {
             </div>
           </div>
 
+          <!-- E51 总览 5 联直跳卡片 -->
+          <div class="sim-summary-cards">
+            <button type="button" class="sum-jump-card" @click="jumpBySummaryCard('passages')">
+              <span class="sjc-lbl">相同长句数（≥25字）</span>
+              <strong class="sjc-val mono-num">{{ summaryMetrics.passages }}</strong>
+              <span class="sjc-act">点击双栏高亮对照 →</span>
+            </button>
+            <button
+              type="button"
+              class="sum-jump-card"
+              :class="{ 'is-alert': summaryMetrics.images > 0 }"
+              @click="jumpBySummaryCard('images')"
+            >
+              <span class="sjc-lbl">相同内嵌图片数</span>
+              <strong class="sjc-val mono-num">{{ summaryMetrics.images }}</strong>
+              <span class="sjc-act">点击左右原图对照 →</span>
+            </button>
+            <button
+              type="button"
+              class="sum-jump-card"
+              :class="{ 'is-alert': summaryMetrics.keywords > 0 }"
+              @click="jumpBySummaryCard('keywords')"
+            >
+              <span class="sjc-lbl">敏感词碰撞 / 单标命中</span>
+              <strong class="sjc-val mono-num">{{ summaryMetrics.keywords }} / {{ summaryMetrics.singleKeywordHits }}</strong>
+              <span class="sjc-act">定位敏感词明细 →</span>
+            </button>
+            <button
+              type="button"
+              class="sum-jump-card"
+              :class="{ 'is-alert': summaryMetrics.metadata > 0 }"
+              @click="jumpBySummaryCard('metadata')"
+            >
+              <span class="sjc-lbl">文件属性与修订异常</span>
+              <strong class="sjc-val mono-num">{{ summaryMetrics.metadata }}</strong>
+              <span class="sjc-act">查看作者/工具/修订 →</span>
+            </button>
+            <button
+              type="button"
+              class="sum-jump-card"
+              :class="{ 'is-alert': summaryMetrics.price > 0 }"
+              @click="jumpBySummaryCard('price')"
+            >
+              <span class="sjc-lbl">报价规律与异常零元</span>
+              <strong class="sjc-val mono-num">{{ summaryMetrics.price }}</strong>
+              <span class="sjc-act">查看报价撞车证据 →</span>
+            </button>
+          </div>
+
+          <div v-if="(activeReport.skipped_groups || []).length > 0" class="skipped-groups-banner">
+            <el-alert
+              type="info"
+              :closable="false"
+              show-icon
+              :title="`分组跳过说明：${activeReport.skipped_groups!.map((g) => g.reason).join('；')}`"
+            />
+          </div>
+
           <!-- 两两 N x N 净相似度矩阵热力表 -->
           <div class="matrix-section">
             <div class="sec-sub-hd">
-              <span>两两对比净相似度矩阵（点击非对角格子可按组合筛选下方明细）</span>
-              <el-button
-                v-if="selectedPairKey !== 'ALL'"
-                link
-                type="primary"
-                size="small"
-                @click="selectedPairKey = 'ALL'"
-              >
-                清除组合筛选
-              </el-button>
+              <span>两两对比净相似度矩阵（点击非对角同组格子可按组合筛选下方明细）</span>
+              <div class="sec-sub-actions">
+                <el-button
+                  v-if="matchedImageEntries.length > 0"
+                  type="primary"
+                  plain
+                  size="small"
+                  @click="openImageCompareDialog()"
+                >
+                  查看左右重复图片对照 ({{ matchedImageEntries.length }})
+                </el-button>
+                <el-button
+                  v-if="selectedPairKey !== 'ALL'"
+                  link
+                  type="primary"
+                  size="small"
+                  @click="selectedPairKey = 'ALL'"
+                >
+                  清除组合筛选
+                </el-button>
+              </div>
             </div>
 
             <div class="matrix-scroll">
@@ -662,22 +1135,31 @@ onUnmounted(() => {
                 <thead>
                   <tr>
                     <th>参选文件</th>
-                    <th v-for="b in activeReport.bidders" :key="b.index">{{ b.label }}</th>
+                    <th v-for="b in activeReport.bidders" :key="b.index">
+                      <div>{{ b.label }}</div>
+                      <div v-if="hasMultipleGroups" class="th-group-sub">{{ b.group_name || '默认组' }}</div>
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr v-for="rowB in activeReport.bidders" :key="rowB.index">
-                    <td class="row-label">{{ rowB.label }}</td>
+                    <td class="row-label">
+                      <div>{{ rowB.label }}</div>
+                      <div v-if="hasMultipleGroups" class="th-group-sub">{{ rowB.group_name || '默认组' }}</div>
+                    </td>
                     <td
                       v-for="colB in activeReport.bidders"
                       :key="colB.index"
                       :class="[
                         rowB.index === colB.index
                           ? 'diag-cell'
-                          : `risk-cell-${findPairCell(rowB.index, colB.index)?.risk_level || 'low'}`,
+                          : findPairCell(rowB.index, colB.index)
+                            ? `risk-cell-${findPairCell(rowB.index, colB.index)!.risk_level}`
+                            : 'cross-group-cell',
                         {
                           'is-selected':
                             rowB.index !== colB.index &&
+                            Boolean(findPairCell(rowB.index, colB.index)) &&
                             pairKey(
                               findPairCell(rowB.index, colB.index)?.a_label || '',
                               findPairCell(rowB.index, colB.index)?.b_label || '',
@@ -694,6 +1176,12 @@ onUnmounted(() => {
                         <div class="cell-raw mono-num">
                           原文 {{ findPairCell(rowB.index, colB.index)!.raw_similarity_pct.toFixed(2) }}%
                         </div>
+                        <div v-if="(findPairCell(rowB.index, colB.index)!.shared_image_count || 0) > 0" class="cell-img-badge mono-num">
+                          同图 {{ findPairCell(rowB.index, colB.index)!.shared_image_count }}
+                        </div>
+                      </template>
+                      <template v-else>
+                        <span class="cross-grp-txt">异组不比</span>
                       </template>
                     </td>
                   </tr>
@@ -704,7 +1192,7 @@ onUnmounted(() => {
 
           <!-- 证据明细页签 -->
           <el-tabs v-model="activeTab" class="sim-tabs">
-            <el-tab-pane :label="`五维检测证据 (${filteredFindings.length})`" name="findings">
+            <el-tab-pane :label="`多维及围标证据 (${filteredFindings.length})`" name="findings">
               <div class="dim-filter-bar">
                 <el-radio-group v-model="dimFilter" size="small">
                   <el-radio-button value="ALL">全部维度</el-radio-button>
@@ -712,6 +1200,34 @@ onUnmounted(() => {
                     {{ lbl }}
                   </el-radio-button>
                 </el-radio-group>
+              </div>
+
+              <div
+                v-if="(activeReport.custom_keywords || []).length > 0 && (dimFilter === 'ALL' || dimFilter === 'custom_keyword')"
+                class="kw-summary-box"
+              >
+                <div class="kw-sum-hd">
+                  <b>自定义敏感词单标排查结果</b>
+                  <span class="kw-tags">
+                    共排查 {{ activeReport.custom_keywords!.length }} 词：{{ activeReport.custom_keywords!.join('、') }}
+                  </span>
+                </div>
+                <div v-if="(activeReport.keyword_hits_summary || []).length === 0" class="kw-none-tip">
+                  所有参选文件正文均未检出上述自定义敏感词。
+                </div>
+                <div v-else class="kw-hits-grid">
+                  <div v-for="(kh, ki) in activeReport.keyword_hits_summary" :key="ki" class="kw-hit-row">
+                    <el-tag size="small" type="info">{{ kh.group_name }}</el-tag>
+                    <b>{{ kh.label }}</b>
+                    <span class="kw-hit-items">
+                      <template v-for="(mk, mki) in kh.matched_keywords" :key="mki">
+                        <span class="kw-chip mono-num">
+                          「{{ mk.keyword }}」{{ mk.count }} 次（首次 {{ mk.first_page ? `P${mk.first_page}` : '定位中' }}）
+                        </span>
+                      </template>
+                    </span>
+                  </div>
+                </div>
               </div>
 
               <el-empty v-if="filteredFindings.length === 0" description="当前筛选下暂无异常撞车提示" :image-size="56" />
@@ -723,47 +1239,98 @@ onUnmounted(() => {
                     </span>
                     <span class="fc-dim">{{ DIMENSION_LABELS[f.dimension] || f.dimension }}</span>
                     <span class="fc-code mono-num">{{ f.code }}</span>
-                    <span class="fc-pair">{{ f.a_label }} ↔ {{ f.b_label }}</span>
+                    <span class="fc-pair">{{ f.a_label }}{{ f.b_label ? ` ↔ ${f.b_label}` : '' }}</span>
+                    <el-button
+                      v-if="f.code === 'SAME_EMBEDDED_IMAGE'"
+                      type="primary"
+                      link
+                      size="small"
+                      class="fc-img-btn"
+                      @click="openImageCompareDialog({ aLabel: f.a_label, bLabel: f.b_label })"
+                    >
+                      左右原图对照 →
+                    </el-button>
                   </div>
                   <div class="fc-msg">{{ f.message }}</div>
                 </div>
               </div>
             </el-tab-pane>
 
-            <el-tab-pane label="连续雷同原句双栏对照" name="passages">
-              <div v-for="pr in filteredPairs" :key="`${pr.a_index}-${pr.b_index}`" class="pair-passages-block">
-                <div class="pp-hd">
-                  <b>{{ pr.a_label }} ↔ {{ pr.b_label }}</b>
-                  <span class="mono-num">
-                    净相似度 {{ pr.net_similarity_pct.toFixed(2) }}% ｜ 共 {{ pr.shared_passage_count }} 处 ≥25 字一致自编句段
-                  </span>
-                </div>
-                <div v-if="pr.shared_passages.length === 0" class="muted-empty">
-                  剔除公共条款后未检出 ≥25 字连续一致自编长句。
-                </div>
-                <div v-else class="passage-cards">
-                  <div v-for="(ps, pIdx) in pr.shared_passages" :key="pIdx" class="passage-card">
-                    <div class="pc-head mono-num">
-                      <span>一致长句 #{{ pIdx + 1 }}（连续 {{ ps.norm_chars }} 字）</span>
+            <el-tab-pane label="连续雷同原句双栏联动对照" name="passages">
+              <el-empty
+                v-if="passageIndexList.length === 0"
+                description="剔除公共条款后当前筛选范围未检出 ≥25 字连续一致自编长句"
+                :image-size="56"
+              />
+              <div v-else class="passage-split-layout">
+                <!-- 左栏：可点击定位的命中片段索引 -->
+                <div class="passage-index-list">
+                  <div class="pil-hd mono-num">命中一致长句索引（{{ passageIndexList.length }} 处）</div>
+                  <button
+                    v-for="item in passageIndexList"
+                    :key="item.key"
+                    type="button"
+                    class="passage-idx-btn"
+                    :class="{ 'is-active': activePassageItem?.key === item.key }"
+                    @click="selectedPassageKey = item.key"
+                  >
+                    <div class="pib-top">
+                      <span class="pib-pair">{{ item.pair.a_label }} ↔ {{ item.pair.b_label }}</span>
+                      <span class="pib-len mono-num">{{ item.passage.norm_chars }} 字</span>
+                    </div>
+                    <div class="pib-meta mono-num">
+                      <span v-if="hasMultipleGroups">[{{ item.pair.group_name || '默认组' }}] </span>
                       <span>
-                        {{ pr.a_label }}: {{ formatPageOrOffset(ps.a_page ?? null, ps.a_offset) }}
-                        ｜ {{ pr.b_label }}: {{ formatPageOrOffset(ps.b_page ?? null, ps.b_offset) }}
+                        A:{{ formatPageOrOffset(item.passage.a_page ?? null, item.passage.a_offset) }} /
+                        B:{{ formatPageOrOffset(item.passage.b_page ?? null, item.passage.b_offset) }}
                       </span>
                     </div>
-                    <div class="pc-cols">
-                      <div class="pc-col">
-                        <div class="pc-col-head">
-                          <div class="pc-col-label">{{ pr.a_label }} 原文</div>
-                          <CopyActionBtn :text="ps.a_quote" :label="`${pr.a_label}原文`" />
+                    <div class="pib-preview">{{ item.passage.a_quote.slice(0, 48) }}…</div>
+                  </button>
+                </div>
+
+                <!-- 右栏：同步双栏前后文与标红对照阅读区 -->
+                <div v-if="activePassageItem" class="passage-sync-viewer">
+                  <div class="psv-hd">
+                    <div>
+                      <b>{{ activePassageItem.pair.a_label }} ↔ {{ activePassageItem.pair.b_label }}</b>
+                      <span class="psv-sub mono-num">
+                        一致长度 {{ activePassageItem.passage.norm_chars }} 字 ｜
+                        净相似度 {{ activePassageItem.pair.net_similarity_pct.toFixed(2) }}%
+                      </span>
+                    </div>
+                    <el-tag v-if="hasMultipleGroups" size="small" type="info">
+                      {{ activePassageItem.pair.group_name || '默认组' }}
+                    </el-tag>
+                  </div>
+
+                  <div class="pc-cols psv-cols">
+                    <div class="pc-col">
+                      <div class="pc-col-head">
+                        <div class="pc-col-label">
+                          {{ activePassageItem.pair.a_label }}
+                          （{{ formatPageOrOffset(activePassageItem.passage.a_page ?? null, activePassageItem.passage.a_offset) }}）
                         </div>
-                        <div class="pc-quote">{{ ps.a_quote }}</div>
+                        <CopyActionBtn :text="activePassageItem.passage.a_quote" :label="`${activePassageItem.pair.a_label}原文`" />
                       </div>
-                      <div class="pc-col">
-                        <div class="pc-col-head">
-                          <div class="pc-col-label">{{ pr.b_label }} 原文</div>
-                          <CopyActionBtn :text="ps.b_quote" :label="`${pr.b_label}原文`" />
+                      <div class="pc-quote psv-quote">
+                        <span v-if="activePassageItem.passage.a_context_before" class="ctx-muted">{{ activePassageItem.passage.a_context_before }}</span>
+                        <mark class="passage-hl">{{ activePassageItem.passage.a_quote }}</mark>
+                        <span v-if="activePassageItem.passage.a_context_after" class="ctx-muted">{{ activePassageItem.passage.a_context_after }}</span>
+                      </div>
+                    </div>
+                    <div class="pc-col">
+                      <div class="pc-col-head">
+                        <div class="pc-col-label">
+                          {{ activePassageItem.pair.b_label }}
+                          （{{ formatPageOrOffset(activePassageItem.passage.b_page ?? null, activePassageItem.passage.b_offset) }}）
                         </div>
-                        <div class="pc-quote">{{ ps.b_quote }}</div>
+                        <CopyActionBtn :text="activePassageItem.passage.b_quote" :label="`${activePassageItem.pair.b_label}原文`" />
+                      </div>
+                      <div class="pc-quote psv-quote">
+                        <span v-if="activePassageItem.passage.b_context_before" class="ctx-muted">{{ activePassageItem.passage.b_context_before }}</span>
+                        <mark class="passage-hl">{{ activePassageItem.passage.b_quote }}</mark>
+                        <span v-if="activePassageItem.passage.b_context_after" class="ctx-muted">{{ activePassageItem.passage.b_context_after }}</span>
                       </div>
                     </div>
                   </div>
@@ -773,22 +1340,29 @@ onUnmounted(() => {
 
             <el-tab-pane :label="`文档指纹与报价概览 (${activeReport.bidders.length})`" name="bidders">
               <el-table :data="activeReport.bidders" border size="small" style="width: 100%">
-                <el-table-column prop="label" label="简称" width="140" />
-                <el-table-column prop="filename" label="文件名" min-width="200" />
-                <el-table-column label="总字数 / 净字数" width="145">
+                <el-table-column prop="label" label="简称" width="130" />
+                <el-table-column label="所属分组" width="105">
+                  <template #default="{ row }">
+                    <el-tag size="small" effect="plain">{{ row.group_name || '默认组' }}</el-tag>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="filename" label="文件名" min-width="190" />
+                <el-table-column label="总字数 / 净字数" width="140">
                   <template #default="{ row }">
                     <span class="mono-num">{{ row.chars }} / {{ row.net_chars }}</span>
                   </template>
                 </el-table-column>
-                <el-table-column label="文档作者 / 修改人" min-width="170">
+                <el-table-column label="文档作者 / 修改人 / 模板" min-width="190">
                   <template #default="{ row }">
                     <span>{{
-                      [row.metadata?.author, row.metadata?.last_modified_by].filter(Boolean).join(' / ') || '—'
+                      [row.metadata?.author, row.metadata?.last_modified_by, row.metadata?.template]
+                        .filter(Boolean)
+                        .join(' / ') || '—'
                     }}</span>
                   </template>
                 </el-table-column>
-                <el-table-column prop="media_count" label="内嵌图片" width="90" align="center" />
-                <el-table-column label="投标总价 (元)" width="150">
+                <el-table-column prop="media_count" label="内嵌图片" width="85" align="center" />
+                <el-table-column label="投标总价 (元)" width="145">
                   <template #default="{ row }">
                     <span class="mono-num">{{ formatMoneyDisplay(row.bid_total) }}</span>
                   </template>
@@ -799,6 +1373,142 @@ onUnmounted(() => {
         </template>
       </main>
     </div>
+
+    <!-- E51：左右重复图片同屏对照弹窗 -->
+    <el-dialog
+      v-model="imageDialogVisible"
+      title="左右重复内嵌图片同屏对照"
+      width="920px"
+      top="6vh"
+      destroy-on-close
+    >
+      <template v-if="activeImageEntry">
+        <el-alert
+          v-if="activeImageEntry.truncated"
+          type="warning"
+          :closable="false"
+          show-icon
+          style="margin-bottom: 12px"
+          :title="`该组共命中 ${activeImageEntry.totalMatchedCount} 张碰撞图片，受单报告 60 组媒体落盘上限限制，仅展示前 60 组内嵌图片实体。`"
+        />
+
+        <div class="img-cmp-toolbar">
+          <div class="ict-info">
+            <span class="ict-pair">{{ activeImageEntry.aLabel }} ↔ {{ activeImageEntry.bLabel }}</span>
+            <el-tag size="small" effect="plain" class="mono-num">
+              SHA256: {{ activeImageEntry.image.sha256_prefix }}
+            </el-tag>
+            <el-tag size="small" type="info" class="mono-num">
+              .{{ activeImageEntry.image.ext.toUpperCase() }}
+              <template v-if="activeImageEntry.image.width && activeImageEntry.image.height">
+                · {{ activeImageEntry.image.width }}×{{ activeImageEntry.image.height }}
+              </template>
+            </el-tag>
+          </div>
+          <div class="ict-nav">
+            <el-button size="small" :disabled="currentImageIdx <= 0" @click="currentImageIdx -= 1">
+              上一张
+            </el-button>
+            <span class="mono-num">{{ currentImageIdx + 1 }} / {{ matchedImageEntries.length }}</span>
+            <el-button
+              size="small"
+              :disabled="currentImageIdx >= matchedImageEntries.length - 1"
+              @click="currentImageIdx += 1"
+            >
+              下一张
+            </el-button>
+          </div>
+        </div>
+
+        <div class="img-cmp-grid">
+          <div class="img-cmp-pane">
+            <div class="icp-hd">
+              <div>
+                <b>{{ activeImageEntry.aLabel }}</b>
+                <el-tag size="small" effect="plain" style="margin-left: 6px">{{ activeImageEntry.aGroup }}</el-tag>
+              </div>
+              <span class="mono-num">
+                {{ formatPageOrOffset(activeImageEntry.image.a_page ?? null, activeImageEntry.image.a_offset ?? 0) }}
+              </span>
+            </div>
+            <div class="icp-fn">{{ activeImageEntry.aFilename }}</div>
+            <div class="icp-body">
+              <template v-if="!activeImageEntry.image.previewable">
+                <div class="non-preview-box">
+                  <div class="np-ext">.{{ activeImageEntry.image.ext.toUpperCase() }}</div>
+                  <p>该图属于矢量或非网页直显格式，不支持浏览器直接渲染预览。</p>
+                  <el-button
+                    v-if="activeImageEntry.image.image_key"
+                    size="small"
+                    type="primary"
+                    plain
+                    @click="handleDownloadMatchedMedia(activeImageEntry.image.image_key)"
+                  >
+                    下载原始图片查验
+                  </el-button>
+                </div>
+              </template>
+              <template v-else-if="activeImageEntry.image.image_key && blobUrlCache[activeImageEntry.image.image_key]">
+                <img
+                  :src="blobUrlCache[activeImageEntry.image.image_key]"
+                  :alt="`${activeImageEntry.aLabel} 碰撞图`"
+                  class="cmp-preview-img"
+                />
+              </template>
+              <template v-else-if="activeImageEntry.image.image_key && blobLoadingKeys[activeImageEntry.image.image_key]">
+                <div class="non-preview-box">正在安全加载加密鉴权原图…</div>
+              </template>
+              <template v-else>
+                <div class="non-preview-box">未落盘或原图暂不可用（SHA256: {{ activeImageEntry.image.sha256_prefix }}）</div>
+              </template>
+            </div>
+          </div>
+
+          <div class="img-cmp-pane">
+            <div class="icp-hd">
+              <div>
+                <b>{{ activeImageEntry.bLabel }}</b>
+                <el-tag size="small" effect="plain" style="margin-left: 6px">{{ activeImageEntry.bGroup }}</el-tag>
+              </div>
+              <span class="mono-num">
+                {{ formatPageOrOffset(activeImageEntry.image.b_page ?? null, activeImageEntry.image.b_offset ?? 0) }}
+              </span>
+            </div>
+            <div class="icp-fn">{{ activeImageEntry.bFilename }}</div>
+            <div class="icp-body">
+              <template v-if="!activeImageEntry.image.previewable">
+                <div class="non-preview-box">
+                  <div class="np-ext">.{{ activeImageEntry.image.ext.toUpperCase() }}</div>
+                  <p>该图属于矢量或非网页直显格式，不支持浏览器直接渲染预览。</p>
+                  <el-button
+                    v-if="activeImageEntry.image.image_key"
+                    size="small"
+                    type="primary"
+                    plain
+                    @click="handleDownloadMatchedMedia(activeImageEntry.image.image_key)"
+                  >
+                    下载原始图片查验
+                  </el-button>
+                </div>
+              </template>
+              <template v-else-if="activeImageEntry.image.image_key && blobUrlCache[activeImageEntry.image.image_key]">
+                <img
+                  :src="blobUrlCache[activeImageEntry.image.image_key]"
+                  :alt="`${activeImageEntry.bLabel} 碰撞图`"
+                  class="cmp-preview-img"
+                />
+              </template>
+              <template v-else-if="activeImageEntry.image.image_key && blobLoadingKeys[activeImageEntry.image.image_key]">
+                <div class="non-preview-box">正在安全加载加密鉴权原图…</div>
+              </template>
+              <template v-else>
+                <div class="non-preview-box">未落盘或原图暂不可用（SHA256: {{ activeImageEntry.image.sha256_prefix }}）</div>
+              </template>
+            </div>
+          </div>
+        </div>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -1391,6 +2101,398 @@ onUnmounted(() => {
 .history-item.is-active {
   border-left-color: var(--brand, #1d4ed8);
   background: #f5f8ff;
+}
+
+.kw-input-wrap {
+  margin-top: 4px;
+}
+
+.kw-input-lbl {
+  font-size: 12px;
+  color: var(--txt-sec);
+  margin-bottom: 4px;
+}
+
+.upload-btns-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.group-mode-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 6px 0 10px 0;
+}
+
+.group-target-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.gt-lbl {
+  font-size: 12px;
+  color: var(--txt-sec);
+}
+
+.group-pills-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.group-warn-inline {
+  font-size: 12px;
+  color: #b45309;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 6px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+}
+
+.sim-summary-cards {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+@media (max-width: 1120px) {
+  .sim-summary-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.sum-jump-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.sum-jump-card:hover {
+  border-color: var(--brand, #2563eb);
+  background: #eff6ff;
+}
+
+.sum-jump-card.is-alert {
+  border-color: #fecaca;
+  background: #fef2f2;
+}
+
+.sjc-lbl {
+  font-size: 12px;
+  color: var(--txt-sec);
+}
+
+.sjc-val {
+  font-size: 18px;
+  font-weight: 800;
+  color: var(--txt-strong);
+}
+
+.sjc-act {
+  font-size: 11px;
+  color: var(--brand, #2563eb);
+}
+
+.skipped-groups-banner {
+  margin-bottom: 12px;
+}
+
+.sec-sub-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.th-group-sub {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--txt-sec);
+}
+
+.cross-group-cell {
+  background: #f1f5f9;
+  color: #94a3b8;
+  cursor: default !important;
+}
+
+.cross-grp-txt {
+  font-size: 11px;
+}
+
+.cell-img-badge {
+  margin-top: 2px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #b91c1c;
+}
+
+.kw-summary-box {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+
+.kw-sum-hd {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  margin-bottom: 6px;
+}
+
+.kw-tags,
+.kw-none-tip {
+  font-size: 12px;
+  color: var(--txt-sec);
+}
+
+.kw-hits-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.kw-hit-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.kw-hit-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.kw-chip {
+  background: #fff7ed;
+  border: 1px solid #fed7aa;
+  color: #9a3412;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.fc-img-btn {
+  margin-left: auto;
+}
+
+.passage-split-layout {
+  display: grid;
+  grid-template-columns: 310px 1fr;
+  gap: 12px;
+  align-items: start;
+}
+
+@media (max-width: 980px) {
+  .passage-split-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.passage-index-list {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+  max-height: 520px;
+  overflow-y: auto;
+}
+
+.pil-hd {
+  padding: 8px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  border-bottom: 1px solid #e2e8f0;
+  color: var(--txt-strong);
+}
+
+.passage-idx-btn {
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-bottom: 1px solid #e2e8f0;
+  background: transparent;
+  padding: 9px 10px;
+  cursor: pointer;
+}
+
+.passage-idx-btn:hover {
+  background: #f1f5f9;
+}
+
+.passage-idx-btn.is-active {
+  background: #eff6ff;
+  border-left: 3px solid var(--brand, #2563eb);
+}
+
+.pib-top {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--txt-strong);
+  margin-bottom: 3px;
+}
+
+.pib-len {
+  color: #b91c1c;
+}
+
+.pib-meta {
+  font-size: 11px;
+  color: var(--txt-sec);
+  margin-bottom: 3px;
+}
+
+.pib-preview {
+  font-size: 12px;
+  color: #475569;
+  line-height: 1.4;
+}
+
+.passage-sync-viewer {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 12px;
+  background: #fff;
+}
+
+.psv-hd {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+.psv-sub {
+  margin-left: 10px;
+  font-size: 12px;
+  color: var(--txt-sec);
+}
+
+.psv-quote {
+  line-height: 1.75;
+}
+
+.ctx-muted {
+  color: #64748b;
+}
+
+.passage-hl {
+  background: #fee2e2;
+  color: #991b1b;
+  padding: 1px 3px;
+  border-radius: 3px;
+  font-weight: 600;
+}
+
+.img-cmp-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.ict-info,
+.ict-nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ict-pair {
+  font-weight: 700;
+  color: var(--txt-strong);
+}
+
+.img-cmp-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 768px) {
+  .img-cmp-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.img-cmp-pane {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: #f8fafc;
+}
+
+.icp-hd {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+  margin-bottom: 4px;
+}
+
+.icp-fn {
+  font-size: 12px;
+  color: var(--txt-sec);
+  margin-bottom: 10px;
+  word-break: break-all;
+}
+
+.icp-body {
+  min-height: 260px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #fff;
+  border: 1px dashed #cbd5e1;
+  border-radius: 6px;
+  padding: 10px;
+}
+
+.cmp-preview-img {
+  max-width: 100%;
+  max-height: 360px;
+  object-fit: contain;
+  border-radius: 4px;
+}
+
+.non-preview-box {
+  text-align: center;
+  color: #475569;
+  font-size: 12.5px;
+  padding: 16px;
+}
+
+.np-ext {
+  font-size: 18px;
+  font-weight: 800;
+  color: #0f172a;
+  margin-bottom: 6px;
 }
 
 @media (max-width: 768px) {

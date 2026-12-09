@@ -21,7 +21,8 @@ import itertools
 import json
 from pathlib import Path
 import re
-from typing import Any, Callable, Optional
+import struct
+from typing import Any, Callable, Optional, Sequence
 import zipfile
 
 from docx import Document
@@ -35,10 +36,90 @@ from core.quote_verifier import normalize_zh, verify_quote
 from core.response_checker import build_unified_page_context, resolve_unified_page
 
 __all__ = [
+    'MAX_EXTRACTED_MEDIA_PER_REPORT',
+    'normalize_custom_keywords',
     'extract_file_fingerprint',
     'analyze_bid_similarity',
     'export_similarity_report_docx',
 ]
+
+MAX_EXTRACTED_MEDIA_PER_REPORT = 60
+_WEB_PREVIEWABLE_IMAGE_EXTS = frozenset({'png', 'jpg', 'gif', 'webp', 'bmp'})
+_GENERIC_TOOL_PRODUCER_EXACT = frozenset({
+    'microsoft office word',
+    'microsoft macintosh word',
+    'microsoft windows word',
+    'microsoft word',
+    'microsoft office',
+    'onlyoffice',
+    'google docs',
+    'apple pages',
+    'wps',
+    'wps office',
+    'wps文字',
+    'kingsoft',
+    'kingsoft wps',
+    'libreoffice',
+    'openoffice',
+    'python-docx',
+    'apache poi',
+    'pymupdf',
+    'fitz',
+    'reportlab',
+    'adobe acrobat',
+    'adobe pdf library',
+    'pdfium',
+    'chromium',
+    'chrome',
+    'skia/pdf',
+    'skia',
+    'wkhtmltopdf',
+    'foxit',
+    'foxit pdf',
+    'phantomjs',
+    'qt',
+    'apple quartz',
+    'quartz pdfcontext',
+    'macos',
+    'cairo',
+    'ghostscript',
+    'normal',
+    'normal.dot',
+    'normal.dotm',
+    'normal.dotx',
+    'normalemail.dotm',
+})
+_GENERIC_TOOL_PRODUCER_PREFIXES = (
+    'microsoft word',
+    'microsoft macintosh word',
+    'microsoft windows word',
+    'microsoft office',
+    'microsoft print to pdf',
+    'onlyoffice',
+    'google docs',
+    'apple pages',
+    'wps',
+    'kingsoft',
+    'libreoffice',
+    'openoffice',
+    'python-docx',
+    'apache poi',
+    'pymupdf',
+    'reportlab',
+    'adobe acrobat',
+    'adobe pdf',
+    'pdfium',
+    'skia/pdf',
+    'foxit',
+    'quartz',
+    'cairo',
+    'ghostscript',
+)
+_GENERIC_MS_OFFICE_RE = re.compile(r'^microsoft[®\s]+(?:macintosh\s+|windows\s+)?(?:office\s+)?(?:word|excel|powerpoint|print to pdf)\b')
+_FREE_PRICE_EXEMPT_RE = re.compile(
+    r'(?:免费|赠送|赠品|含在总价|已包含|不单独计费|不另行收费|不单独报价|0\s*元|零\s*元|免费提供)'
+)
+_CUSTOM_KEYWORD_SPLIT_RE = re.compile(r'[\n,，、;；]+')
 
 # 常见通用系统用户名/工具名（命中作者碰撞时降级 warning，真实个人名/专有账号报 error）
 _GENERIC_AUTHOR_NAMES = frozenset({
@@ -179,6 +260,81 @@ def _parse_meta_datetime(raw: Optional[str]) -> Optional[datetime]:
         return None
 
 
+def _normalize_image_ext(raw_ext: str, blob: Optional[bytes] = None) -> str:
+    """将图片扩展名统一小写并把 jpeg 归一为 jpg；未知时通过文件头魔数嗅探。"""
+    ext = (raw_ext or '').strip().lstrip('.').lower()
+    if ext == 'jpeg':
+        return 'jpg'
+    if ext and re.fullmatch(r'[a-z0-9]{1,5}', ext):
+        return ext
+    if blob:
+        if blob.startswith(b'\x89PNG\r\n\x1a\n'):
+            return 'png'
+        if blob.startswith(b'\xff\xd8\xff'):
+            return 'jpg'
+        if blob.startswith((b'GIF87a', b'GIF89a')):
+            return 'gif'
+        if len(blob) >= 12 and blob[:4] == b'RIFF' and blob[8:12] == b'WEBP':
+            return 'webp'
+        if blob.startswith(b'BM'):
+            return 'bmp'
+        if blob.startswith(b'\xd7\xcd\xc6\x9a'):
+            return 'wmf'
+        if len(blob) >= 44 and blob[:4] == b'\x01\x00\x00\x00' and blob[40:44] == b' EMF':
+            return 'emf'
+        if blob.startswith((b'II*\x00', b'MM\x00*')):
+            return 'tiff'
+        head_txt = blob[:256].lstrip().lower()
+        if head_txt.startswith((b'<svg', b'<?xml')) and b'<svg' in head_txt:
+            return 'svg'
+    return 'bin'
+
+
+def _probe_image_dimensions(blob: bytes, ext: str) -> tuple[Optional[int], Optional[int]]:
+    """纯字节嗅探常见光栅图片宽高（不引入图像解码重库）。"""
+    if not blob:
+        return None, None
+    try:
+        if ext == 'png' and len(blob) >= 24 and blob[:8] == b'\x89PNG\r\n\x1a\n':
+            w, h = struct.unpack('>II', blob[16:24])
+            return int(w), int(h)
+        if ext == 'gif' and len(blob) >= 10 and blob[:6] in (b'GIF87a', b'GIF89a'):
+            w, h = struct.unpack('<HH', blob[6:10])
+            return int(w), int(h)
+        if ext == 'bmp' and len(blob) >= 26 and blob[:2] == b'BM':
+            w, h = struct.unpack('<ii', blob[18:26])
+            return abs(int(w)), abs(int(h))
+        if ext == 'jpg' and blob.startswith(b'\xff\xd8'):
+            idx = 2
+            n = len(blob)
+            while idx + 4 < n:
+                if blob[idx] != 0xFF:
+                    idx += 1
+                    continue
+                while idx < n and blob[idx] == 0xFF:
+                    idx += 1
+                if idx >= n:
+                    break
+                marker = blob[idx]
+                idx += 1
+                if marker in (0xD8, 0xD9) or (0xD0 <= marker <= 0xD7):
+                    continue
+                if idx + 2 > n:
+                    break
+                seg_len = struct.unpack('>H', blob[idx:idx + 2])[0]
+                if seg_len < 2 or idx + seg_len > n:
+                    break
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    if idx + 7 <= n:
+                        h, w = struct.unpack('>HH', blob[idx + 3:idx + 7])
+                        return int(w), int(h)
+                    break
+                idx += seg_len
+    except Exception:
+        pass
+    return None, None
+
+
 def _xml_child_text(root: Optional[ET._Element], local_name: str) -> Optional[str]:
     if root is None:
         return None
@@ -189,8 +345,106 @@ def _xml_child_text(root: Optional[ET._Element], local_name: str) -> Optional[st
     return None
 
 
+def _extract_docx_media_locations(zf: zipfile.ZipFile) -> dict[str, list[int]]:
+    """纯只读扫描 docx document.xml 与 rels，统计每个 word/media/* 图片出现的近似正文字符偏移。"""
+    names = set(zf.namelist())
+    if 'word/_rels/document.xml.rels' not in names or 'word/document.xml' not in names:
+        return {}
+    rid_to_target: dict[str, str] = {}
+    try:
+        rels_root = ET.fromstring(zf.read('word/_rels/document.xml.rels'))
+        for rel in rels_root.iter():
+            tag = rel.tag.split('}')[-1] if isinstance(rel.tag, str) else ''
+            if tag != 'Relationship':
+                continue
+            rid = (rel.attrib.get('Id') or '').strip()
+            target = (rel.attrib.get('Target') or '').strip().replace('\\', '/')
+            if not rid or not target:
+                continue
+            if target.startswith('/'):
+                canon = target.lstrip('/')
+            elif target.startswith('word/'):
+                canon = target
+            else:
+                canon = f"word/{target.lstrip('./')}"
+            rid_to_target[rid] = canon
+    except Exception:
+        return {}
+
+    if not rid_to_target:
+        return {}
+
+    loc_map: dict[str, list[int]] = {}
+    try:
+        doc_root = ET.fromstring(zf.read('word/document.xml'))
+        char_pos = 0
+        for el in doc_root.iter():
+            tag = el.tag.split('}')[-1] if isinstance(el.tag, str) else ''
+            if tag == 't' and el.text:
+                char_pos += len(el.text)
+            elif tag == 'p' and char_pos > 0:
+                char_pos += 1
+            elif tag in ('blip', 'imagedata'):
+                rid = ''
+                for ak, av in el.attrib.items():
+                    ak_local = ak.split('}')[-1]
+                    if ak_local in ('embed', 'id') and av:
+                        rid = av.strip()
+                        break
+                target = rid_to_target.get(rid)
+                if target:
+                    loc_map.setdefault(target, []).append(char_pos)
+    except Exception:
+        return {}
+    return loc_map
+
+
+def _extract_docx_revisions(zf: zipfile.ZipFile) -> tuple[list[str], list[dict[str, str]]]:
+    """纯只读提取 docx 修订记录（w:ins / w:del）与批注（comments.xml）作者与时间戳。"""
+    names = set(zf.namelist())
+    authors: list[str] = []
+    seen_authors: set[str] = set()
+    entries: list[dict[str, str]] = []
+
+    def _collect_from_xml(raw_bytes: bytes, target_tags: tuple[str, ...], kind_map: dict[str, str]) -> None:
+        try:
+            root = ET.fromstring(raw_bytes)
+        except Exception:
+            return
+        for el in root.iter():
+            tag = el.tag.split('}')[-1] if isinstance(el.tag, str) else ''
+            if tag not in target_tags:
+                continue
+            author_val = ''
+            date_val = ''
+            for ak, av in el.attrib.items():
+                ak_local = ak.split('}')[-1]
+                if ak_local == 'author' and av:
+                    author_val = av.strip()
+                elif ak_local == 'date' and av:
+                    date_val = av.strip()
+            if not author_val or author_val.lower() in _LIBRARY_DEFAULT_AUTHORS:
+                continue
+            al = author_val.lower()
+            if al not in seen_authors:
+                seen_authors.add(al)
+                authors.append(author_val)
+            if len(entries) < 50:
+                entries.append({
+                    'kind': kind_map.get(tag, tag),
+                    'author': author_val,
+                    'date': date_val,
+                })
+
+    if 'word/document.xml' in names:
+        _collect_from_xml(zf.read('word/document.xml'), ('ins', 'del'), {'ins': '修订插入', 'del': '修订删除'})
+    if 'word/comments.xml' in names:
+        _collect_from_xml(zf.read('word/comments.xml'), ('comment',), {'comment': '文档批注'})
+    return authors, entries
+
+
 def extract_file_fingerprint(file_path: str | Path) -> dict[str, Any]:
-    """提取 .docx / .pdf / .txt 底层元数据指纹与内嵌图片二进制 SHA256 集合。"""
+    """提取 .docx / .pdf / .txt 底层元数据指纹与内嵌图片元信息/二进制 SHA256 集合（纯只读无副作用）。"""
     p = Path(file_path)
     ext = p.suffix.lower()
     metadata: dict[str, Any] = {
@@ -200,12 +454,16 @@ def extract_file_fingerprint(file_path: str | Path) -> dict[str, Any]:
         'producer': None,
         'company': None,
         'application': None,
+        'template': None,
         'created': None,
         'modified': None,
         'revision': None,
+        'revision_authors': [],
+        'revision_entries': [],
     }
     media_hashes: list[str] = []
     seen_hashes: set[str] = set()
+    media_meta: dict[str, dict[str, Any]] = {}
 
     if ext == '.docx' and p.is_file():
         try:
@@ -226,17 +484,42 @@ def extract_file_fingerprint(file_path: str | Path) -> dict[str, Any]:
                         app_root = ET.fromstring(zf.read('docProps/app.xml'))
                         metadata['company'] = _xml_child_text(app_root, 'Company')
                         metadata['application'] = _xml_child_text(app_root, 'Application')
+                        metadata['template'] = _xml_child_text(app_root, 'Template')
                     except Exception:
                         pass
+                rev_authors, rev_entries = _extract_docx_revisions(zf)
+                metadata['revision_authors'] = rev_authors
+                metadata['revision_entries'] = rev_entries
+
+                docx_media_locs = _extract_docx_media_locations(zf)
                 for name in sorted(names):
                     if name.startswith('word/media/') and not name.endswith('/'):
                         try:
                             blob = zf.read(name)
                             if len(blob) >= 64:
                                 digest = hashlib.sha256(blob).hexdigest()
+                                img_ext = _normalize_image_ext(Path(name).suffix, blob)
+                                offs = docx_media_locs.get(name, [])
                                 if digest not in seen_hashes:
                                     seen_hashes.add(digest)
                                     media_hashes.append(digest)
+                                    w, h = _probe_image_dimensions(blob, img_ext)
+                                    media_meta[digest] = {
+                                        'sha256': digest,
+                                        'sha256_prefix': digest[:16],
+                                        'ext': img_ext,
+                                        'previewable': img_ext in _WEB_PREVIEWABLE_IMAGE_EXTS,
+                                        'size_bytes': len(blob),
+                                        'width': w,
+                                        'height': h,
+                                        'pages': [],
+                                        'offsets': list(offs[:8]),
+                                    }
+                                elif offs:
+                                    cur_offs = media_meta[digest].setdefault('offsets', [])
+                                    for o in offs:
+                                        if o not in cur_offs and len(cur_offs) < 8:
+                                            cur_offs.append(o)
                         except Exception:
                             continue
         except Exception:
@@ -252,6 +535,98 @@ def extract_file_fingerprint(file_path: str | Path) -> dict[str, Any]:
                 metadata['created'] = (raw_meta.get('creationDate') or '').strip() or None
                 metadata['modified'] = (raw_meta.get('modDate') or '').strip() or None
 
+                xref_pages: dict[int, list[int]] = {}
+                ordered_xrefs: list[int] = []
+                for page_idx, page in enumerate(doc):
+                    pg_no = page_idx + 1
+                    for img_info in page.get_images(full=True):
+                        xref = int(img_info[0])
+                        if xref not in xref_pages:
+                            xref_pages[xref] = []
+                            ordered_xrefs.append(xref)
+                        if pg_no not in xref_pages[xref]:
+                            xref_pages[xref].append(pg_no)
+
+                for xref in ordered_xrefs:
+                    try:
+                        img_dict = doc.extract_image(xref)
+                        blob = img_dict.get('image') if img_dict else None
+                        if isinstance(blob, (bytes, bytearray)) and len(blob) >= 64:
+                            raw_bytes = bytes(blob)
+                            digest = hashlib.sha256(raw_bytes).hexdigest()
+                            img_ext = _normalize_image_ext(str(img_dict.get('ext') or ''), raw_bytes)
+                            pgs = xref_pages.get(xref, [])
+                            if digest not in seen_hashes:
+                                seen_hashes.add(digest)
+                                media_hashes.append(digest)
+                                w = img_dict.get('width')
+                                h = img_dict.get('height')
+                                if w is None or h is None:
+                                    pw, ph = _probe_image_dimensions(raw_bytes, img_ext)
+                                    w = w if w is not None else pw
+                                    h = h if h is not None else ph
+                                media_meta[digest] = {
+                                    'sha256': digest,
+                                    'sha256_prefix': digest[:16],
+                                    'ext': img_ext,
+                                    'previewable': img_ext in _WEB_PREVIEWABLE_IMAGE_EXTS,
+                                    'size_bytes': len(raw_bytes),
+                                    'width': int(w) if w is not None else None,
+                                    'height': int(h) if h is not None else None,
+                                    'pages': list(pgs[:8]),
+                                    'offsets': [],
+                                }
+                            else:
+                                cur_pgs = media_meta[digest].setdefault('pages', [])
+                                for pg in pgs:
+                                    if pg not in cur_pgs and len(cur_pgs) < 8:
+                                        cur_pgs.append(pg)
+                    except Exception:
+                        continue
+            finally:
+                doc.close()
+        except Exception:
+            pass
+
+    return {
+        'metadata': metadata,
+        'media_hashes': media_hashes,
+        'media_count': len(media_hashes),
+        'media_meta': media_meta,
+    }
+
+
+def _extract_media_blobs_by_sha256(
+    file_path: Path,
+    target_hashes: set[str],
+) -> dict[str, tuple[bytes, str]]:
+    """仅当组内命中 SAME_EMBEDDED_IMAGE 且开启落盘目录时，从原件按需抽取指定哈希图片字节流。"""
+    if not target_hashes or not file_path.is_file():
+        return {}
+    found: dict[str, tuple[bytes, str]] = {}
+    ext = file_path.suffix.lower()
+    if ext == '.docx':
+        try:
+            with zipfile.ZipFile(file_path, 'r') as zf:
+                for name in sorted(zf.namelist()):
+                    if name.startswith('word/media/') and not name.endswith('/'):
+                        try:
+                            blob = zf.read(name)
+                            if len(blob) >= 64:
+                                digest = hashlib.sha256(blob).hexdigest()
+                                if digest in target_hashes and digest not in found:
+                                    img_ext = _normalize_image_ext(Path(name).suffix, blob)
+                                    found[digest] = (blob, img_ext)
+                                    if len(found) == len(target_hashes):
+                                        break
+                        except Exception:
+                            continue
+        except Exception:
+            pass
+    elif ext == '.pdf':
+        try:
+            doc = pymupdf.open(str(file_path))
+            try:
                 seen_xrefs: set[int] = set()
                 for page in doc:
                     for img_info in page.get_images(full=True):
@@ -263,22 +638,20 @@ def extract_file_fingerprint(file_path: str | Path) -> dict[str, Any]:
                             img_dict = doc.extract_image(xref)
                             blob = img_dict.get('image') if img_dict else None
                             if isinstance(blob, (bytes, bytearray)) and len(blob) >= 64:
-                                digest = hashlib.sha256(blob).hexdigest()
-                                if digest not in seen_hashes:
-                                    seen_hashes.add(digest)
-                                    media_hashes.append(digest)
+                                raw_bytes = bytes(blob)
+                                digest = hashlib.sha256(raw_bytes).hexdigest()
+                                if digest in target_hashes and digest not in found:
+                                    img_ext = _normalize_image_ext(str(img_dict.get('ext') or ''), raw_bytes)
+                                    found[digest] = (raw_bytes, img_ext)
+                                    if len(found) == len(target_hashes):
+                                        return found
                         except Exception:
                             continue
             finally:
                 doc.close()
         except Exception:
             pass
-
-    return {
-        'metadata': metadata,
-        'media_hashes': media_hashes,
-        'media_count': len(media_hashes),
-    }
+    return found
 
 
 def _build_shingle_set(norm_text: str, k: int) -> set[str]:
@@ -415,6 +788,10 @@ def _find_shared_passages(
 
         quote_a = _mask_sensitive_text(raw_a[orig_sa:orig_ea].strip())
         quote_b = _mask_sensitive_text(raw_b[orig_sb:orig_eb].strip())
+        ctx_before_a = _mask_sensitive_text(raw_a[max(0, orig_sa - 60):orig_sa].strip())
+        ctx_after_a = _mask_sensitive_text(raw_a[orig_ea:min(len(raw_a), orig_ea + 60)].strip())
+        ctx_before_b = _mask_sensitive_text(raw_b[max(0, orig_sb - 60):orig_sb].strip())
+        ctx_after_b = _mask_sensitive_text(raw_b[orig_eb:min(len(raw_b), orig_eb + 60)].strip())
         page_a = resolve_unified_page(orig_sa, page_ctx_a)[0] if page_ctx_a else None
         page_b = resolve_unified_page(orig_sb, page_ctx_b)[0] if page_ctx_b else None
         passages.append({
@@ -422,9 +799,13 @@ def _find_shared_passages(
             'a_quote': quote_a[:400],
             'a_offset': orig_sa,
             'a_page': page_a,
+            'a_context_before': ctx_before_a,
+            'a_context_after': ctx_after_a,
             'b_quote': quote_b[:400],
             'b_offset': orig_sb,
             'b_page': page_b,
+            'b_context_before': ctx_before_b,
+            'b_context_after': ctx_after_b,
         })
     return passages
 
@@ -583,12 +964,210 @@ def _compare_price_regularity(
     return findings
 
 
+def normalize_custom_keywords(
+    raw_keywords: Optional[Sequence[str] | str],
+    *,
+    max_count: int = 50,
+) -> list[str]:
+    """规范化自定义排查敏感词：拆分逗号/顿号/换行，清洗去重，保留 2~40 字，最多 50 词。"""
+    if raw_keywords is None:
+        return []
+    tokens: list[str] = []
+    if isinstance(raw_keywords, str):
+        tokens = _CUSTOM_KEYWORD_SPLIT_RE.split(raw_keywords)
+    else:
+        for item in raw_keywords:
+            if item is None:
+                continue
+            tokens.extend(_CUSTOM_KEYWORD_SPLIT_RE.split(str(item)))
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        kw = re.sub(r'\s+', ' ', (tok or '').strip())
+        if len(kw) < 2 or len(kw) > 40:
+            continue
+        key = kw.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(kw)
+        if len(cleaned) >= max_count:
+            break
+    return cleaned
+
+
+def _scan_custom_keywords_in_bid(
+    raw_text: str,
+    page_ctx: Any,
+    keywords: list[str],
+) -> dict[str, dict[str, Any]]:
+    """0-Token 扫描单份标书内自定义敏感词命中频次、页码及脱敏前后 40 字上下文窗口。"""
+    if not raw_text or not keywords:
+        return {}
+    hits: dict[str, dict[str, Any]] = {}
+    for kw in keywords:
+        pat = re.compile(re.escape(kw), re.IGNORECASE)
+        matches = list(pat.finditer(raw_text))
+        if not matches:
+            continue
+        occs: list[dict[str, Any]] = []
+        for m in matches[:3]:
+            s_idx, e_idx = m.start(), m.end()
+            win_s = max(0, s_idx - 40)
+            win_e = min(len(raw_text), e_idx + 40)
+            pg = resolve_unified_page(s_idx, page_ctx)[0] if page_ctx else None
+            occs.append({
+                'page': pg,
+                'offset': s_idx,
+                'excerpt': _mask_sensitive_text(raw_text[win_s:win_e].strip()),
+            })
+        hits[kw] = {
+            'keyword': kw,
+            'count': len(matches),
+            'first_page': occs[0]['page'] if occs else None,
+            'occurrences': occs,
+        }
+    return hits
+
+
+def _is_generic_tool_value(val: str) -> bool:
+    """判断模板/创建软件/生成器字段是否属于通用办公套件默认值（低误报护栏）。"""
+    clean = re.sub(r'\s+', ' ', (val or '').strip()).lower()
+    if not clean:
+        return True
+    if clean in _GENERIC_TOOL_PRODUCER_EXACT:
+        return True
+    if _GENERIC_MS_OFFICE_RE.match(clean):
+        return True
+    return any(clean.startswith(pref) for pref in _GENERIC_TOOL_PRODUCER_PREFIXES)
+
+
+def _is_free_price_exempt(item_name: str, tender_text: str) -> bool:
+    """判断分项名称或招标底稿同一条款句段内是否明确标注为合规免费/赠送/含总价项。"""
+    if _FREE_PRICE_EXEMPT_RE.search(item_name or ''):
+        return True
+    if not tender_text:
+        return False
+    clean_name = (item_name or '').strip()
+    search_tokens = [t for t in (clean_name, clean_name[:8] if len(clean_name) >= 4 else '') if len(t) >= 2]
+    for tok in search_tokens:
+        start_pos = 0
+        while True:
+            idx = tender_text.find(tok, start_pos)
+            if idx < 0:
+                break
+            lb = max(0, idx - 40)
+            for d_ch in ('\n', '。', '；', ';'):
+                d_pos = tender_text.rfind(d_ch, lb, idx)
+                if d_pos >= 0:
+                    lb = max(lb, d_pos + 1)
+            rb = min(len(tender_text), idx + len(tok) + 100)
+            for d_ch in ('\n', '。', '；', ';'):
+                d_pos = tender_text.find(d_ch, idx + len(tok), rb)
+                if d_pos >= 0:
+                    rb = min(rb, d_pos)
+            win = tender_text[lb:rb]
+            if _FREE_PRICE_EXEMPT_RE.search(win):
+                return True
+            start_pos = idx + len(tok)
+    return False
+
+
+def _compare_zero_price_sync(
+    price_a: dict[str, Any],
+    price_b: dict[str, Any],
+    *,
+    tender_text: str = '',
+) -> list[dict[str, Any]]:
+    """E51：独立检测同组对齐分项 <= 0.01 元异常零元同步报价（全 Decimal 禁 float，豁免免费/含总价项）。"""
+    items_a = list(price_a.get('items') or [])
+    items_b = list(price_b.get('items') or [])
+    if not items_a or not items_b:
+        return []
+
+    zero_cap = Decimal('0.01')
+    map_a: dict[str, tuple[str, Decimal]] = {}
+    for it in items_a:
+        raw_nm = str(it.get('name') or '').strip()
+        nm = normalize_zh(raw_nm)
+        val = _to_decimal(it.get('unit_price'))
+        if val is None:
+            val = _to_decimal(it.get('total_price'))
+        if nm and val is not None and Decimal('0.00') <= val <= zero_cap:
+            if not _is_free_price_exempt(raw_nm, tender_text):
+                map_a.setdefault(nm, (raw_nm, val))
+
+    if not map_a:
+        return []
+
+    sync_items: list[dict[str, str]] = []
+    seen_nm: set[str] = set()
+    for it in items_b:
+        raw_nm = str(it.get('name') or '').strip()
+        nm = normalize_zh(raw_nm)
+        if not nm or nm in seen_nm or nm not in map_a:
+            continue
+        val_b = _to_decimal(it.get('unit_price'))
+        if val_b is None:
+            val_b = _to_decimal(it.get('total_price'))
+        if val_b is not None and Decimal('0.00') <= val_b <= zero_cap:
+            if _is_free_price_exempt(raw_nm, tender_text):
+                continue
+            seen_nm.add(nm)
+            orig_nm_a, val_a = map_a[nm]
+            sync_items.append({
+                'name': orig_nm_a or raw_nm,
+                'a_price': str(val_a.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)),
+                'b_price': str(val_b.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)),
+            })
+
+    if not sync_items:
+        return []
+
+    sev = 'error' if len(sync_items) >= 2 else 'warning'
+    sample_names = '、'.join(x['name'] for x in sync_items[:4])
+    return [{
+        'code': 'ABNORMAL_ZERO_PRICE_SYNC',
+        'severity': sev,
+        'dimension': 'price_regularity',
+        'message': (
+            f"检测到 {len(sync_items)} 项非免费清单分项同步报出异常零元/极低单价"
+            f"（≤0.01 元）：{sample_names}"
+        ),
+        'detail': {
+            'sync_count': len(sync_items),
+            'sample_items': sync_items[:10],
+        },
+    }]
+
+
+def _resolve_image_first_page(meta_entry: dict[str, Any], page_ctx: Any) -> tuple[Optional[int], Optional[int]]:
+    """结合 PDF 原生页码与 docx 偏移映射解析图片所在页码与字符偏移。"""
+    pages = meta_entry.get('pages') or []
+    offsets = meta_entry.get('offsets') or []
+    first_off = int(offsets[0]) if offsets else None
+    if pages:
+        return int(pages[0]), first_off
+    if first_off is not None and page_ctx:
+        return resolve_unified_page(first_off, page_ctx)[0], first_off
+    return None, first_off
+
+
 def _check_metadata_pair_collisions(
     fp_a: dict[str, Any],
     fp_b: dict[str, Any],
     label_a: str,
     label_b: str,
-) -> list[dict[str, Any]]:
+    *,
+    page_ctx_a: Any = None,
+    page_ctx_b: Any = None,
+    path_a: Optional[Path] = None,
+    path_b: Optional[Path] = None,
+    media_output_dir: Optional[Path] = None,
+    extracted_keys: Optional[dict[str, str]] = None,
+    max_extracted: int = MAX_EXTRACTED_MEDIA_PER_REPORT,
+) -> tuple[list[dict[str, Any]], int]:
     findings: list[dict[str, Any]] = []
     meta_a = fp_a.get('metadata') or {}
     meta_b = fp_b.get('metadata') or {}
@@ -599,11 +1178,13 @@ def _check_metadata_pair_collisions(
         ('company', '创建单位属性 (Company)'),
     )
     matched_fields: list[tuple[str, str, str]] = []
+    matched_author_keys: set[str] = set()
     for key, zh_label in author_fields:
         va = str(meta_a.get(key) or '').strip()
         vb = str(meta_b.get(key) or '').strip()
         if va and vb and va.lower() == vb.lower() and va.lower() not in _LIBRARY_DEFAULT_AUTHORS:
             matched_fields.append((key, zh_label, va))
+            matched_author_keys.add(key)
 
     if matched_fields:
         only_generic = all(val.lower() in _GENERIC_AUTHOR_NAMES for _, _, val in matched_fields)
@@ -622,6 +1203,90 @@ def _check_metadata_pair_collisions(
                     for k, zl, v in matched_fields
                 ],
                 'is_generic_account': only_generic,
+            },
+        })
+
+    # E51：非通用软件工具 / 模板 / PDF 生成器指纹碰撞
+    tool_fields = (
+        ('template', '文档模板 (Template)'),
+        ('application', '生成软件 (Application)'),
+        ('creator', 'PDF 创建工具 (Creator)'),
+        ('producer', 'PDF 生成器 (Producer)'),
+        ('company', '创建单位属性 (Company)'),
+    )
+    matched_tools: list[tuple[str, str, str]] = []
+    for key, zh_label in tool_fields:
+        if key == 'company' and 'company' in matched_author_keys:
+            continue
+        va = str(meta_a.get(key) or '').strip()
+        vb = str(meta_b.get(key) or '').strip()
+        if not va or not vb or va.lower() != vb.lower():
+            continue
+        if _is_generic_tool_value(va) or va.lower() in _LIBRARY_DEFAULT_AUTHORS:
+            continue
+        matched_tools.append((key, zh_label, va))
+
+    if matched_tools:
+        tool_sev = 'error' if len(matched_tools) >= 2 else 'warning'
+        tool_desc = '、'.join(f"{zl}={val!r}" for _, zl, val in matched_tools)
+        findings.append({
+            'code': 'SAME_DOC_TOOL_PRODUCER',
+            'severity': tool_sev,
+            'dimension': 'metadata_fingerprint',
+            'a_label': label_a,
+            'b_label': label_b,
+            'message': f"「{label_a}」与「{label_b}」非通用编辑软件/模板指纹一致：{tool_desc}",
+            'detail': {
+                'matched_tools': [
+                    {'field': k, 'label': zl, 'value': v}
+                    for k, zl, v in matched_tools
+                ],
+            },
+        })
+
+    # E51：Word 修订记录与批注残留作者碰撞
+    rev_map_a = {str(x).strip().lower(): str(x).strip() for x in (meta_a.get('revision_authors') or []) if str(x).strip()}
+    rev_map_b = {str(x).strip().lower(): str(x).strip() for x in (meta_b.get('revision_authors') or []) if str(x).strip()}
+    shared_rev_keys = sorted(
+        (set(rev_map_a) & set(rev_map_b)) - _LIBRARY_DEFAULT_AUTHORS
+    )
+    if shared_rev_keys:
+        matched_rev_authors = [rev_map_a[k] for k in shared_rev_keys]
+        rev_only_generic = all(k in _GENERIC_AUTHOR_NAMES for k in shared_rev_keys)
+        rev_time_window = False
+        entries_a = list(meta_a.get('revision_entries') or [])
+        entries_b = list(meta_b.get('revision_entries') or [])
+        for ea in entries_a:
+            if str(ea.get('author') or '').strip().lower() not in shared_rev_keys:
+                continue
+            dta = _parse_meta_datetime(ea.get('date'))
+            if not dta or dta.year < _MIN_VALID_META_YEAR:
+                continue
+            for eb in entries_b:
+                if str(eb.get('author') or '').strip().lower() != str(ea.get('author') or '').strip().lower():
+                    continue
+                dtb = _parse_meta_datetime(eb.get('date'))
+                if dtb and dtb.year >= _MIN_VALID_META_YEAR and abs((dta - dtb).total_seconds()) <= 60.0:
+                    rev_time_window = True
+                    break
+            if rev_time_window:
+                break
+
+        rev_sev = 'error' if (not rev_only_generic or rev_time_window) else 'warning'
+        findings.append({
+            'code': 'SAME_REVISION_AUTHOR',
+            'severity': rev_sev,
+            'dimension': 'metadata_fingerprint',
+            'a_label': label_a,
+            'b_label': label_b,
+            'message': (
+                f"「{label_a}」与「{label_b}」文档修订/批注记录存在相同操作人："
+                + '、'.join(matched_rev_authors[:5])
+            ),
+            'detail': {
+                'matched_authors': matched_rev_authors,
+                'is_generic_account': rev_only_generic,
+                'same_time_window': rev_time_window,
             },
         })
 
@@ -651,11 +1316,73 @@ def _check_metadata_pair_collisions(
                 })
                 break
 
-    # 内嵌图片二进制 SHA256 交集
+    # 内嵌图片二进制 SHA256 交集 + E51 按需落盘（单报告上限 max_extracted 组）
     hashes_a = set(fp_a.get('media_hashes') or [])
     hashes_b = set(fp_b.get('media_hashes') or [])
     shared_hashes = sorted(hashes_a & hashes_b)
     if shared_hashes:
+        meta_imgs_a = fp_a.get('media_meta') or {}
+        meta_imgs_b = fp_b.get('media_meta') or {}
+        key_cache = extracted_keys if extracted_keys is not None else {}
+
+        to_extract_hashes: set[str] = set()
+        if media_output_dir is not None:
+            for h in shared_hashes:
+                if h not in key_cache and len(key_cache) + len(to_extract_hashes) < max_extracted:
+                    to_extract_hashes.add(h)
+
+        extracted_blobs: dict[str, tuple[bytes, str]] = {}
+        if to_extract_hashes and media_output_dir is not None:
+            if path_a is not None:
+                extracted_blobs.update(_extract_media_blobs_by_sha256(path_a, to_extract_hashes))
+            missing_hashes = to_extract_hashes - set(extracted_blobs)
+            if missing_hashes and path_b is not None:
+                extracted_blobs.update(_extract_media_blobs_by_sha256(path_b, missing_hashes))
+
+            if extracted_blobs:
+                media_output_dir.mkdir(parents=True, exist_ok=True)
+                for h, (blob, raw_ext) in extracted_blobs.items():
+                    if len(key_cache) >= max_extracted:
+                        break
+                    norm_ext = _normalize_image_ext(raw_ext, blob)
+                    img_key = f"{h[:16]}.{norm_ext}"
+                    out_file = (media_output_dir / img_key).resolve()
+                    if out_file.is_relative_to(media_output_dir.resolve()):
+                        if not out_file.exists():
+                            out_file.write_bytes(blob)
+                        key_cache[h] = img_key
+
+        matched_images: list[dict[str, Any]] = []
+        truncated = False
+        for idx_h, h in enumerate(shared_hashes):
+            if idx_h >= max_extracted:
+                truncated = True
+                break
+            ma = meta_imgs_a.get(h) or {}
+            mb = meta_imgs_b.get(h) or {}
+            norm_ext = _normalize_image_ext(str(ma.get('ext') or mb.get('ext') or ''))
+            img_key = key_cache.get(h)
+            if media_output_dir is not None and img_key is None and len(key_cache) >= max_extracted:
+                truncated = True
+            a_page, a_off = _resolve_image_first_page(ma, page_ctx_a)
+            b_page, b_off = _resolve_image_first_page(mb, page_ctx_b)
+            matched_images.append({
+                'image_key': img_key,
+                'sha256_prefix': h[:16],
+                'ext': norm_ext,
+                'previewable': norm_ext in _WEB_PREVIEWABLE_IMAGE_EXTS,
+                'a_page': a_page,
+                'b_page': b_page,
+                'a_offset': a_off,
+                'b_offset': b_off,
+                'width': ma.get('width') if ma.get('width') is not None else mb.get('width'),
+                'height': ma.get('height') if ma.get('height') is not None else mb.get('height'),
+                'size_bytes': int(ma.get('size_bytes') or mb.get('size_bytes') or 0),
+            })
+
+        if len(shared_hashes) > max_extracted:
+            truncated = True
+
         findings.append({
             'code': 'SAME_EMBEDDED_IMAGE',
             'severity': 'error',
@@ -668,11 +1395,14 @@ def _check_metadata_pair_collisions(
             ),
             'detail': {
                 'shared_count': len(shared_hashes),
+                'total_matched_count': len(shared_hashes),
+                'truncated': truncated,
                 'hash_prefixes': [h[:16] for h in shared_hashes[:10]],
+                'matched_images': matched_images,
             },
         })
 
-    return findings
+    return findings, len(shared_hashes)
 
 
 def _extract_net_sample_excerpt(raw_text: str, net_norm: str, net_map: list[int], max_chars: int = 1600) -> str:
@@ -864,10 +1594,27 @@ def analyze_bid_similarity(
     client: Any = None,
     progress_cb: Optional[Callable[[int, str], None]] = None,
     cancel_check: Optional[Callable[[], None]] = None,
+    custom_keywords: Optional[Sequence[str] | str] = None,
+    media_output_dir: Optional[str | Path] = None,
 ) -> dict[str, Any]:
-    """对 >=2 份参选投标文件执行五维 0-Token 交叉比对与可选 AI 深层语义复核。"""
+    """对 >=2 份参选投标文件执行按组多维 0-Token 交叉比对与可选 AI 深层语义复核。"""
     if not isinstance(bid_files, list) or len(bid_files) < 2:
         raise ValueError("bid_files 至少需要包含 2 份投标文件")
+
+    norm_groups: list[str] = []
+    group_buckets: dict[str, list[int]] = {}
+    for idx, spec in enumerate(bid_files):
+        gname = str(spec.get('group_name') or spec.get('group') or '默认组').strip()[:32] or '默认组'
+        norm_groups.append(gname)
+        group_buckets.setdefault(gname, []).append(idx)
+
+    comparable_groups = [g for g, idxs in group_buckets.items() if len(idxs) >= 2]
+    if not comparable_groups:
+        raise ValueError("NO_COMPARABLE_GROUP: 至少需要存在 1 个包含 >=2 份标书的分组")
+
+    clean_keywords = normalize_custom_keywords(custom_keywords, max_count=50)
+    media_dir_path = Path(media_output_dir) if media_output_dir is not None else None
+    extracted_key_cache: dict[str, str] = {}
 
     def _emit(pct: int, stage: str) -> None:
         if cancel_check is not None:
@@ -934,6 +1681,7 @@ def analyze_bid_similarity(
         )
         fpath = Path(spec['path'])
         label = str(spec.get('label') or fpath.stem).strip() or f"标书#{idx + 1}"
+        group_name = norm_groups[idx]
         filename = str(spec.get('filename') or fpath.name)
 
         pdoc, used_ocr = _parse_doc_for_similarity(
@@ -959,6 +1707,7 @@ def analyze_bid_similarity(
         raw_8grams = _build_shingle_set(norm_full, 8)
         net_8grams = _build_shingle_set(net_norm, 8)
         entities = _extract_entities_and_fingerprints(raw_text, tender_text=tender_text)
+        keyword_hits = _scan_custom_keywords_in_bid(raw_text, page_ctx, clean_keywords)
         price_res = extract_price_data(
             fpath,
             tender_path=tender_path,
@@ -970,7 +1719,9 @@ def analyze_bid_similarity(
         parsed_bids.append({
             'index': idx,
             'label': label,
+            'group_name': group_name,
             'filename': filename,
+            'path': fpath,
             'rel_path': str(spec.get('rel_path') or ''),
             'chars': len(raw_text),
             'net_chars': len(net_norm),
@@ -983,6 +1734,7 @@ def analyze_bid_similarity(
             'raw_8grams': raw_8grams,
             'net_8grams': net_8grams,
             'entities': entities,
+            'keyword_hits': keyword_hits,
             'price_res': price_res,
             'bid_total': str(bid_total_dec) if bid_total_dec is not None else None,
             'bid_total_dec': bid_total_dec,
@@ -991,13 +1743,39 @@ def analyze_bid_similarity(
     pair_matrix: list[dict[str, Any]] = []
     all_findings: list[dict[str, Any]] = []
     max_net_sim = Decimal('0.00')
+    skipped_groups: list[dict[str, Any]] = []
+    groups_summary: list[dict[str, Any]] = []
 
-    combos = list(itertools.combinations(range(len(parsed_bids)), 2))
-    total_pairs = max(1, len(combos))
-    for p_idx, (i, j) in enumerate(combos):
+    for gname, g_indices in group_buckets.items():
+        if len(g_indices) < 2:
+            b_single = parsed_bids[g_indices[0]]
+            reason_msg = f"分组「{gname}」仅上传 1 份标书（{b_single['label']}），已跳过组内两两配对"
+            skipped_groups.append({
+                'group_name': gname,
+                'file_count': len(g_indices),
+                'labels': [b_single['label']],
+                'reason': reason_msg,
+            })
+            all_findings.append({
+                'code': 'SINGLE_FILE_GROUP_SKIPPED',
+                'severity': 'info',
+                'dimension': 'group_validation',
+                'a_label': b_single['label'],
+                'b_label': '',
+                'message': reason_msg,
+                'detail': {'group_name': gname, 'file_count': len(g_indices)},
+            })
+
+    combos_with_group: list[tuple[str, int, int]] = []
+    for gname in comparable_groups:
+        for i, j in itertools.combinations(group_buckets[gname], 2):
+            combos_with_group.append((gname, i, j))
+
+    total_pairs = max(1, len(combos_with_group))
+    for p_idx, (gname, i, j) in enumerate(combos_with_group):
         _emit(
             52 + int((p_idx / total_pairs) * 28),
-            f"阶段 3/4：五维交叉碰撞计算（{p_idx + 1}/{total_pairs} 组）",
+            f"阶段 3/4：[{gname}] 多维交叉碰撞计算（{p_idx + 1}/{total_pairs} 组）",
         )
         bi = parsed_bids[i]
         bj = parsed_bids[j]
@@ -1021,10 +1799,23 @@ def analyze_bid_similarity(
             max_passages=20,
         )
 
-        # 维度 1：元数据 & 图片哈希
-        meta_findings = _check_metadata_pair_collisions(
-            bi['fingerprint'], bj['fingerprint'], la, lb
+        # 维度 1：元数据、工具指纹、修订作者 & 图片哈希按需落盘
+        meta_findings, shared_img_cnt = _check_metadata_pair_collisions(
+            bi['fingerprint'],
+            bj['fingerprint'],
+            la,
+            lb,
+            page_ctx_a=bi['page_ctx'],
+            page_ctx_b=bj['page_ctx'],
+            path_a=bi['path'],
+            path_b=bj['path'],
+            media_output_dir=media_dir_path,
+            extracted_keys=extracted_key_cache,
+            max_extracted=MAX_EXTRACTED_MEDIA_PER_REPORT,
         )
+        for mf in meta_findings:
+            if isinstance(mf.get('detail'), dict):
+                mf['detail'].setdefault('group_name', gname)
         all_findings.extend(meta_findings)
 
         # 维度 2：净正文雷同率 & 长句碰撞
@@ -1121,14 +1912,52 @@ def analyze_bid_similarity(
             if has_hard_id:
                 pair_risk = 'high'
 
-        # 维度 5：Decimal 分项报价规律性关联
+        # 维度 5：Decimal 分项报价规律性关联 & E51 异常零元/1分同步报价
         price_findings = _compare_price_regularity(bi['price_res'], bj['price_res'])
-        for pf in price_findings:
+        zero_sync_findings = _compare_zero_price_sync(
+            bi['price_res'],
+            bj['price_res'],
+            tender_text=tender_text,
+        )
+        for pf in price_findings + zero_sync_findings:
             pf['a_label'] = la
             pf['b_label'] = lb
             pf['message'] = f"「{la}」与「{lb}」{pf['message']}"
+            if isinstance(pf.get('detail'), dict):
+                pf['detail'].setdefault('group_name', gname)
             all_findings.append(pf)
-            pair_risk = 'high'
+            if pf['severity'] == 'error':
+                pair_risk = 'high'
+            elif pair_risk == 'low':
+                pair_risk = 'medium'
+
+        # E51：自定义敏感词跨标书共现碰撞
+        kw_a = bi.get('keyword_hits') or {}
+        kw_b = bj.get('keyword_hits') or {}
+        shared_kws = [kw for kw in clean_keywords if kw in kw_a and kw in kw_b]
+        if shared_kws:
+            kw_sev = 'error' if len(shared_kws) >= 2 else 'warning'
+            all_findings.append({
+                'code': 'CUSTOM_KEYWORD_COLLISION',
+                'severity': kw_sev,
+                'dimension': 'custom_keyword',
+                'a_label': la,
+                'b_label': lb,
+                'message': (
+                    f"「{la}」与「{lb}」共现 {len(shared_kws)} 个重点排查敏感词："
+                    + '、'.join(shared_kws[:5])
+                ),
+                'detail': {
+                    'group_name': gname,
+                    'keywords': shared_kws,
+                    'a_hits': [kw_a[k] for k in shared_kws[:10]],
+                    'b_hits': [kw_b[k] for k in shared_kws[:10]],
+                },
+            })
+            if kw_sev == 'error':
+                pair_risk = 'high'
+            elif pair_risk == 'low':
+                pair_risk = 'medium'
 
         if any(f['severity'] == 'error' for f in meta_findings):
             pair_risk = 'high'
@@ -1140,40 +1969,44 @@ def analyze_bid_similarity(
             'b_index': bj['index'],
             'a_label': la,
             'b_label': lb,
+            'group_name': gname,
             'net_similarity_pct': float(net_pct),
             'raw_similarity_pct': float(raw_pct),
             'risk_level': pair_risk,
+            'shared_image_count': shared_img_cnt,
             'shared_passage_count': len(passages),
             'shared_passages': passages,
         })
 
-    # 3 家及以上总报价等差数列整体检验
-    totals_with_label = [
-        (b['label'], b['bid_total_dec'])
-        for b in parsed_bids
-        if b['bid_total_dec'] is not None and b['bid_total_dec'] > Decimal('0')
-    ]
-    if len(totals_with_label) >= 3:
-        totals_sorted = sorted(totals_with_label, key=lambda x: x[1])
-        gaps = [totals_sorted[k + 1][1] - totals_sorted[k][1] for k in range(len(totals_sorted) - 1)]
-        if max(gaps) - min(gaps) <= Decimal('0.01') and gaps[0] > Decimal('0.00'):
-            step_str = str(gaps[0].quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
-            all_findings.append({
-                'code': 'REGULAR_PRICE_DIFF',
-                'severity': 'error',
-                'dimension': 'price_regularity',
-                'a_label': totals_sorted[0][0],
-                'b_label': totals_sorted[-1][0],
-                'message': (
-                    f"{len(totals_sorted)} 家参选单位总报价呈现等差数列规律（公差 {step_str} 元）"
-                ),
-                'detail': {
-                    'step': step_str,
-                    'sorted_totals': [
-                        {'label': lbl, 'bid_total': str(tot)} for lbl, tot in totals_sorted
-                    ],
-                },
-            })
+    # 按分组独立执行 3 家及以上总报价等差数列整体检验
+    for gname in comparable_groups:
+        totals_with_label = [
+            (parsed_bids[idx]['label'], parsed_bids[idx]['bid_total_dec'])
+            for idx in group_buckets[gname]
+            if parsed_bids[idx]['bid_total_dec'] is not None and parsed_bids[idx]['bid_total_dec'] > Decimal('0')
+        ]
+        if len(totals_with_label) >= 3:
+            totals_sorted = sorted(totals_with_label, key=lambda x: x[1])
+            gaps = [totals_sorted[k + 1][1] - totals_sorted[k][1] for k in range(len(totals_sorted) - 1)]
+            if max(gaps) - min(gaps) <= Decimal('0.01') and gaps[0] > Decimal('0.00'):
+                step_str = str(gaps[0].quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+                all_findings.append({
+                    'code': 'REGULAR_PRICE_DIFF',
+                    'severity': 'error',
+                    'dimension': 'price_regularity',
+                    'a_label': totals_sorted[0][0],
+                    'b_label': totals_sorted[-1][0],
+                    'message': (
+                        f"分组「{gname}」中 {len(totals_sorted)} 家参选单位总报价呈现等差数列规律（公差 {step_str} 元）"
+                    ),
+                    'detail': {
+                        'group_name': gname,
+                        'step': step_str,
+                        'sorted_totals': [
+                            {'label': lbl, 'bid_total': str(tot)} for lbl, tot in totals_sorted
+                        ],
+                    },
+                })
 
     if any(f['severity'] == 'error' for f in all_findings) or max_net_sim >= Decimal('35.00'):
         overall_risk = 'high'
@@ -1182,10 +2015,43 @@ def analyze_bid_similarity(
     else:
         overall_risk = 'low'
 
+    for gname, g_indices in group_buckets.items():
+        g_pairs = [pr for pr in pair_matrix if pr.get('group_name') == gname]
+        g_max_net = max((Decimal(str(pr['net_similarity_pct'])) for pr in g_pairs), default=Decimal('0.00'))
+        groups_summary.append({
+            'group_name': gname,
+            'file_count': len(g_indices),
+            'pair_count': len(g_pairs),
+            'skipped': len(g_indices) < 2,
+            'max_similarity_pct': float(g_max_net),
+        })
+
+    keyword_hits_summary: list[dict[str, Any]] = []
+    if clean_keywords:
+        for b in parsed_bids:
+            hits_dict = b.get('keyword_hits') or {}
+            if not hits_dict:
+                continue
+            keyword_hits_summary.append({
+                'label': b['label'],
+                'group_name': b['group_name'],
+                'total_hits': sum(int(v.get('count') or 0) for v in hits_dict.values()),
+                'matched_keywords': [
+                    {
+                        'keyword': kw,
+                        'count': int(v.get('count') or 0),
+                        'first_page': v.get('first_page'),
+                        'occurrences': list(v.get('occurrences') or []),
+                    }
+                    for kw, v in hits_dict.items()
+                ],
+            })
+
     bidders_summary = [
         {
             'index': b['index'],
             'label': b['label'],
+            'group_name': b['group_name'],
             'filename': b['filename'],
             'rel_path': b['rel_path'],
             'chars': b['chars'],
@@ -1226,6 +2092,10 @@ def analyze_bid_similarity(
         'max_similarity_pct': str(max_net_sim),
         'risk_level': overall_risk,
         'ai_review': ai_review,
+        'custom_keywords': clean_keywords,
+        'groups_summary': groups_summary,
+        'skipped_groups': skipped_groups,
+        'keyword_hits_summary': keyword_hits_summary,
     }
 
 
@@ -1256,12 +2126,12 @@ def export_similarity_report_docx(
     meta_p.add_run(f"最高净相似度：{report.get('max_similarity_pct', '0.00')}%  ｜  ")
     meta_p.add_run(f"招标参照底稿：{tender_fn}")
 
-    # 1. 参选文件与元数据指纹总表
+    # 1. 参选文件与元数据指纹总表（含所属分组）
     doc.add_heading('一、参选文件清单与底层文档属性', level=1)
     bidders = list(report.get('bidders') or [])
-    tbl_b = doc.add_table(rows=1, cols=6)
+    tbl_b = doc.add_table(rows=1, cols=7)
     tbl_b.style = 'Table Grid'
-    for idx, col_t in enumerate(('简称', '文件名', '总字数 / 净字数', '作者/最后修改人', '内嵌图片数', '总报价(元)')):
+    for idx, col_t in enumerate(('简称', '所属分组', '文件名', '总字数 / 净字数', '作者/最后修改人', '内嵌图片数', '总报价(元)')):
         cell = tbl_b.rows[0].cells[idx]
         cell.text = col_t
         if cell.paragraphs and cell.paragraphs[0].runs:
@@ -1273,32 +2143,60 @@ def export_similarity_report_docx(
         ) or '—'
         row = tbl_b.add_row().cells
         row[0].text = str(b.get('label') or '')
-        row[1].text = str(b.get('filename') or '')
-        row[2].text = f"{b.get('chars', 0)} / {b.get('net_chars', 0)}"
-        row[3].text = author_disp
-        row[4].text = str(b.get('media_count', 0))
-        row[5].text = str(b.get('bid_total') or '—')
+        row[1].text = str(b.get('group_name') or '默认组')
+        row[2].text = str(b.get('filename') or '')
+        row[3].text = f"{b.get('chars', 0)} / {b.get('net_chars', 0)}"
+        row[4].text = author_disp
+        row[5].text = str(b.get('media_count', 0))
+        row[6].text = str(b.get('bid_total') or '—')
+
+    skipped_groups = list(report.get('skipped_groups') or [])
+    if skipped_groups:
+        skip_msg = '；'.join(str(sg.get('reason') or sg.get('group_name') or '') for sg in skipped_groups)
+        p_skip = doc.add_paragraph()
+        p_skip.add_run('跳组提示：').bold = True
+        p_skip.add_run(skip_msg)
 
     # 2. 两两对比矩阵
     doc.add_heading('二、两两对比净相似度矩阵', level=1)
     pairs = list(report.get('pair_matrix') or [])
-    tbl_p = doc.add_table(rows=1, cols=5)
+    tbl_p = doc.add_table(rows=1, cols=7)
     tbl_p.style = 'Table Grid'
-    for idx, col_t in enumerate(('比对组合', '净正文相似度', '原文整体相似度', '≥25字雷同句数', '风险等级')):
+    for idx, col_t in enumerate(('所属分组', '比对组合', '净正文相似度', '原文整体相似度', '≥25字雷同句数', '相同图片数', '风险等级')):
         cell = tbl_p.rows[0].cells[idx]
         cell.text = col_t
         if cell.paragraphs and cell.paragraphs[0].runs:
             cell.paragraphs[0].runs[0].bold = True
     for pr in pairs:
         row = tbl_p.add_row().cells
-        row[0].text = f"{pr.get('a_label')} vs {pr.get('b_label')}"
-        row[1].text = f"{pr.get('net_similarity_pct', 0)}%"
-        row[2].text = f"{pr.get('raw_similarity_pct', 0)}%"
-        row[3].text = str(pr.get('shared_passage_count', 0))
-        row[4].text = str(pr.get('risk_level', 'low'))
+        row[0].text = str(pr.get('group_name') or '默认组')
+        row[1].text = f"{pr.get('a_label')} vs {pr.get('b_label')}"
+        row[2].text = f"{pr.get('net_similarity_pct', 0)}%"
+        row[3].text = f"{pr.get('raw_similarity_pct', 0)}%"
+        row[4].text = str(pr.get('shared_passage_count', 0))
+        row[5].text = str(pr.get('shared_image_count', 0))
+        row[6].text = str(pr.get('risk_level', 'low'))
 
-    # 3. 五维风险证据清单
-    doc.add_heading('三、五维风险碰撞证据明细', level=1)
+    # 3. 多维风险与自定义敏感词证据清单
+    doc.add_heading('三、多维风险碰撞与围标规则证据明细', level=1)
+    custom_kws = list(report.get('custom_keywords') or [])
+    kw_hits_summary = list(report.get('keyword_hits_summary') or [])
+    if custom_kws:
+        p_kw = doc.add_paragraph()
+        p_kw.add_run('本次排查自定义敏感词（' + str(len(custom_kws)) + ' 个）：').bold = True
+        p_kw.add_run('、'.join(str(k) for k in custom_kws))
+        if kw_hits_summary:
+            for item in kw_hits_summary:
+                kws_desc = '；'.join(
+                    f"{mk.get('keyword')}({mk.get('count', 0)}次, 首次P{mk.get('first_page') or '?'})"
+                    for mk in (item.get('matched_keywords') or [])
+                )
+                doc.add_paragraph(
+                    f"单标命中 [{item.get('group_name') or '默认组'}] {item.get('label')}：{kws_desc}"
+                )
+        else:
+            doc.add_paragraph('各参选标书正文均未命中上述自定义敏感词。')
+
     findings = list(report.get('findings') or [])
     if not findings:
         doc.add_paragraph('未检出明显的元数据同源、净正文高相似度、实体撞车或规律报价异常。')
@@ -1306,7 +2204,7 @@ def export_similarity_report_docx(
         for idx, f in enumerate(findings, 1):
             p = doc.add_paragraph()
             p.add_run(f"[{idx}] [{str(f.get('severity') or 'info').upper()}] {f.get('code')}: ").bold = True
-            p.add_run(str(f.get('message') or ''))
+            p.add_run(_mask_sensitive_text(str(f.get('message') or '')))
 
     # 4. 连续雷同长句双栏对照
     doc.add_heading('四、剔除招标公共条款后的连续雷同原句双栏对照', level=1)

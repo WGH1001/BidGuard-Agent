@@ -1,4 +1,4 @@
-import { del, get, getStoredToken, patch, post, put } from './http'
+import http, { del, get, getStoredToken, patch, post, put } from './http'
 import { downloadFromApi } from './download'
 import type {
   AdminUserCreateRequest,
@@ -614,11 +614,13 @@ export const regulationsApi = {
   },
 }
 
-/** E36 + E38 多标书交叉比对 API (/api/similarity) */
+/** E36 + E38 + E51 多标书交叉比对 API (/api/similarity) */
 export const similarityApi = {
   compare(payload: {
     bidFiles: File[]
     labels?: string[]
+    groups?: string[]
+    customKeywords?: string
     tenderFile?: File | null
     title?: string
     enableAiReview?: boolean
@@ -636,6 +638,12 @@ export const similarityApi = {
     }
     if (payload.labels && payload.labels.length > 0) {
       fd.append('labels_json', JSON.stringify(payload.labels))
+    }
+    if (payload.groups && payload.groups.length > 0) {
+      fd.append('groups_json', JSON.stringify(payload.groups))
+    }
+    if (payload.customKeywords && payload.customKeywords.trim()) {
+      fd.append('custom_keywords', payload.customKeywords.trim())
     }
     fd.append('enable_ai_review', payload.enableAiReview ? 'true' : 'false')
     fd.append('async_run', payload.asyncRun ? 'true' : 'false')
@@ -659,6 +667,17 @@ export const similarityApi = {
   },
   downloadReport(reportId: number, fallbackName = `比对报告_${reportId}.docx`): Promise<string> {
     return downloadFromApi(`/similarity/${reportId}/export`, fallbackName)
+  },
+  async fetchMediaObjectUrl(reportId: number, imageKey: string): Promise<string> {
+    const cleanKey = encodeURIComponent(imageKey)
+    const response = await http.get<Blob>(`/similarity/${reportId}/media/${cleanKey}`, {
+      responseType: 'blob',
+    })
+    return window.URL.createObjectURL(response.data)
+  },
+  downloadMediaFile(reportId: number, imageKey: string): Promise<string> {
+    const cleanKey = encodeURIComponent(imageKey)
+    return downloadFromApi(`/similarity/${reportId}/media/${cleanKey}`, imageKey)
   },
   remove(reportId: number): Promise<OkResponse> {
     return del<OkResponse>(`/similarity/${reportId}`)

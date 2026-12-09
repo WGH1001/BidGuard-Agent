@@ -926,12 +926,13 @@ export interface RegulationCrawlOut {
   results: CrawlSourceResultItem[]
 }
 
-// ── 13. E36 多标书交叉比对 (/api/similarity) ─────────────────────────────
+// ── 13. E36 + E51 多标书交叉比对 (/api/similarity) ─────────────────────────
 export type SimilarityRiskLevel = 'low' | 'medium' | 'high'
 
 export interface SimilarityBidderOut {
   index: number
   label: string
+  group_name?: string
   filename: string
   chars: number
   net_chars: number
@@ -946,9 +947,62 @@ export interface SimilaritySharedPassageItem {
   a_quote: string
   a_offset: number
   a_page?: number | null
+  a_context_before?: string
+  a_context_after?: string
   b_quote: string
   b_offset: number
   b_page?: number | null
+  b_context_before?: string
+  b_context_after?: string
+}
+
+export interface SimilarityMatchedImageItem {
+  image_key?: string | null
+  sha256_prefix: string
+  ext: string
+  previewable: boolean
+  a_page?: number | null
+  b_page?: number | null
+  a_offset?: number | null
+  b_offset?: number | null
+  width?: number | null
+  height?: number | null
+  size_bytes?: number
+}
+
+export interface SimilarityGroupSummaryItem {
+  group_name: string
+  file_count: number
+  pair_count: number
+  skipped: boolean
+  max_similarity_pct: number
+}
+
+export interface SimilaritySkippedGroupItem {
+  group_name: string
+  file_count: number
+  labels: string[]
+  reason: string
+}
+
+export interface SimilarityKeywordHitOccurrence {
+  page?: number | null
+  offset: number
+  excerpt: string
+}
+
+export interface SimilarityKeywordEntryHit {
+  keyword: string
+  count: number
+  first_page?: number | null
+  occurrences: SimilarityKeywordHitOccurrence[]
+}
+
+export interface SimilarityKeywordBidderSummary {
+  label: string
+  group_name: string
+  total_hits: number
+  matched_keywords: SimilarityKeywordEntryHit[]
 }
 
 export interface SimilarityPairOut {
@@ -956,9 +1010,11 @@ export interface SimilarityPairOut {
   b_index: number
   a_label: string
   b_label: string
+  group_name?: string
   net_similarity_pct: number
   raw_similarity_pct: number
   risk_level: SimilarityRiskLevel
+  shared_image_count?: number
   shared_passage_count: number
   shared_passages: SimilaritySharedPassageItem[]
 }
@@ -1012,6 +1068,10 @@ export interface SimilarityReportDetailOut extends SimilarityReportSummaryOut {
   pair_matrix: SimilarityPairOut[]
   findings: SimilarityFindingOut[]
   ai_review?: SimilarityAiReviewOut | null
+  custom_keywords?: string[]
+  groups_summary?: SimilarityGroupSummaryItem[]
+  skipped_groups?: SimilaritySkippedGroupItem[]
+  keyword_hits_summary?: SimilarityKeywordBidderSummary[]
   export_url: string
 }
 
