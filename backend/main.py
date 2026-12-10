@@ -161,6 +161,10 @@ def create_app(
             reports_router_mod._cleanup_expired_batch_zips()
         except Exception:
             pass
+        try:
+            composer_router_mod._cleanup_expired_format_jobs()
+        except Exception:
+            pass
         yield
 
     # ENABLE_API_DOCS：交互式 API 文档开关（沿用 Contract-Review-Agent T53 生产安全三件套惯例）。

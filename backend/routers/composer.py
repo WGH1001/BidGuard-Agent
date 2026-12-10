@@ -40,6 +40,13 @@ from backend.schemas import (
     ComposeDraftDetailOut,
     ComposeDraftListOut,
     ComposeDraftSummaryOut,
+    DocLayoutSpecSchema,
+    FormatAuditReportOut,
+    FormatExtractSpecOut,
+    FormatJobListOut,
+    FormatJobOut,
+    FormatPresetListOut,
+    FormatPresetOut,
     IndicatorApproveRequest,
     IndicatorEntryUpsertOut,
     IndicatorEntryUpsertRequest,
@@ -52,7 +59,7 @@ from backend.schemas import (
     SkillImportUrlRequest,
     SkillLayoutSpecSchema,
 )
-from backend.utils.uploads import read_upload_bytes_limited
+from backend.utils.uploads import read_upload_bytes_limited, stream_upload_to_path
 from backend.worker import (
     PipelineCancelled,
     get_worker,
@@ -73,6 +80,13 @@ from core.composer_skills import (
     import_skill_from_git_url,
     normalize_layout_spec,
     parse_skill_markdown_or_json,
+)
+from core.doc_formatter import (
+    CN_FONT_SIZE_PT_MAP,
+    FORMAT_PRESETS,
+    extract_tender_layout_spec,
+    normalize_doc_layout_spec,
+    reformat_docx_document,
 )
 from core.indicator_library import (
     CompositeKnowledgeSnippetProvider,
@@ -101,7 +115,10 @@ _MAX_SKILL_BYTES = 256 * 1024          # 256KB
 _MAX_TEMPLATE_BYTES = 50 * 1024 * 1024 # 50MB
 _COMPOSER_UPLOADS_ROOT = (PROJECT_ROOT / 'data' / 'uploads' / 'composer').resolve()
 _COMPOSER_TEMPLATES_ROOT = (PROJECT_ROOT / 'data' / 'composer_templates').resolve()
+_COMPOSER_FORMAT_ROOT = (PROJECT_ROOT / 'data' / 'composer_formats').resolve()
 _COMPOSER_OUTPUT_ROOT = (PROJECT_ROOT / 'output' / 'composer').resolve()
+_FORMAT_JOB_MAX_AGE_SECONDS = 24 * 3600
+_FORMAT_JOB_ID_RE = re.compile(r'^fmt_[0-9a-f]{12,24}$')
 _DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 _INDICATOR_MEDIA_MIMES: dict[str, str] = {
     '.png': 'image/png',
@@ -1849,3 +1866,455 @@ def delete_composed_draft(
         target=f"composer:{draft_id}",
     )
     return OkResponse(ok=True, message='标书编制草稿及生成文件已清理删除')
+
+
+# ── E53 · 百页合标动态排版引擎路由（/api/composer/format/*，零数据库表改动）──────
+
+
+def _cleanup_expired_format_jobs(max_age_seconds: int = _FORMAT_JOB_MAX_AGE_SECONDS) -> int:
+    """清理过期的租户排版作业与临时抽取目录，控制磁盘膨胀。"""
+    if not _COMPOSER_FORMAT_ROOT.is_dir():
+        return 0
+    ttl = max(60, int(max_age_seconds))
+    now_ts = datetime.now(timezone.utc).timestamp()
+    removed = 0
+    for tenant_dir in list(_COMPOSER_FORMAT_ROOT.iterdir()):
+        try:
+            if not tenant_dir.is_dir() or not tenant_dir.resolve().is_relative_to(_COMPOSER_FORMAT_ROOT):
+                continue
+            for job_dir in list(tenant_dir.iterdir()):
+                try:
+                    resolved = job_dir.resolve()
+                    if not resolved.is_dir() or not resolved.is_relative_to(_COMPOSER_FORMAT_ROOT):
+                        continue
+                    age_ref = resolved.stat().st_mtime
+                    meta_p = resolved / 'meta.json'
+                    if meta_p.is_file():
+                        try:
+                            meta = json.loads(meta_p.read_text(encoding='utf-8'))
+                            if isinstance(meta, dict) and meta.get('created_ts') is not None:
+                                age_ref = float(meta['created_ts'])
+                        except Exception:
+                            pass
+                    if (now_ts - age_ref) > ttl:
+                        shutil.rmtree(resolved, ignore_errors=True)
+                        removed += 1
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return removed
+
+
+def _tenant_format_dir(tenant_id: int) -> Path:
+    t_dir = (_COMPOSER_FORMAT_ROOT / str(int(tenant_id))).resolve()
+    if not t_dir.is_relative_to(_COMPOSER_FORMAT_ROOT):
+        raise HTTPException(status_code=422, detail={'code': 'PATH_TRAVERSAL', 'message': '非法排版目录'})
+    return t_dir
+
+
+def _resolve_tenant_format_job_dir(tenant_id: int, job_id: str) -> Path:
+    clean_id = str(job_id or '').strip()
+    if not _FORMAT_JOB_ID_RE.fullmatch(clean_id):
+        raise HTTPException(
+            status_code=404,
+            detail={'code': 'FORMAT_JOB_NOT_FOUND', 'message': '排版重排作业不存在或无权访问'},
+        )
+    t_dir = _tenant_format_dir(tenant_id)
+    job_dir = (t_dir / clean_id).resolve()
+    if not job_dir.is_relative_to(t_dir) or not job_dir.is_dir():
+        raise HTTPException(
+            status_code=404,
+            detail={'code': 'FORMAT_JOB_NOT_FOUND', 'message': '排版重排作业不存在或已过期清理'},
+        )
+    return job_dir
+
+
+def _atomic_write_json_file(target_path: Path, payload: dict[str, Any]) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = target_path.parent / f".{target_path.name}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with tmp_p.open('w', encoding='utf-8', newline='\n') as fp:
+            fp.write(json.dumps(payload, ensure_ascii=False, indent=2))
+            fp.write('\n')
+        os.replace(str(tmp_p), str(target_path))
+    finally:
+        tmp_p.unlink(missing_ok=True)
+
+
+def _format_meta_to_out(meta: dict[str, Any]) -> FormatJobOut:
+    raw_rep = meta.get('audit_report') or {}
+    clean_rep = {
+        'elapsed_ms': int(raw_rep.get('elapsed_ms') or meta.get('elapsed_ms') or 0),
+        'integrity_check': dict(raw_rep.get('integrity_check') or {}),
+        'modified_counts': dict(raw_rep.get('modified_counts') or {}),
+        'protected_counts': dict(raw_rep.get('protected_counts') or {}),
+        'protected_samples': list(raw_rep.get('protected_samples') or []),
+        'warnings': list(raw_rep.get('warnings') or []),
+    }
+    jid = str(meta.get('job_id') or '')
+    return FormatJobOut(
+        job_id=jid,
+        source_filename=str(meta.get('source_filename') or 'bid.docx'),
+        output_filename=str(meta.get('output_filename') or 'formatted.docx'),
+        preset_id=str(meta.get('preset_id') or 'gov_standard'),
+        size_bytes=int(meta.get('size_bytes') or 0),
+        elapsed_ms=int(meta.get('elapsed_ms') or clean_rep['elapsed_ms'] or 0),
+        created_at=str(meta.get('created_at') or ''),
+        download_url=f"/api/composer/format/jobs/{jid}/download",
+        audit_report=FormatAuditReportOut(**clean_rep),
+    )
+
+
+@router.get('/format/presets', response_model=FormatPresetListOut)
+def get_composer_format_presets(
+    _current_user: AuthUser = Depends(get_current_user),
+) -> FormatPresetListOut:
+    """E53：获取内置国标/常用标书排版规范预设与中文字号磅值映射表。"""
+    presets_out: list[FormatPresetOut] = []
+    for pid, p_raw in FORMAT_PRESETS.items():
+        norm = normalize_doc_layout_spec(p_raw, base_preset=pid)
+        presets_out.append(
+            FormatPresetOut(
+                preset_id=norm['preset_id'],
+                preset_name=str(norm.get('preset_name') or pid),
+                description=str(norm.get('description') or ''),
+                spec=DocLayoutSpecSchema(**norm),
+            )
+        )
+    return FormatPresetListOut(
+        presets=presets_out,
+        cn_font_size_pt_map=dict(CN_FONT_SIZE_PT_MAP),
+    )
+
+
+@router.post('/format/extract-spec', response_model=FormatExtractSpecOut)
+def extract_composer_format_spec(
+    tender_file: Optional[UploadFile] = File(default=None),
+    task_id: Optional[int] = Form(default=None),
+    base_preset: str = Form(default='gov_standard'),
+    use_ai: bool = Form(default=True),
+    current_user: AuthUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> FormatExtractSpecOut:
+    """E53 阶段 A：从招标文件（.docx/.pdf/.txt，禁同步 OCR）或体检任务提取带原文溯源的排版规范 JSON。"""
+    _cleanup_expired_format_jobs()
+    tenant_id = int(current_user.tenant_id)
+    user_id = current_user.get('id')
+    has_upload = tender_file is not None and bool((tender_file.filename or '').strip())
+    if not has_upload and task_id is None:
+        raise HTTPException(
+            status_code=422,
+            detail={'code': 'MISSING_TENDER_INPUT', 'message': '请上传招标文件，或指定一个已有体检任务用于抽取排版规范'},
+        )
+
+    llm_client = None
+    if use_ai:
+        llm_client, _ = resolve_effective_llm_client(db, user_id)
+
+    temp_extract_dir: Optional[Path] = None
+    try:
+        if has_upload and tender_file is not None:
+            orig_name = Path(tender_file.filename or 'tender.docx').name
+            ext = Path(orig_name).suffix.lower()
+            if ext not in ('.docx', '.pdf', '.txt'):
+                raise HTTPException(
+                    status_code=422,
+                    detail={'code': 'UNSUPPORTED_FILE_TYPE', 'message': f"仅支持从 .docx / .pdf / .txt 招标文件抽取规范（收到：{orig_name}）"},
+                )
+            t_dir = _tenant_format_dir(tenant_id)
+            temp_extract_dir = (t_dir / f"_extract_{uuid.uuid4().hex[:10]}").resolve()
+            if not temp_extract_dir.is_relative_to(t_dir):
+                raise HTTPException(status_code=422, detail={'code': 'PATH_TRAVERSAL', 'message': '非法临时目录'})
+            temp_extract_dir.mkdir(parents=True, exist_ok=True)
+            tmp_target = (temp_extract_dir / f"tender{ext}").resolve()
+            stream_upload_to_path(
+                tender_file,
+                tmp_target,
+                max_bytes=_MAX_UPLOAD_BYTES,
+                empty_message='上传的招标文件内容为空',
+                too_large_message='招标文件大小不可超过 100MB',
+            )
+            if ext == '.docx':
+                with tmp_target.open('rb') as fp:
+                    if fp.read(4) != b'PK\x03\x04':
+                        raise HTTPException(
+                            status_code=422,
+                            detail={'code': 'INVALID_DOCX_FILE', 'message': '招标 .docx 文件头校验失败'},
+                        )
+            target_p = tmp_target
+            source_label = orig_name
+        else:
+            task = db.query(BidCheckTask).filter_by(id=int(task_id or 0), tenant_id=tenant_id).first()
+            if task is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail={'code': 'TASK_NOT_FOUND', 'message': '指定的体检任务不存在或无权访问'},
+                )
+            target_p = resolve_project_path(task.tender_path)
+            if not target_p.is_file():
+                raise HTTPException(
+                    status_code=422,
+                    detail={'code': 'TENDER_FILE_MISSING', 'message': '关联体检任务的招标源文件缺失'},
+                )
+            source_label = task.tender_filename or target_p.name
+
+        try:
+            extracted = extract_tender_layout_spec(
+                target_p,
+                client=llm_client,
+                base_preset=base_preset,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={'code': 'FORMAT_EXTRACT_FAILED', 'message': f"排版规范解析失败：{exc}"},
+            ) from exc
+
+        record_audit(
+            db,
+            action='composer_format_extract',
+            tenant_id=tenant_id,
+            user_id=user_id,
+            target=f"composer_format_extract:{source_label[:80]}",
+            detail_json={
+                'preset_id': extracted['preset_id'],
+                'extraction_mode': extracted['extraction_mode'],
+                'matched_window_count': extracted['matched_window_count'],
+                'evidence_count': len(extracted.get('evidence_items') or []),
+            },
+        )
+        return FormatExtractSpecOut(
+            preset_id=extracted['preset_id'],
+            extraction_mode=extracted['extraction_mode'],
+            spec=DocLayoutSpecSchema(**extracted['spec']),
+            field_sources=dict(extracted.get('field_sources') or {}),
+            evidence_items=list(extracted.get('evidence_items') or []),
+            matched_window_count=int(extracted.get('matched_window_count') or 0),
+        )
+    finally:
+        if temp_extract_dir is not None and temp_extract_dir.is_dir():
+            shutil.rmtree(temp_extract_dir, ignore_errors=True)
+
+
+@router.post('/format/apply', response_model=FormatJobOut)
+def apply_composer_format_reformat(
+    bid_file: UploadFile = File(...),
+    spec_json: Optional[str] = Form(default=None),
+    base_preset: str = Form(default='gov_standard'),
+    current_user: AuthUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> FormatJobOut:
+    """E53 阶段 B：对合标 .docx 执行 OOXML 无损动态重排（原件逐字节不动 + 原子写盘导出副本）。"""
+    _cleanup_expired_format_jobs()
+    tenant_id = int(current_user.tenant_id)
+    orig_name = Path(bid_file.filename or 'bid.docx').name
+    if Path(orig_name).suffix.lower() != '.docx':
+        raise HTTPException(
+            status_code=422,
+            detail={'code': 'INVALID_DOCX_FILE', 'message': f"无损重排仅支持 .docx 文档（收到：{orig_name}）"},
+        )
+
+    parsed_spec_raw: Any = None
+    if spec_json is not None and spec_json.strip():
+        try:
+            parsed_obj = json.loads(spec_json)
+            if not isinstance(parsed_obj, dict):
+                raise ValueError('spec_json 必须为 JSON 对象')
+            parsed_spec_raw = DocLayoutSpecSchema(**parsed_obj).model_dump()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={'code': 'INVALID_FORMAT_SPEC', 'message': f"排版参数格式非法：{exc}"},
+            ) from exc
+
+    norm_spec = normalize_doc_layout_spec(parsed_spec_raw, base_preset=base_preset)
+
+    job_id = f"fmt_{uuid.uuid4().hex[:12]}"
+    t_dir = _tenant_format_dir(tenant_id)
+    job_dir = (t_dir / job_id).resolve()
+    if not job_dir.is_relative_to(t_dir):
+        raise HTTPException(status_code=422, detail={'code': 'PATH_TRAVERSAL', 'message': '非法作业目录'})
+    job_dir.mkdir(parents=True, exist_ok=True)
+
+    tmp_upload = (job_dir / f".source.{uuid.uuid4().hex[:8]}.uploading").resolve()
+    source_abs = (job_dir / 'source.docx').resolve()
+    formatted_abs = (job_dir / 'formatted.docx').resolve()
+    meta_abs = (job_dir / 'meta.json').resolve()
+
+    try:
+        stream_upload_to_path(
+            bid_file,
+            tmp_upload,
+            max_bytes=_MAX_UPLOAD_BYTES,
+            empty_message='上传的待排版 .docx 文件为空',
+            too_large_message='待排版文件不能超过 100MB',
+        )
+        with tmp_upload.open('rb') as fp:
+            magic = fp.read(4)
+        if magic != b'PK\x03\x04':
+            raise HTTPException(
+                status_code=422,
+                detail={'code': 'INVALID_DOCX_FILE', 'message': '无效的 .docx 文件（ZIP 文件头校验失败）'},
+            )
+        os.replace(str(tmp_upload), str(source_abs))
+
+        try:
+            report = reformat_docx_document(
+                source_abs,
+                formatted_abs,
+                norm_spec,
+                base_preset=norm_spec['preset_id'],
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={'code': 'INVALID_DOCX_FILE', 'message': f".docx 文档重排失败，请检查原文件是否损坏或加密：{exc}"},
+            ) from exc
+
+        safe_stem = _SAFE_STEM_RE.sub('_', Path(orig_name).stem).strip('_')[:80] or '投标文件'
+        output_filename = f"{safe_stem}_已规范排版.docx"
+        now_dt = datetime.now(timezone.utc)
+        created_at = now_dt.replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+        public_report = {
+            'elapsed_ms': int(report.get('elapsed_ms') or 0),
+            'integrity_check': dict(report.get('integrity_check') or {}),
+            'modified_counts': dict(report.get('modified_counts') or {}),
+            'protected_counts': dict(report.get('protected_counts') or {}),
+            'protected_samples': list(report.get('protected_samples') or []),
+            'warnings': list(report.get('warnings') or []),
+        }
+        meta_payload: dict[str, Any] = {
+            'job_id': job_id,
+            'tenant_id': tenant_id,
+            'user_id': current_user.get('id'),
+            'source_filename': orig_name[:200],
+            'output_filename': output_filename,
+            'preset_id': norm_spec['preset_id'],
+            'size_bytes': int(formatted_abs.stat().st_size),
+            'elapsed_ms': public_report['elapsed_ms'],
+            'created_at': created_at,
+            'created_ts': now_dt.timestamp(),
+            'audit_report': public_report,
+        }
+        _atomic_write_json_file(meta_abs, meta_payload)
+    except HTTPException:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+    except Exception as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(
+            status_code=422,
+            detail={'code': 'FORMAT_APPLY_FAILED', 'message': f"无损排版处理异常：{exc}"},
+        ) from exc
+    finally:
+        tmp_upload.unlink(missing_ok=True)
+
+    record_audit(
+        db,
+        action='composer_format_apply',
+        tenant_id=tenant_id,
+        user_id=current_user.get('id'),
+        target=f"composer_format:{job_id}",
+        detail_json={
+            'source_filename': orig_name[:120],
+            'preset_id': norm_spec['preset_id'],
+            'elapsed_ms': public_report['elapsed_ms'],
+            'integrity_passed': bool(public_report['integrity_check'].get('passed')),
+        },
+    )
+    return _format_meta_to_out(meta_payload)
+
+
+@router.get('/format/jobs', response_model=FormatJobListOut)
+def list_composer_format_jobs(
+    current_user: AuthUser = Depends(get_current_user),
+) -> FormatJobListOut:
+    """E53：按时间倒序列出当前租户有效期内的排版重排作业列表。"""
+    tenant_id = int(current_user.tenant_id)
+    _cleanup_expired_format_jobs()
+    t_dir = _tenant_format_dir(tenant_id)
+    if not t_dir.is_dir():
+        return FormatJobListOut(total=0, items=[])
+
+    raw_items: list[tuple[float, dict[str, Any]]] = []
+    for job_dir in t_dir.iterdir():
+        if not job_dir.is_dir() or not _FORMAT_JOB_ID_RE.fullmatch(job_dir.name):
+            continue
+        meta_p = job_dir / 'meta.json'
+        fmt_p = job_dir / 'formatted.docx'
+        if not meta_p.is_file() or not fmt_p.is_file():
+            continue
+        try:
+            meta = json.loads(meta_p.read_text(encoding='utf-8'))
+            if not isinstance(meta, dict) or int(meta.get('tenant_id') or 0) != tenant_id:
+                continue
+            ts = float(meta.get('created_ts') or meta_p.stat().st_mtime)
+            raw_items.append((ts, meta))
+        except Exception:
+            continue
+
+    raw_items.sort(key=lambda pair: (pair[0], str(pair[1].get('created_at') or '')), reverse=True)
+    out_items = [_format_meta_to_out(m) for _, m in raw_items]
+    return FormatJobListOut(total=len(out_items), items=out_items)
+
+
+@router.get('/format/jobs/{job_id}/download')
+def download_composer_format_job(
+    job_id: str,
+    current_user: AuthUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """E53：下载指定租户重排作业的 `*_已规范排版.docx` 副本。"""
+    tenant_id = int(current_user.tenant_id)
+    job_dir = _resolve_tenant_format_job_dir(tenant_id, job_id)
+    fmt_p = (job_dir / 'formatted.docx').resolve()
+    meta_p = (job_dir / 'meta.json').resolve()
+    if not fmt_p.is_relative_to(job_dir) or not fmt_p.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail={'code': 'FORMAT_JOB_NOT_FOUND', 'message': '排版结果文件不存在或已过期清理'},
+        )
+    out_filename = f"{job_id}_已规范排版.docx"
+    if meta_p.is_file():
+        try:
+            meta = json.loads(meta_p.read_text(encoding='utf-8'))
+            if isinstance(meta, dict) and meta.get('output_filename'):
+                out_filename = str(meta['output_filename'])
+        except Exception:
+            pass
+
+    record_audit(
+        db,
+        action='composer_format_download',
+        tenant_id=tenant_id,
+        user_id=current_user.get('id'),
+        target=f"composer_format:{job_id}",
+    )
+    return FileResponse(
+        str(fmt_p),
+        media_type=_DOCX_MIME,
+        filename=out_filename,
+    )
+
+
+@router.delete('/format/jobs/{job_id}', response_model=OkResponse)
+def delete_composer_format_job(
+    job_id: str,
+    current_user: AuthUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> OkResponse:
+    """E53：物理清理当前租户的指定排版作业目录及副本（跨租户 404）。"""
+    tenant_id = int(current_user.tenant_id)
+    job_dir = _resolve_tenant_format_job_dir(tenant_id, job_id)
+    shutil.rmtree(job_dir, ignore_errors=True)
+    record_audit(
+        db,
+        action='composer_format_delete',
+        tenant_id=tenant_id,
+        user_id=current_user.get('id'),
+        target=f"composer_format:{job_id}",
+    )
+    return OkResponse(ok=True, message='排版重排作业及相关副本已清理')

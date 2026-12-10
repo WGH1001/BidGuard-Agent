@@ -6,6 +6,7 @@ import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { checksApi, composerApi, reportsApi, validateUploadFile } from '@/api'
 import { useNotificationStore } from '@/stores/notifications'
 import CopyActionBtn from '@/components/CopyActionBtn.vue'
+import BidReformatPanel from '@/components/BidReformatPanel.vue'
 import type {
   BidFindingOut,
   BidTaskOut,
@@ -34,7 +35,7 @@ defineOptions({ name: 'BidComposerView' })
 
 const route = useRoute()
 const notificationStore = useNotificationStore()
-const mainTab = ref<'compose' | 'clean'>('compose')
+const mainTab = ref<'compose' | 'clean' | 'format'>('compose')
 const setupCollapsed = ref(false)
 const draftFocusPulse = ref(false)
 let draftFocusTimer: number | null = null
@@ -955,6 +956,8 @@ function formatTopicCopyText(tp: Record<string, unknown>): string {
 function applyRouteQueryPrefill(): void {
   if (route.query.tab === 'clean') {
     mainTab.value = 'clean'
+  } else if (route.query.tab === 'format') {
+    mainTab.value = 'format'
   }
   if (route.query.blind === '1') {
     blindBidMode.value = true
@@ -2265,6 +2268,11 @@ onUnmounted(() => {
             </el-table>
           </div>
         </el-card>
+      </el-tab-pane>
+
+      <!-- ── Tab 3: E53 百页合标智能排版（无损重排）────────────────────── -->
+      <el-tab-pane label="百页合标智能排版（无损重排）" name="format">
+        <BidReformatPanel :task-list="taskList" />
       </el-tab-pane>
     </el-tabs>
 

@@ -51,10 +51,10 @@ BidGuard-Agent/
 ├── config/
 │   ├── models.yaml                      # 模型网关 demo=智谱 / prod=内网私有化
 │   └── regulation_sources.yaml          # E4：8 部法律官方 URL（crawl 数据源）
-├── core/                                # 25 个功能模块（F1~F8 + 评分预估 + 写作 Skills + 指标库 + 合规脱敏 + 混合检索 + 法规库 + 交叉比对，逐项状态见 §3）
+├── core/                                # 26 个功能模块（F1~F8 + 评分预估 + 写作 Skills + 指标库 + 动态排版 + 合规脱敏 + 混合检索 + 法规库 + 交叉比对，逐项状态见 §3）
 ├── backend/                             # main + models(14表) + schemas + 13 组路由
-├── frontend/                            # Vue3 + TS：15 个视图全部落地
-├── tests/                               # 57 个 test_*.py 测试文件（含 __init__.py 共 58 个 .py），全量验收基线 379 项（378 passed, 1 skipped）
+├── frontend/                            # Vue3 + TS：15 个视图全部落地（含独立排版子组件 BidReformatPanel.vue）
+├── tests/                               # 58 个 test_*.py 测试文件（含 __init__.py 共 59 个 .py），全量验收基线 384 项（383 passed, 1 skipped）
 ├── scripts/                             # build_f1_baseline.py / build_indicator_library.py / eval_f1_llm.py / probe_reasoning_efforts.py
 ├── data/
 │   ├── corpus/m0_samples/               # 11 份语料 + baseline / ground_truth / llm_eval 三本账（§4）
@@ -66,11 +66,11 @@ BidGuard-Agent/
 
 ---
 
-## 2. 当前基线（截至 2026-12-09）
+## 2. 当前基线（截至 2026-12-10）
 
-- **开发阶段**：一期（3 周排期 + E1~E45 + P0/P1 安全加固与离线交付）已全部验收入库；二期 **E47（段落型评分守恒）** 已于 `4be9163` 入库，**E48（F3/F4 废标真雷扩展与附条件条款降级及偏离拆码卡）** 已于 `f67d94b` 入库，**E49（F1/F4 极速防卡死与双书传反拦截卡）** 已于 `0454233` 入库，**E46（企业 `.docx` 母版套打）** 已于 `8b26e2f` 入库，**E50（全站一键复制与移动端抽屉自适应）** 已于 `2dc5284` 入库（另含 `03423ab` 登录页无障碍优化与 `d207ea2` 体检详情专家追问直达入口），**E51（查重分组、可视化直跳对照与公开围标规则扩充）** 已于 `aec3f40` 入库；**E52（技术指标图文强绑定与偏离表动态页码卡）** 已完成实现与全量验收，当前停在工作区待确认 commit
-- **Git 最新入库 Commit**：`aec3f40`（E51 查重分组/可视化直跳与围标规则扩充）← `d207ea2`（体检详情新增针对当前标书专家追问入口）← `03423ab`（登录页演示账号预设支持键盘操作与读屏标签）← `2dc5284`（E50 全站高频文本一键复制与移动端抽屉自适应布局）← `8b26e2f`（E46 企业 `.docx` 母版套打）
-- **测试基线**：全量回归基线 **379 项（57 个 `test_*.py` 文件实跑 378 passed, 1 skipped，耗时 640.50s）** + `npm --prefix frontend run build`（`vue-tsc && vite build` 1900 模块 `10.77s` 零错误，`components.d.ts` 零变更）；1 项 `skipped` 为依赖外部路径的 E41 环境门禁探针
+- **开发阶段**：一期（3 周排期 + E1~E45 + P0/P1 安全加固与离线交付）已全部验收入库；二期 **E47（段落型评分守恒）** 已于 `4be9163` 入库，**E48（F3/F4 废标真雷扩展与附条件条款降级及偏离拆码卡）** 已于 `f67d94b` 入库，**E49（F1/F4 极速防卡死与双书传反拦截卡）** 已于 `0454233` 入库，**E46（企业 `.docx` 母版套打）** 已于 `8b26e2f` 入库，**E50（全站一键复制与移动端抽屉自适应）** 已于 `2dc5284` 入库（另含 `03423ab` 登录页无障碍优化与 `d207ea2` 体检详情专家追问直达入口），**E51（查重分组、可视化直跳对照与公开围标规则扩充）** 已于 `aec3f40` 入库，**E52（技术指标图文强绑定与偏离表动态页码卡）** 已于 `96ab468` 入库；**E53（百页合标动态排版引擎卡）** 已完成实现与全量验收，当前停在工作区待确认 commit
+- **Git 最新入库 Commit**：`96ab468`（E52 技术指标图文强绑定与偏离表动态页码）← `aec3f40`（E51 查重分组/可视化直跳与围标规则扩充）← `d207ea2`（体检详情新增针对当前标书专家追问入口）← `03423ab`（登录页演示账号预设支持键盘操作与读屏标签）← `2dc5284`（E50 全站高频文本一键复制与移动端抽屉自适应布局）← `8b26e2f`（E46 企业 `.docx` 母版套打）
+- **测试基线**：全量回归基线 **384 项（58 个 `test_*.py` 文件实跑 383 passed, 1 skipped，耗时 723.10s）** + `npm --prefix frontend run build`（`vue-tsc && vite build` 1903 模块 `12.39s` 零错误，`components.d.ts` 仅同步补入 `BidReformatPanel`）；1 项 `skipped` 为依赖外部路径的 E41 环境门禁探针
 - **模型网关基线**：`config/models.yaml` 当前工作区设为 `default_env: prod`（内网私有网关 `http://10.0.2.81:3000/v1`，`GLM-5.3-Flash`，`timeout: 60`）；并行提供 `demo` 环境（智谱开放平台 `glm-5.3-flash`、`embedding: embedding-3` 激活 L2 混合检索、`timeout: 60`），`LLMClient` 统一控重试与 TUN/私有 IP 报错排查提示
 - **运行环境**：本机开发用项目自带 `.venv`（依赖已全量钉死）；生产走 Docker 四容器（`docker compose up -d --build`，默认宿主机 `APP_PORT=8000` + `POSTGRES_PORT=15432`，与老项目 `8080` + `5432` 并行共存不冲突）
 - **快速验收命令**：
@@ -82,7 +82,7 @@ BidGuard-Agent/
 
 ---
 
-## 3. 核心模块实现清单（`core/` 下 25 个功能文件逐项状态）
+## 3. 核心模块实现清单（`core/` 下 26 个功能文件逐项状态）
 
 | 序号 | 文件路径 | 所属模块 | 一句话职责说明 | 当前状态与实测验收数据 |
 |---|---|---|---|---|
@@ -111,6 +111,7 @@ BidGuard-Agent/
 | 23 | `core/privacy_sanitizer.py` | **E40/E45 合规脱敏引擎** | 0-Token 确定性等长幂等掩码（默认 18 位 GB 11643 身份证校验 + 语境银行卡/对公账号掩码，排除项目编号/标准号/金额/无关联标签；**E45 新增** `PRIVACY_MASK_CONTACT_ENABLED` 可选 11 位大陆手机号与电子邮箱等长幂等脱敏，默认 `'0'` 保持双键零回归），原物理文件逐字节不改写；`scan_document_file` 强制 `ocr_images=False` 快速扫描计数，`sanitize_chat_messages` 保全 `image_url` 多模态结构 | **已验收**（E40 + E45 单测与实弹探针全绿） |
 | 24 | `core/indicator_library.py` | **E41/E45/E52 指标标准应答与图文绑定库** | 0-Token 多业务线（`common`/`security`/`maas`/自定义）标准指标检索引擎，实现 `KnowledgeSnippetProvider` 与 `CompositeKnowledgeSnippetProvider`，内置 `_BID_MONEY_RE` 防造假硬锁与 **E45** 在线 CRUD/终审签批；**E52 扩展** 按 `tenant_id` 严格隔离的图片仓（`data/indicator_media/{tenant_id}/`，`jpeg->jpg` 归一、魔数+20MB/10 张上限、`caption`/`feature_tags` 过 `_BID_MONEY_RE` 锁、`attach_indicator_media`/`list_indicator_media_for_tenant`/`delete_indicator_media`/`purge_indicator_entry_media`/`resolve_indicator_media_file`），`IndicatorLibraryProvider`/概览接口叠加租户配图不泄绝对路径 | **已验收**（E41 + E45 + E52 全绿） |
 | 25 | `core/bid_scorer.py` | **E42/E44/E47/E48 标书评分预估与提分诊断** | 评分细则统一抽取（`collect_scoring_criteria_items` 融合 `.docx` 100 分表、`scoring_prose` 与 PDF 括号型/三列尾分型细则，**E44 补全**跨行/公式价格分抽取、大类汇总行防重计与 `_clean_factor_title` 脏前缀剥离；**E47** 共享 `tender_extractor` `detect_declared_scoring_total`/`extract_prose_price_score`/`suppress_parent_rollup_criteria`，补全多包评估边界隔离、连续 `eval_excerpt` 优先于跨包碎片段、`<3` 稀疏片段切换段落行解析与 `_clean_factor_title` 成对括号保留）、三分层评估（`price_formula` 诚实置 `None`、`objective_deduction` `Decimal` 扣减 + **E44 启用 `ocr_images=True` 复用 `.media.ocr.json` 与 ISO 证照同义词识别扫描件**、`subjective_quality` **E44 透传 `client=client` 激活 L2 向量精排 + 目录页/投标函清单隔离 + `.docx` 整表 `cell._tc` 去重与正文章表聚合检索** + `Decimal` 钳位与 `verify_quote` 强制溯源）、F2/F3/F4/E43 `BLIND_BID_*` 一票否决先导聚合（**E48** 同步 `DECLARATION_ENTITY_MISMATCH` 中文标签）与 `.docx` 双免责声明报告导出 | **已验收**（E42/E44/E47/E48 单测、北交大 04/02 包全图 OCR 及亳州 9 项/滁州物业 16 项/梁溪 15 项/滁州托育 12 项均收敛 `100.00`） |
+| 26 | `core/doc_formatter.py` | **E53 百页合标动态排版引擎** | 两段式排版引擎：阶段 A（`parse_cn_or_pt_font_size` / `normalize_doc_layout_spec` / `locate_format_spec_windows` / `extract_tender_layout_spec`）从招标 `.docx`/`.pdf`/`.txt`（`ocr_images=False`）局部窗抽取字号/边距/行距并过 `verify_quote` 核验、缺省回退国标/通用预设；阶段 B（`reformat_docx_document`）零 LLM 改写正文、原件逐字节只读、同目录临时文件 `os.replace()` 原子导出副本，剥离 `*Theme` 主题字体、保护封面/横向节/图片段/`w:numPr`/书签与 `PAGEREF`/`TOC` 域（注入 `<w:updateFields w:val="true"/>`）、表格独立小字号+`w:tblHeader`+`w:cantSplit`、两级保守标题识别、无损暗标剥离（严禁删正文/图/既有 TOC 并输出告警）及剔除新插 `TOC` 的自洽 `integrity_check` | **已验收**（E53 5 项单测含 2 份真实政采 `.docx` 探针全绿，128.68s） |
 
 ---
 
@@ -230,13 +231,14 @@ BidGuard-Agent/
 | E46 | F8 企业自有 `.docx` 母版上传与样式套打卡：`core/bid_composer.py` 新增 0-OCR `inspect_docx_template`（正文/`cell._tc` 去重表格/6 类页眉页脚）、`_replace_placeholders_in_paragraph` 跨 `<w:r>` 保样替换与 `[待人工填报：...]` 兜底、`_render_blueprint_section`/`_export_with_company_template`（双锚点防重插/分块锚点/无锚点文末分页追加/缺省样式兜底）及 `blind_bid_mode`/`compose_scope='section'` 互斥守卫；`backend/schemas.py` + `backend/routers/composer.py` 新增 `/api/composer/templates` CRUD（1MB 分块 50MB 限流/`PK\x03\x04` 校验/租户目录隔离/`manifest.json` 原子写盘）与 `/generate` `template_id` 双端 `422` 硬互斥；前端 `types.ts`/`index.ts`/`BidComposerView.vue` 完成母版管理与互斥联动（`components.d.ts` 零改动）；新增 `tests/test_e46_composer_template_docx.py` | **已验收入库（`8b26e2f`）** | **372 项（371 passed, 1 skipped，576.79s）** + `vue-tsc` + `vite build`（1886 模块 9.74s） |
 | E50 | 全站高频文本一键复制与移动端抽屉自适应卡：新增 `utils/clipboard.ts`（HTTPS Clipboard + HTTP 内网 `execCommand('copy')` 降级）、`components/CopyActionBtn.vue`（inline SVG + `el-tooltip`，零新 npm 依赖）、`components/SidebarNavContent.vue` 单源侧栏；`App.vue` + `main.css` 实现 `<=768px` 顶栏菜单 + `<el-drawer>`（`>768px` 零变化）及 `.el-dialog` 窄屏适配；覆盖 `RiskCard`/`QaMessageList`/`BidComposerView`/`ExtractView`/`RadarView`/`SimilarityCheckView`/`DeviationView`/`RulesAndCertsView` 6 类一键复制并补齐 `QaChatView`（`<=900px` 会话抽屉）/`CheckDetailView`/`DashboardView` 等移动端断点（后经 `03423ab`/`d207ea2` 补齐登录读屏与体检专家追问直达入口） | **已验收入库（`2dc5284` / `03423ab` / `d207ea2`）** | `vue-tsc && vite build`（1900 模块 `9.76s`）+ pytest **371 passed, 1 skipped**（`d207ea2` `720.69s`） |
 | E51 | 查重分组、可视化直跳对照与公开围标规则扩充卡：`core/bid_similarity.py` 扩展纯只读 `extract_file_fingerprint`（`jpeg->jpg` 统一小写、`.emf`/`.wmf`/`.tiff` `previewable=False`、尺寸/PDF 多页/`docx r:embed` 偏移、`app.xml template` 与 `w:ins`/`w:del`/`comments.xml` 修订残留）、`analyze_bid_similarity`（`group_name` 同组配对+单文件组跳过、自定义敏词最多 50 词脱敏检索、`media_output_dir` 命中 `SAME_EMBEDDED_IMAGE` 后按需落盘上限 `60` 组+`truncated`、`CUSTOM_KEYWORD_COLLISION`/`SAME_DOC_TOOL_PRODUCER`/`SAME_REVISION_AUTHOR`/`ABNORMAL_ZERO_PRICE_SYNC` 护栏、`_find_shared_passages` 增补 ±60 字脱敏上下文）与 `export_similarity_report_docx`；`backend/models.py` 为 `SimilarityReport` 新增 `custom_keywords_json` 与 `analysis_meta_json` 并同步 `ensure_similarity_reports_columns` 与 `apply_sqlite_pragmas`；`backend/routers/similarity.py` + `schemas.py` 在 `db.flush()` 与写盘前拦截 `422 NO_COMPARABLE_GROUP`、`/rerun` 保留配置并清理旧 `media/`、`/export` 完整透传、`GET /media/{image_key}` 严格鉴权与路径穿越防护、`DELETE` 级联清盘；前端 `types.ts`/`index.ts`/`SimilarityCheckView.vue` 完成 `webkitdirectory` 目录批量导入（`.docx`/`.pdf`/`.txt`）、分组敏感词上传、5 联总览直跳卡片、左右重复原图弹窗对照（鉴权 Blob + 非网页图占位下载）与双栏文本高亮联动对照 | **已验收入库（`aec3f40`）** | **376 项（375 passed, 1 skipped，622.11s）** + `vue-tsc && vite build`（1900 模块 `12.93s`，`components.d.ts` 零变更） |
-| E52 | 技术指标图文强绑定与偏离表动态页码卡：`core/indicator_library.py` 新增租户隔离指标配图库（`data/indicator_media/{tenant_id}/`，`jpeg->jpg` 归一、魔数校验、`_BID_MONEY_RE` 护栏及 `attach`/`list`/`delete`/`purge`/`resolve` 助手）；`core/bid_composer.py` 新增 `bid_role`（`main`/`backup`）、第五部分 `media_candidates`（默认 `selected=False` 防盲插，`.webp` 兼容，暗标隐图）、在 `s5_blocks` 构建与 `_san()` 脱敏后完成偏离表章节与 `bg_resp_NNN` 书签映射，扫描正文+页眉页脚最大 `w:bookmarkStart/End` 整型 `w:id` 从 `max_id+1` 注入成对书签、偏离表第 6 列写 `PAGEREF` 域及 `<w:updateFields w:val="true"/>`（支持 `tenant_id`/`media_dir` 与 E46 母版不冲突）；`backend/routers/composer.py` + `schemas.py` 开放登录态成员指标传删拉图、管理员全局删条清理全租户孤儿图、草稿 `PUT /media-selections`（深拷贝+`flag_modified`+清缓存）及 `/download` 重导内存回填 `CompanyCertificate.attachment_path`（保 E39 证照图不写 DB）；前端 `RulesAndCertsView.vue`/`BidComposerView.vue` 完成自助截图绑定、主副标定位、选图确认与偏离表正文引用跳转；新增 `tests/test_e52_indicator_media_and_pageref.py` | **已验收（工作区待确认 commit）** | **379 项（57 个 `test_*.py` 实跑 378 passed, 1 skipped，640.50s）** + `vue-tsc && vite build`（1900 模块 `10.77s`，`components.d.ts` 零变更） |
+| E52 | 技术指标图文强绑定与偏离表动态页码卡：`core/indicator_library.py` 新增租户隔离指标配图库（`data/indicator_media/{tenant_id}/`，`jpeg->jpg` 归一、魔数校验、`_BID_MONEY_RE` 护栏及 `attach`/`list`/`delete`/`purge`/`resolve` 助手）；`core/bid_composer.py` 新增 `bid_role`（`main`/`backup`）、第五部分 `media_candidates`（默认 `selected=False` 防盲插，`.webp` 兼容，暗标隐图）、在 `s5_blocks` 构建与 `_san()` 脱敏后完成偏离表章节与 `bg_resp_NNN` 书签映射，扫描正文+页眉页脚最大 `w:bookmarkStart/End` 整型 `w:id` 从 `max_id+1` 注入成对书签、偏离表第 6 列写 `PAGEREF` 域及 `<w:updateFields w:val="true"/>`（支持 `tenant_id`/`media_dir` 与 E46 母版不冲突）；`backend/routers/composer.py` + `schemas.py` 开放登录态成员指标传删拉图、管理员全局删条清理全租户孤儿图、草稿 `PUT /media-selections`（深拷贝+`flag_modified`+清缓存）及 `/download` 重导内存回填 `CompanyCertificate.attachment_path`（保 E39 证照图不写 DB）；前端 `RulesAndCertsView.vue`/`BidComposerView.vue` 完成自助截图绑定、主副标定位、选图确认与偏离表正文引用跳转；新增 `tests/test_e52_indicator_media_and_pageref.py` | **已验收入库（`96ab468`）** | **379 项（57 个 `test_*.py` 实跑 378 passed, 1 skipped，640.50s）** + `vue-tsc && vite build`（1900 模块 `10.77s`，`components.d.ts` 零变更） |
+| E53 | 百页合标动态排版引擎卡：新增 `core/doc_formatter.py`（阶段 A：`CN_FONT_SIZE_PT_MAP`/`FORMAT_PRESETS`/`parse_cn_or_pt_font_size`/`normalize_doc_layout_spec`/`locate_format_spec_windows`/`extract_tender_layout_spec`，`.docx`/`.pdf`/`.txt` 禁同步 OCR 抽取与 `verify_quote` 溯源回退；阶段 B：`reformat_docx_document` 零 LLM 改写正文、原件逐字节只读、同目录临时文件 `os.replace()` 原子导出，剥离 `<w:rFonts>` `*Theme` 属性并跳过图片/公式/域节点、七重高危版式保护与两级保守标题识别、非破坏性 `blind_mode_strip` 合规告警、`w:tblHeader`/`w:cantSplit` 表格独立字号隔离及剔除新插 `TOC` 的自洽 `integrity_check` 与 `elapsed_ms`）；`backend/schemas.py` + `backend/routers/composer.py` + `backend/main.py` 挂载零建表 `/api/composer/format/*` 6 端点（`extract-spec` / `apply` 严格 `.docx` `PK\x03\x04` 校验 / 倒序 `jobs` / `download` / `delete`、24h TTL 与 `lifespan` 清理、`AuditLog`）；前端 `types.ts`/`index.ts` 与独立子组件 `BidReformatPanel.vue`（挂载于 `BidComposerView.vue` 第 3 页签，`components.d.ts` 同步声明）；新增 `tests/test_e53_doc_formatter.py` | **已验收（工作区待确认 commit）** | **384 项（58 个 `test_*.py` 实跑 383 passed, 1 skipped，723.10s）** + `vue-tsc && vite build`（1903 模块 `12.39s`，`components.d.ts` 同步补入 `BidReformatPanel`） |
 
 ---
 
 ## 7. 协作纪律与工程红线（完整版见 `AGENTS.md`）
 
-1. **一卡一验、全绿入库**：每张卡跑通全量 pytest 零回归方可 commit；当前验收基线已演进至 **379 项**（57 个 `test_*.py` 测试文件实跑 378 passed + 1 外部路径门禁 skipped）。
+1. **一卡一验、全绿入库**：每张卡跑通全量 pytest 零回归方可 commit；当前验收基线已演进至 **384 项**（58 个 `test_*.py` 测试文件实跑 383 passed + 1 外部路径门禁 skipped）。
 2. **凡能算的绝不进大模型（0 Token 优先）**；金额全程 `Decimal` 禁 `float`（ROUND_HALF_UP 量化 0.01）。
 3. **LLM 只吃局部窗口 + 强制 `quote_verifier` 溯源**；严禁整本标书直塞。
 4. **宁缺毋滥显式降级**：无法对齐必返回 NEED_MANUAL；找不到位置绝不乱锚（E5 五级定位链 + 置信护栏）；页码诚实回退字符偏移并标"不一定准确"。
@@ -267,6 +269,6 @@ BidGuard-Agent/
 ## 9. 本文档信息来源
 
 1. `docs/cards/` B1~E45 全部任务卡与验收记录；`派发归档/` 各阶段派发包全文
-2. Git 提交链（`git log --oneline`，含 `d207ea2`、`aec3f40` 及工作区 E52）与全量验收记录（57 个 `test_*.py` 共 **379 项** pytest 实跑 **378 passed / 1 skipped**，耗时 `640.50s`；`vue-tsc` + `vite build` 1900 模块 `10.77s`）
+2. Git 提交链（`git log --oneline`，含 `d207ea2`、`aec3f40`、`96ab468` 及工作区 E53）与全量验收记录（58 个 `test_*.py` 共 **384 项** pytest 实跑 **383 passed / 1 skipped**，耗时 `723.10s`；`vue-tsc` + `vite build` 1903 模块 `12.39s`）
 3. `data/corpus/m0_samples/` 三本账 + `语料清单.md`、`data/corpus/sim_bids/_README.md`；`data/corpus/regulations/` 法规种子
 4. `E:\agent\Contract-Review-Agent\HANDOVER_V2.md`（文档骨架参照）

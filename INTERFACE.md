@@ -599,6 +599,46 @@ export_score_estimate_docx(
 # 导出《标书预估得分与提分诊断报告.docx》；封面与页眉双重强标注「AI 质量自评预估（非最终评委实际打分）」免责声明
 ```
 
+### 1.17 E53 · 百页合标动态排版引擎（`core/doc_formatter.py`）
+
+```python
+# core/doc_formatter.py —— 阶段 A（受控局部窗规范抽取 + quote_verifier 溯源 + 国标回退）+ 阶段 B（纯确定性 OOXML 全书无损重排）
+CN_FONT_SIZE_PT_MAP: dict[str, float]  # '初号': 42.0 .. '六号': 7.5（含小初/小一/小二/小三/小四/小五）
+FORMAT_PRESETS: dict[str, dict[str, Any]]  # 'gov_standard' | 'bid_compact' | 'tech_modern' | 'blind_plain'
+
+parse_cn_or_pt_font_size(raw: Any, *, default: float = 12.0) -> float
+normalize_doc_layout_spec(
+    raw: Any = None,
+    *,
+    base_preset: str = 'gov_standard',
+) -> dict[str, Any]
+locate_format_spec_windows(full_text: str, *, max_chars: int = 12000) -> list[dict[str, Any]]
+
+extract_tender_layout_spec(
+    tender_path: str | Path,
+    *,
+    client: Any = None,
+    base_preset: str = 'gov_standard',
+) -> dict[str, Any]
+# 支持 .docx / .pdf / .txt，parse_document 强制 ocr_images=False；局部窗口 <= 12,000 字；
+# 先确定性正则抽字号/行距/边距，可选 client.chat(model_tier='flash', temperature=0.0) 补充；
+# 全量摘录强制过 verify_quote 校验，未过校验或缺失项回退 FORMAT_PRESETS[base_preset]
+
+reformat_docx_document(
+    input_docx_path: str | Path,
+    output_docx_path: str | Path,
+    spec: Optional[dict[str, Any]] = None,
+    *,
+    base_preset: str = 'gov_standard',
+) -> dict[str, Any]
+# 零 LLM 改写正文、input_docx_path 逐字节只读、通过同目录临时文件 + os.replace() 原子导出；
+# 清除样式与 Run <w:rFonts> 主题属性（*Theme），显式跳过含 w:drawing/pict/object/fldChar/instrText/m:oMath 及复杂域边界 Run；
+# 七重保护：封面区、横向节、图片段落、w:numPr/悬挂缩进、书签与 PAGEREF/TOC 域（注入 <w:updateFields w:val="true"/>）、
+# cell._tc 表格字号隔离 + w:tblHeader + w:cantSplit、两级保守标题识别（严禁单级 1./（1） 误判为标题）；
+# 暗标无损剥离（blind_mode_strip）仅去色/去底纹/清页眉页脚/禁新插 TOC，严禁删正文/图/既有 TOC 并输出 warnings；
+# 返回 {'elapsed_ms', 'integrity_check', 'modified_counts', 'protected_counts', 'protected_samples', 'warnings'}（toc_inserted > 0 时剔除新插 TOC 段落比对正文守恒）
+```
+
 ---
 
 ## 2. 数据库 14 张表规格（backend/models.py）
@@ -649,6 +689,7 @@ export_score_estimate_docx(
 - E46 企业自有 `.docx` 母版上传与样式套打：`backend/schemas.py` 新增 `ComposerTemplateOut`/`ComposerTemplateListOut` 并扩展 `ComposeDraftSummaryOut`（`template_id`/`template_name`）；`backend/routers/composer.py` 新增 `GET /api/composer/templates`、`POST /api/composer/templates`（1MB 分块流式限流 50MB、ZIP `PK\x03\x04` 魔数校验、0-OCR `inspect_docx_template` 扫描、租户目录 `data/composer_templates/{tenant_id}/` + `manifest.json` 原子落盘并禁止外泄宿主路径）与 `DELETE /api/composer/templates/{template_id}`（跨租户 404）；`POST /api/composer/generate` 新增 `template_id` 并置入双端硬互斥守卫（与 `blind_bid_mode=True` 返回 `422 BLIND_BID_TEMPLATE_CONFLICT`、与 `compose_scope='section'` 返回 `422 SECTION_COMPOSE_TEMPLATE_UNSUPPORTED`）；
 - E51 查重分组、可视化直跳对照与公开围标规则扩充：`backend/models.py` 为 `SimilarityReport` 新增 `custom_keywords_json` 与 `analysis_meta_json`（经 `_E51_SIMILARITY_NEW_COLS` 接入 `ensure_similarity_reports_columns` 与 `apply_sqlite_pragmas` 平滑迁移）；`backend/routers/similarity.py` `POST /api/similarity/compare` 新增 `groups_json` / `custom_keywords` 并在落盘与 `db.flush()` 前完成 `422 NO_COMPARABLE_GROUP` 校验（单文件组跳过不报错）、`POST /api/similarity/{id}/rerun` 保留 `group_name`/`custom_keywords` 且清理旧 `media/`、`GET /api/similarity/{id}/export` 透传 `analysis_meta_json`、新增 `GET /api/similarity/{id}/media/{image_key}`（租户隔离、`^[0-9a-f]{12,64}\.[a-z0-9]{2,5}$` 与 `is_relative_to` 穿越拦截、`nosniff` 及非网页预览格式转 `octet-stream` 下载）；`DELETE /api/similarity/{id}` 连同 `upload_dir/media` 级联删盘；
 - E52 技术指标图文强绑定与偏离表正文 `PAGEREF` 动态页码：`backend/routers/composer.py` `/indicators` 与 `/indicators/lines` 透传当前 `tenant_id`、`POST /generate` 新增 `bid_role`（`'main'|'backup'`）与 `IndicatorLibraryProvider(..., tenant_id=tenant_id)`、`DELETE /indicators/entries/{indicator_id}` 连带调用 `purge_indicator_entry_media(..., tenant_id=None)` 清理全部租户孤儿截图；新增 `POST/DELETE /api/composer/indicators/entries/{indicator_id}/media`（`Depends(get_current_user)` + 严格 `tenant_id` 隔离 + `AuditLog`）、`GET /api/composer/indicators/media/{line}/{indicator_id}/{asset_id}`（租户鉴权、`nosniff`、防穿越）、`PUT /api/composer/drafts/{draft_id}/media-selections`（深拷贝 `blueprint_json` + `flag_modified` 并清缓存 `.docx`）；`GET /api/composer/drafts/{draft_id}/download` 触发按需重导前先内存深拷贝并从 `CompanyCertificate` 按 `matched_cert_id` 回填 `attachment_path`（`hide_media` 跳过，绝不写回 DB）且透传 `tenant_id=tenant_id` 保留 E39 证照图与 E52 选图；
+- E53 百页合标动态排版引擎（零数据库表改动）：`backend/schemas.py` 新增 `FormatMarginsSchema` / `FormatHeadingLevelSchema` / `FormatHeadingsSchema` / `FormatBodySchema` / `FormatTableSchema` / `FormatHeaderFooterSchema` / `FormatProtectionSchema` / `DocLayoutSpecSchema` / `FormatPresetOut` / `FormatPresetListOut` / `FormatEvidenceItemOut` / `FormatExtractSpecOut` / `FormatIntegrityCheckOut` / `FormatAuditReportOut` / `FormatJobOut`（含 `elapsed_ms`）/ `FormatJobListOut`；`backend/routers/composer.py` 新增 6 组 `/api/composer/format/*` 端点：`GET /presets`、`POST /extract-spec`（支持 `.docx`/`.pdf`/`.txt` 或 `task_id`，`ocr_images=False`，1MB 分块 100MB 限流，`composer_format_extract` 审计）、`POST /apply`（严格仅限 `.docx` + `PK\x03\x04` 校验拦截 `422 INVALID_DOCX_FILE`，租户隔离目录 `data/composer_formats/{tenant_id}/{job_id}/` + 同目录临时文件 `os.replace()` 原子落盘，`composer_format_apply` 审计）、`GET /jobs`（按时间倒序）、`GET /jobs/{job_id}/download`（`is_relative_to` + `composer_format_download` 审计）与 `DELETE /jobs/{job_id}`（跨租户 `404` + `composer_format_delete` 审计），并由 `_cleanup_expired_format_jobs()` 在 `POST`/`GET /jobs` 与 `backend/main.py::lifespan` 自动清理过期作业目录；
 - 其余鉴权、多租户隔离、SSE 进度流、文件存储布局与统一错误格式约定保持不变。
 
 ---
@@ -700,3 +741,4 @@ export_score_estimate_docx(
 | 2026-11-24 | E46 F8 企业自有 `.docx` 母版上传与样式套打卡：`core/bid_composer.py` 新增 `inspect_docx_template`（正文/`cell._tc` 表格/6 类页眉页脚 0-OCR 占位符扫描）、`_replace_placeholders_in_paragraph` 跨 `<w:r>` 保样替换与 `[待人工填报：...]` 缺省兜底、`_render_blueprint_section` 与 `_export_with_company_template`（`{{BIDGUARD_*}}` 原位防重插 + 无锚点文末分页追加 + 缺失样式兜底）及 `blind_bid_mode` / `compose_scope='section'` 互斥守卫；`backend/schemas.py` + `backend/routers/composer.py` 新增 `/api/composer/templates` CRUD（流式 50MB 限流/`PK\x03\x04` 校验/租户目录隔离/`manifest.json` 原子写盘）与 `/generate` `template_id` 双端 `422` 硬互斥；前端 `types.ts`/`index.ts`/`BidComposerView.vue` 完成母版管理与互斥联动（零新增 Element Plus 组件） | 实现 + 验收 |
 | 2026-12-09 | E51 查重分组、可视化直跳对照与公开围标规则扩充卡：`core/bid_similarity.py` 扩展 `extract_file_fingerprint`（纯只读采入扩展名统一小写+`jpeg->jpg`、`previewable`、尺寸/页码/`r:embed` 偏移、`app.xml` `template` 与 `w:ins`/`w:del`/`comments` 修订作者）、`analyze_bid_similarity`（`group_name` 同组配对+单文件组跳过、`custom_keywords` 上限 50 词脱敏上下文、`media_output_dir` 按需落盘上限 60 组+`truncated`、`CUSTOM_KEYWORD_COLLISION` / `SAME_DOC_TOOL_PRODUCER` / `SAME_REVISION_AUTHOR` / `ABNORMAL_ZERO_PRICE_SYNC` 护栏规则、`_find_shared_passages` 增补 60 字脱敏前后文）与 `export_similarity_report_docx`；`backend/models.py` 扩展 `SimilarityReport` `custom_keywords_json`/`analysis_meta_json` 及 `ensure_similarity_reports_columns` / `apply_sqlite_pragmas` 迁移；`backend/routers/similarity.py` + `schemas.py` 完成前置 `422 NO_COMPARABLE_GROUP`、重跑清理与恢复、`export` 透传、`/media/{image_key}` 鉴权拉取；前端 `types.ts`/`index.ts`/`SimilarityCheckView.vue` 完成目录批量导入（`.docx`/`.pdf`/`.txt`）、分组敏感词上传、总览直跳与左右原图/文本高亮对照 | 实现 + 验收 |
 | 2026-12-09 | E52 技术指标图文强绑定与偏离表动态页码卡：`core/indicator_library.py` 新增按 `tenant_id` 隔离的指标截图仓（`data/indicator_media/{tenant_id}/`，`jpeg->jpg` 归一、`caption`/`feature_tags` 强制过 `_BID_MONEY_RE` 防造假锁、`attach_indicator_media` / `list_indicator_media_for_tenant` / `delete_indicator_media` / `purge_indicator_entry_media` / `resolve_indicator_media_file`）并扩展 `IndicatorLibraryProvider`/`get_biz_line_indicator_overview`/`list_indicator_lines` 接收 `tenant_id`/`media_dir`；`core/bid_composer.py` 新增 `bid_role`（`'main'|'backup'`）、第五部分挂载 `media_candidates`（默认 `selected=False` 防盲插，确定性嵌图带图题或留占位槽，暗标严禁嵌图）、在 `s5_blocks` 构建且完成 `_san()` 脱敏后映射 `s4_blocks` 偏离表目标章节与 `bg_resp_NNN` 书签，以及 `export_composed_bid_docx`/`_export_with_company_template` 新增 `tenant_id`/`media_dir` 参数、扫描现有 `w:bookmarkStart/End` 最大整型 `w:id` 从 `max_id+1` 注入成对书签、偏离表第 6 列写入原生 `PAGEREF` 域及 `settings.xml` `<w:updateFields w:val="true"/>`；`backend/routers/composer.py` + `schemas.py` 开放登录态租户媒体上传删除拉取端点、管理员全局删条跨租户清孤儿媒体、草稿 `PUT /media-selections`（深拷贝+`flag_modified`+清缓存）及 `/download` 按需重导内存回填 `CompanyCertificate.attachment_path`（`hide_media` 跳过）；前端 `types.ts`/`index.ts`/`RulesAndCertsView.vue`/`BidComposerView.vue` 完成自助截图管理、主副标切换、选图确认与偏离表正文引用展示 | 实现 + 验收 |
+| 2026-12-10 | E53 百页合标动态排版引擎卡：新增 `core/doc_formatter.py`（阶段 A：`parse_cn_or_pt_font_size`/`normalize_doc_layout_spec`/`locate_format_spec_windows`/`extract_tender_layout_spec`，`.docx`/`.pdf`/`.txt` `ocr_images=False` 抽取+`verify_quote` 溯源+国标/通用预设回退；阶段 B：`reformat_docx_document` 纯确定性 OOXML 全书无损重排，清除 `*Theme` 主题字体属性并跳过图片/公式/域控制 Run、七重保护白名单与两级保守标题识别、非破坏性 `blind_mode_strip`+合规告警、原件逐字节只读、同目录临时文件 `os.replace` 原子写盘及剔除新插 `TOC` 的自洽 `integrity_check`）；`backend/schemas.py` + `backend/routers/composer.py` + `backend/main.py` 挂载零建表 `/api/composer/format/*` 6 端点（`extract-spec` 支持 `.docx`/`.pdf`/`.txt`，`apply` 严格 `.docx` `PK\x03\x04` 防护与 `elapsed_ms`，`jobs` 倒序返回、24h TTL 与 `lifespan` 清理、租户隔离+`AuditLog`）；前端 `types.ts`/`index.ts` 扩展及独立子组件 `BidReformatPanel.vue`（挂入 `BidComposerView.vue` Tab 3，`components.d.ts` 同步声明） | 实现 + 验收 |

@@ -11,6 +11,7 @@ export {}
 /* prettier-ignore */
 declare module 'vue' {
   export interface GlobalComponents {
+    BidReformatPanel: typeof import('./components/BidReformatPanel.vue')['default']
     CheckTaskList: typeof import('./components/CheckTaskList.vue')['default']
     CopyActionBtn: typeof import('./components/CopyActionBtn.vue')['default']
     ElAlert: typeof import('element-plus/es/components/alert/index')['ElAlert']

@@ -1036,4 +1036,151 @@ class CleanBidExportOut(BaseModel):
     manual_pending_items: list[CleanBidPendingItemOut] = Field(default_factory=list)
 
 
+class FormatMarginsSchema(BaseModel):
+    top: float = Field(default=37.0, ge=10.0, le=45.0)
+    bottom: float = Field(default=35.0, ge=10.0, le=45.0)
+    left: float = Field(default=28.0, ge=10.0, le=45.0)
+    right: float = Field(default=26.0, ge=10.0, le=45.0)
+
+
+class FormatHeadingLevelSchema(BaseModel):
+    font_zh: str = Field(default='黑体', min_length=1, max_length=40)
+    size_pt: float = Field(default=16.0, ge=10.5, le=26.0)
+    bold: bool = True
+    space_before_pt: float = Field(default=12.0, ge=0.0, le=36.0)
+    space_after_pt: float = Field(default=6.0, ge=0.0, le=24.0)
+    color_hex: str = Field(default='0F172A', min_length=6, max_length=7)
+
+
+class FormatHeadingsSchema(BaseModel):
+    h1: FormatHeadingLevelSchema = Field(default_factory=FormatHeadingLevelSchema)
+    h2: FormatHeadingLevelSchema = Field(default_factory=lambda: FormatHeadingLevelSchema(size_pt=14.0, space_before_pt=8.0, space_after_pt=4.0))
+    h3: FormatHeadingLevelSchema = Field(default_factory=lambda: FormatHeadingLevelSchema(font_zh='仿宋', size_pt=14.0, space_before_pt=6.0, space_after_pt=3.0))
+    h4: FormatHeadingLevelSchema = Field(default_factory=lambda: FormatHeadingLevelSchema(font_zh='仿宋', size_pt=12.0, space_before_pt=4.0, space_after_pt=2.0))
+
+
+class FormatBodySchema(BaseModel):
+    font_zh: str = Field(default='仿宋', min_length=1, max_length=40)
+    font_en: str = Field(default='Times New Roman', min_length=1, max_length=40)
+    size_pt: float = Field(default=12.0, ge=9.0, le=16.0)
+    line_spacing: float = Field(default=1.5, ge=1.0, le=2.5)
+    first_line_indent_chars: float = Field(default=2.0, ge=0.0, le=4.0)
+    space_before_pt: float = Field(default=0.0, ge=0.0, le=18.0)
+    space_after_pt: float = Field(default=4.0, ge=0.0, le=18.0)
+
+
+class FormatTableSchema(BaseModel):
+    separate_font_size: bool = True
+    preserve_existing_smaller_font: bool = True
+    font_zh: str = Field(default='仿宋', min_length=1, max_length=40)
+    size_pt: float = Field(default=9.5, ge=7.5, le=12.0)
+    repeat_header_row: bool = True
+    prevent_row_split: bool = True
+
+
+class FormatHeaderFooterSchema(BaseModel):
+    apply_header_footer: bool = False
+    header_text: str = Field(default='', max_length=100)
+    show_page_number: bool = True
+    different_first_page: bool = True
+
+
+class FormatProtectionSchema(BaseModel):
+    protect_cover_zone: bool = True
+    protect_landscape_sections: bool = True
+    protect_media_paragraphs: bool = True
+    protect_list_numbering: bool = True
+    protect_fields_and_bookmarks: bool = True
+    blind_mode_strip: bool = False
+
+
+class DocLayoutSpecSchema(BaseModel):
+    preset_id: str = 'gov_standard'
+    preset_name: str = ''
+    description: str = ''
+    paper_size: str = 'A4'
+    margins_mm: FormatMarginsSchema = Field(default_factory=FormatMarginsSchema)
+    headings: FormatHeadingsSchema = Field(default_factory=FormatHeadingsSchema)
+    body: FormatBodySchema = Field(default_factory=FormatBodySchema)
+    table: FormatTableSchema = Field(default_factory=FormatTableSchema)
+    header_footer: FormatHeaderFooterSchema = Field(default_factory=FormatHeaderFooterSchema)
+    protection: FormatProtectionSchema = Field(default_factory=FormatProtectionSchema)
+    insert_toc_if_missing: bool = False
+
+
+class FormatPresetOut(BaseModel):
+    preset_id: str
+    preset_name: str
+    description: str = ''
+    spec: DocLayoutSpecSchema
+
+
+class FormatPresetListOut(BaseModel):
+    presets: list[FormatPresetOut] = Field(default_factory=list)
+    cn_font_size_pt_map: dict[str, float] = Field(default_factory=dict)
+
+
+class FormatEvidenceItemOut(BaseModel):
+    field_key: str
+    summary: str
+    quote: str = ''
+    quote_verified: bool = True
+    source: str = 'regex'
+
+
+class FormatExtractSpecOut(BaseModel):
+    preset_id: str = 'gov_standard'
+    extraction_mode: Literal['tender_llm', 'tender_regex', 'preset_fallback'] = 'preset_fallback'
+    spec: DocLayoutSpecSchema
+    field_sources: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    evidence_items: list[FormatEvidenceItemOut] = Field(default_factory=list)
+    matched_window_count: int = 0
+
+
+class FormatIntegrityCheckOut(BaseModel):
+    passed: bool = True
+    pre_text_chars: int = 0
+    post_text_chars: int = 0
+    pre_text_sha256: str = ''
+    post_text_sha256: str = ''
+    pre_image_count: int = 0
+    post_image_count: int = 0
+    pre_table_count: int = 0
+    post_table_count: int = 0
+    pre_unique_tc_count: int = 0
+    post_unique_tc_count: int = 0
+    pre_num_pr_count: int = 0
+    post_num_pr_count: int = 0
+    pre_bookmark_count: int = 0
+    post_bookmark_count: int = 0
+    pre_field_count: int = 0
+    post_field_count: int = 0
+
+
+class FormatAuditReportOut(BaseModel):
+    elapsed_ms: int = 0
+    integrity_check: FormatIntegrityCheckOut = Field(default_factory=FormatIntegrityCheckOut)
+    modified_counts: dict[str, int] = Field(default_factory=dict)
+    protected_counts: dict[str, int] = Field(default_factory=dict)
+    protected_samples: list[dict[str, str]] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class FormatJobOut(BaseModel):
+    job_id: str
+    source_filename: str
+    output_filename: str
+    preset_id: str = 'gov_standard'
+    size_bytes: int = 0
+    elapsed_ms: int = 0
+    created_at: str
+    download_url: str
+    audit_report: FormatAuditReportOut
+
+
+class FormatJobListOut(BaseModel):
+    total: int = 0
+    items: list[FormatJobOut] = Field(default_factory=list)
+
+
 DashboardStatsOut.model_rebuild()

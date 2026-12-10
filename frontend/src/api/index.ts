@@ -35,10 +35,15 @@ import type {
   DashboardStatsOut,
   DeliverIncludeKey,
   DeviationExportOut,
+  DocLayoutSpec,
   DraftMediaSelectionsPayload,
   ExtractChecklistOut,
   FindingFeedbackRequest,
   FindingListOut,
+  FormatExtractSpecOut,
+  FormatJobListOut,
+  FormatJobOut,
+  FormatPresetListOut,
   HealthOut,
   IndicatorApprovePayload,
   IndicatorEntryUpsertOut,
@@ -891,5 +896,53 @@ export const composerApi = {
   },
   deleteDraft(draftId: number): Promise<OkResponse> {
     return del<OkResponse>(`/composer/drafts/${draftId}`)
+  },
+  getFormatPresets(): Promise<FormatPresetListOut> {
+    return get<FormatPresetListOut>('/composer/format/presets')
+  },
+  extractFormatSpec(payload: {
+    tenderFile?: File | null
+    taskId?: number | null
+    basePreset?: string
+    useAi?: boolean
+  }): Promise<FormatExtractSpecOut> {
+    const fd = new FormData()
+    if (payload.tenderFile) {
+      fd.append('tender_file', payload.tenderFile, payload.tenderFile.name)
+    }
+    if (typeof payload.taskId === 'number' && payload.taskId > 0) {
+      fd.append('task_id', String(payload.taskId))
+    }
+    fd.append('base_preset', payload.basePreset || 'gov_standard')
+    fd.append('use_ai', payload.useAi !== false ? 'true' : 'false')
+    return post<FormatExtractSpecOut>('/composer/format/extract-spec', fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 180000,
+    })
+  },
+  applyFormatReformat(payload: {
+    bidFile: File
+    spec?: DocLayoutSpec | null
+    basePreset?: string
+  }): Promise<FormatJobOut> {
+    const fd = new FormData()
+    fd.append('bid_file', payload.bidFile, payload.bidFile.name)
+    if (payload.spec) {
+      fd.append('spec_json', JSON.stringify(payload.spec))
+    }
+    fd.append('base_preset', payload.basePreset || payload.spec?.preset_id || 'gov_standard')
+    return post<FormatJobOut>('/composer/format/apply', fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 300000,
+    })
+  },
+  listFormatJobs(): Promise<FormatJobListOut> {
+    return get<FormatJobListOut>('/composer/format/jobs')
+  },
+  downloadFormatJob(jobId: string, fallbackName = `${jobId}_已规范排版.docx`): Promise<string> {
+    return downloadFromApi(`/composer/format/jobs/${encodeURIComponent(jobId)}/download`, fallbackName)
+  },
+  deleteFormatJob(jobId: string): Promise<OkResponse> {
+    return del<OkResponse>(`/composer/format/jobs/${encodeURIComponent(jobId)}`)
   },
 }

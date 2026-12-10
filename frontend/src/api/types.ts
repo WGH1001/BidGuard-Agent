@@ -1424,6 +1424,153 @@ export interface CleanBidExportOut {
   manual_pending_items: CleanBidPendingItemOut[]
 }
 
+export interface FormatMarginsSpec {
+  top: number
+  bottom: number
+  left: number
+  right: number
+}
+
+export interface FormatHeadingLevelSpec {
+  font_zh: string
+  size_pt: number
+  bold: boolean
+  space_before_pt: number
+  space_after_pt: number
+  color_hex: string
+}
+
+export interface FormatHeadingsSpec {
+  h1: FormatHeadingLevelSpec
+  h2: FormatHeadingLevelSpec
+  h3: FormatHeadingLevelSpec
+  h4: FormatHeadingLevelSpec
+}
+
+export interface FormatBodySpec {
+  font_zh: string
+  font_en: string
+  size_pt: number
+  line_spacing: number
+  first_line_indent_chars: number
+  space_before_pt: number
+  space_after_pt: number
+}
+
+export interface FormatTableSpec {
+  separate_font_size: boolean
+  preserve_existing_smaller_font: boolean
+  font_zh: string
+  size_pt: number
+  repeat_header_row: boolean
+  prevent_row_split: boolean
+}
+
+export interface FormatHeaderFooterSpec {
+  apply_header_footer: boolean
+  header_text: string
+  show_page_number: boolean
+  different_first_page: boolean
+}
+
+export interface FormatProtectionSpec {
+  protect_cover_zone: boolean
+  protect_landscape_sections: boolean
+  protect_media_paragraphs: boolean
+  protect_list_numbering: boolean
+  protect_fields_and_bookmarks: boolean
+  blind_mode_strip: boolean
+}
+
+export interface DocLayoutSpec {
+  preset_id: string
+  preset_name?: string
+  description?: string
+  paper_size: string
+  margins_mm: FormatMarginsSpec
+  headings: FormatHeadingsSpec
+  body: FormatBodySpec
+  table: FormatTableSpec
+  header_footer: FormatHeaderFooterSpec
+  protection: FormatProtectionSpec
+  insert_toc_if_missing: boolean
+}
+
+export interface FormatPresetOut {
+  preset_id: string
+  preset_name: string
+  description: string
+  spec: DocLayoutSpec
+}
+
+export interface FormatPresetListOut {
+  presets: FormatPresetOut[]
+  cn_font_size_pt_map: Record<string, number>
+}
+
+export interface FormatEvidenceItemOut {
+  field_key: string
+  summary: string
+  quote: string
+  quote_verified: boolean
+  source: string
+}
+
+export interface FormatExtractSpecOut {
+  preset_id: string
+  extraction_mode: 'tender_llm' | 'tender_regex' | 'preset_fallback'
+  spec: DocLayoutSpec
+  field_sources: Record<string, Record<string, unknown>>
+  evidence_items: FormatEvidenceItemOut[]
+  matched_window_count: number
+}
+
+export interface FormatIntegrityCheckOut {
+  passed: boolean
+  pre_text_chars: number
+  post_text_chars: number
+  pre_text_sha256: string
+  post_text_sha256: string
+  pre_image_count: number
+  post_image_count: number
+  pre_table_count: number
+  post_table_count: number
+  pre_unique_tc_count: number
+  post_unique_tc_count: number
+  pre_num_pr_count: number
+  post_num_pr_count: number
+  pre_bookmark_count: number
+  post_bookmark_count: number
+  pre_field_count: number
+  post_field_count: number
+}
+
+export interface FormatAuditReportOut {
+  elapsed_ms: number
+  integrity_check: FormatIntegrityCheckOut
+  modified_counts: Record<string, number>
+  protected_counts: Record<string, number>
+  protected_samples: Array<Record<string, string>>
+  warnings: string[]
+}
+
+export interface FormatJobOut {
+  job_id: string
+  source_filename: string
+  output_filename: string
+  preset_id: string
+  size_bytes: number
+  elapsed_ms: number
+  created_at: string
+  download_url: string
+  audit_report: FormatAuditReportOut
+}
+
+export interface FormatJobListOut {
+  total: number
+  items: FormatJobOut[]
+}
+
 export interface PageFormatOptions {
   isDocx?: boolean
   footerPage?: number | null
