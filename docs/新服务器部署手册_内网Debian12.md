@@ -1,6 +1,6 @@
 # 新服务器部署手册（Debian 12 · 公司内网 · 智标 BidGuard-Agent）
 
-> 适用场景：公司分配一台全新 IP 的最小化 Debian 12 虚拟机/物理机，离线部署 **智标（BidGuard-Agent V1.0）** 四容器应用（支持与合同审查智能体同机双开共存：本系统默认 Web 端口 **`8000`**、PostgreSQL 映射端口 **`15432`**）。
+> 适用场景：公司分配一台全新 IP 的最小化 Debian 12 虚拟机/物理机，离线部署 **智标（BidGuard-Agent V1.0）** 四容器应用（一键部署默认 Web 端口 **`80`**；手工复制模板或本机 Docker 默认 **`8000`**；PostgreSQL 映射端口 **`15432`**。如与合同审查智能体同机双开，安装时传 `--port 8000` 错开）。
 >
 > 核心思路：**公司网络外网受限，系统软件源与 Docker 安装走阿里云镜像；应用镜像用离线包带走，不在服务器上联网拉取或构建。** 裸机初始化（第〇~一章）与通用内网规范一致；第二章起全部按智标项目参数定制。
 
@@ -37,13 +37,13 @@ curl -I -m 5 https://mirrors.aliyun.com     # ④ HTTPS 出网通不通
 ### 0.3 端口与既有服务（防与合同审查 Agent 等已有服务冲突）
 
 ```bash
-ss -tlnp | grep -E ':(80|8080|8000|5432|15432)\b'   # 8000 与 15432 是否空闲（被占则在 .env 改 APP_PORT / POSTGRES_PORT）
+ss -tlnp | grep -E ':(80|8080|8000|5432|15432)\b'   # 80（一键）/ 8000（手工）与 15432 是否空闲（被占则在 .env 改 APP_PORT / POSTGRES_PORT）
 docker ps -a --format 'table {{.Names}}\t{{.Ports}}\t{{.Status}}' 2>/dev/null
 ```
 
 同机双开对照核查（与合同审查智能体容器名与端口均已天然错开）：
 - **合同审查智能体**：`contract-review-agent` / `contract-review-postgres` / `contract-review-redis` / `contract-review-nginx`（默认入口 `80`，Postgres `5432`）
-- **智标（BidGuard-Agent）**：`bidguard-app` / `bidguard-postgres` / `bidguard-redis` / `bidguard-nginx`（默认入口 `8000`，Postgres `15432`）
+- **智标（BidGuard-Agent）**：`bidguard-app` / `bidguard-postgres` / `bidguard-redis` / `bidguard-nginx`（一键默认入口 `80`，手工/本机模板 `8000`，Postgres `15432`；与合同审查同机双开时安装传 `--port 8000` 错开）
 
 ### 0.4 Docker 现状
 
@@ -126,13 +126,13 @@ bidguard-agent-deploy-1.0.0/
 # 本地上传至目标服务器
 scp bidguard-agent-deploy-1.0.0.tar.gz root@<服务器IP>:/opt/
 
-# 服务器解压并执行安装（默认对外端口 8000；若需改为 80 可传 --port 80）
+# 服务器解压并执行安装（一键默认对外端口 80；手工复制模板默认 8000；若 80 被占用或需与合同审查同机双开，可传 --port 8000）
 cd /opt && tar xzf bidguard-agent-deploy-1.0.0.tar.gz && cd bidguard-agent-deploy-1.0.0
 chmod +x install.sh ctl.sh uninstall.sh
 ./install.sh
 ```
 
-> 若首次安装就要直接按**生产高安全模式**启动：先参考 2.3 节准备好 `.env`（含随机 `AUTH_SECRET`、强数据库密码、`ADMIN_INITIAL_PASSWORD` 与 `CORS_ORIGINS`），再执行 `./install.sh --prod`（或 `./install.sh --port 8000 --prod`）。
+> 若首次安装就要直接按**生产高安全模式**启动：先参考 2.3 节准备好 `.env`（含随机 `AUTH_SECRET`、强数据库密码、`ADMIN_INITIAL_PASSWORD` 与 `CORS_ORIGINS`），再执行 `./install.sh --prod`（如 80 已被占用，则用 `./install.sh --port 8000 --prod`）。
 
 ### 2.3 生产环境配置（`.env` 改动后必须 `--force-recreate app`）
 
@@ -155,7 +155,7 @@ SSO_SECRET=<openssl rand -hex 32 生成的随机串>
 ADMIN_INITIAL_PASSWORD=<自定义强密码>
 POSTGRES_PASSWORD=<自定义强数据库密码>
 DEFAULT_TENANT_NAME=政企系统集成投标部
-CORS_ORIGINS=http://<服务器IP>:8000
+CORS_ORIGINS=http://<服务器IP>:8000    # 手工模板默认 8000；一键安装默认 80，则写 http://<服务器IP>
 
 DEBUG=0
 SEED_DEMO_DATA=0
@@ -183,9 +183,9 @@ docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --force-re
 
 ```bash
 docker ps                                  # ① 4 个容器均 Up / healthy
-curl -s http://127.0.0.1:8000/api/health   # ② 返回 {"status":"ok",...,"database":"ok"}
+curl -s http://127.0.0.1/api/health   # ② 返回 {"status":"ok",...,"database":"ok"}（手工模板 8000 时加 :8000）
 ./ctl.sh logs app                          # ③ 无启动报错
-# ④ 浏览器访问 http://<服务器IP>:8000：登录 -> 体检 -> 评分预估 -> 编制 -> 多标书比对 -> 批量导出
+# ④ 浏览器访问 http://<服务器IP>（一键默认 80；手工模板 8000 时加 :8000）：登录 -> 体检 -> 评分预估 -> 编制 -> 多标书比对 -> 批量导出
 ```
 
 ---
@@ -237,7 +237,7 @@ cd /opt/bidguard-agent-deploy-1.0.0 && docker compose -f docker-compose.yml -f d
 | `docker-compose.prod.yml` 启动报错 | `.env` 漏填必填生产密码/密钥/CORS | 按提示补齐 `AUTH_SECRET`、`POSTGRES_PASSWORD`、`ADMIN_INITIAL_PASSWORD`、`CORS_ORIGINS` |
 | 第四页签「企业指标库」空白 | 指标库目录被删建或未挂入容器 | 确认 `./data/rules/indicator_library` 下有 3 个 JSON 且非 `:ro` 挂载 |
 | 容器时钟快慢几分钟导致证照/审计异常 | 最小化 Debian 未启用 NTP | 按第一章第 4 步装 `systemd-timesyncd` 并核对 `timedatectl status` |
-| 8000 / 15432 端口冲突 | 宿主机已有服务占用 | `.env` 修改 `APP_PORT` / `POSTGRES_PORT` 后 `--force-recreate` |
+| 80 / 8000 / 15432 端口冲突 | 宿主机已有服务占用 | `.env` 修改 `APP_PORT` / `POSTGRES_PORT` 后 `--force-recreate` |
 | 200+ 红线大标书 F1/F4 耗时偏长 | 默认并发偏保守 | 视内网网关承受力调大 `.env` 中 `BIDGUARD_F1_CONCURRENCY` 与 `BIDGUARD_F4_CONCURRENCY` |
 
 ---

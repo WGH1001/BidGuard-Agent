@@ -205,7 +205,7 @@ docker compose ps
 
 ### 方式 C · Linux 服务器部署（生产推荐）
 
-> 前置：Ubuntu 22.04 / Debian 12 等主流发行版，具备 sudo 权限；防火墙/云安全组放行 `APP_PORT`（默认 8000 或 80）。
+> 前置：Ubuntu 22.04 / Debian 12 等主流发行版，具备 sudo 权限；防火墙/云安全组放行 `APP_PORT`（本机/手工模板默认 8000；一键部署包 `install.sh` 默认 80，按实际放行）。
 
 ```bash
 # 1. 安装 Docker Engine 与 Compose 插件（国内服务器建议同时配置镜像加速）
@@ -220,7 +220,7 @@ nano .env   # 必改：POSTGRES_PASSWORD、AUTH_SECRET、ADMIN_INITIAL_PASSWORD�
 # 3. 构建并启动四容器（构建前确认无全局代理/TUN 劫持，避免镜像源拉取受阻；生产务必叠加 docker-compose.prod.yml）
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 
-# 4. 健康检查：四容器全 healthy 即就绪，浏览器访问 http://<服务器IP>:8000
+# 4. 健康检查：四容器全 healthy 即就绪，浏览器访问 http://<服务器IP>:8000（一键部署包默认 80，则访问 http://<服务器IP>）
 docker compose ps
 curl -s http://127.0.0.1:8000/api/health
 
@@ -241,7 +241,7 @@ docker compose up -d --build        # 代码更新后重建（requirements 未�
 | `AUTH_SECRET` | 令牌签名密钥（HMAC-SHA256） | 生产/公网必改（≥32 位随机串，配合 `DEBUG=0` 启动守卫强制校验） |
 | `ADMIN_INITIAL_PASSWORD` | 首次建库时 admin 初始密码（仅空库生效） | 生产必改；之后在页面内改密 |
 | `ZHIPU_API_KEY` / `MODEL_ENV` | 大模型网关档位与 Key | 不填则全系统以 0-Token 确定性模式运行；也可登录后网页内按用户绑定 |
-| `APP_PORT` | Nginx 对外映射端口（默认 8000） | 端口冲突时改道（如 80）；改完 `docker compose up -d` |
+| `APP_PORT` | Nginx 对外映射端口（本机/手工模板默认 8000；一键部署包默认 80） | 端口冲突时改道；改完 `docker compose up -d` |
 | `SEED_DEMO_DATA` | 空库首次启动灌入演示数据 | 生产置 `0` |
 | `ENABLE_API_DOCS` | `/docs`、`/redoc`、`/openapi.json` 自动文档公开开关 | 生产置 `0`（防接口枚举侦察）；关闭不影响任何业务功能 |
 | `DEBUG` | 调试模式 | 公网部署必须 `0`（否则拒绝以默认密钥启动） |

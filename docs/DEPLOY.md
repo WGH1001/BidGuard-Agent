@@ -15,7 +15,7 @@
 
 | 容器名称 | 镜像 / 构建源 | 职责说明 | 端口与持久化卷 |
 |---|---|---|---|
-| `bidguard-nginx` | `nginx:alpine` | 对外唯一 Web 入口：静态直发 `frontend/dist`（含 SPA 路由回退、`gzip` 压缩、`/assets/` 30 天长缓存、安全响应头）+ `/api/` 反代至 `app:8000`（配置 SSE 零缓冲与 `100m` 上传上限） | 宿主机 `${APP_PORT:-8000}:80` |
+| `bidguard-nginx` | `nginx:alpine` | 对外唯一 Web 入口：静态直发 `frontend/dist`（含 SPA 路由回退、`gzip` 压缩、`/assets/` 30 天长缓存、安全响应头）+ `/api/` 反代至 `app:8000`（配置 SSE 零缓冲与 `100m` 上传上限） | 宿主机 `${APP_PORT:-8000}:80`（本机/手工模板默认 8000；一键 `install.sh` 默认写入 80） |
 | `bidguard-app` | 本地 `Dockerfile` (`python:3.12-slim`) | 核心引擎 F1~F8 + FastAPI **13 组路由** + RapidOCR 离线识别 + 单进程后台 `ThreadPoolExecutor` 线程池 | 内部 `8000`；挂载 `app-data:/app/data`、`app-output:/app/output`、`./config:/app/config:ro`、`./data/corpus/regulations:/app/data/corpus/regulations:ro`、`./data/rules/indicator_library:/app/data/rules/indicator_library` |
 | `bidguard-postgres` | `postgres:16-alpine` | 生产关系型主库（存储 **14 张核心业务表**：含租户、用户、任务、风险项、规则、证照、会话、审计、模型配置、法规主表/条文表、多标书比对、编制草稿与写作 Skills） | 绑定回环 `127.0.0.1:${POSTGRES_PORT:-15432}:5432`（与老项目 `5432` 隔离，支持双项目同机双开）；挂载 `pgdata:/var/lib/postgresql/data` |
 | `bidguard-redis` | `redis:7-alpine` | **扩展预留容器**（开启 AOF 持久化 `--appendonly yes`；当前为单机线程池架构，代码暂未消费 Redis，供未来多节点队列/缓存扩展启用） | 内部 `6379`；挂载 `redis-data:/data` |
@@ -116,7 +116,7 @@ vim .env
 | `MODEL_ENV` | `prod` | 对应 `config/models.yaml` 内网网关地址（按公司实际地址调整 `config/models.yaml`）；如用各人前端自填 Key，可留默认并在网页端配 |
 | `PRIVATE_API_KEY` | 内网模型密钥 | 与 `MODEL_ENV=prod` 配套使用（也可在网页「私有模型服务配置」按用户单独加密绑定） |
 | `STRICT_INNER_MODEL_ONLY` | `0`（硬隔离需求时置 `1`） | 内网防外泄硬锁：`0` 不改变默认行为；确有“标书数据绝不出内网”要求时置 `1`，网关层拦截公网端点并拒绝 `/model-config` 保存公网地址 |
-| `CORS_ORIGINS` | `http://服务器IP:8000` | 若绑定域名则改为 `https://bidguard.company.com`，多个逗号分隔 |
+| `CORS_ORIGINS` | `http://服务器IP:8000`（本机/手工模板默认；一键安装 80 时写 `http://服务器IP`） | 若绑定域名则改为 `https://bidguard.company.com`，多个逗号分隔 |
 | `BIDGUARD_F1_CONCURRENCY` | `8` | F1 招标红线逐条提取线程池并发度（默认 `8`，最高建议 `16`） |
 | `BIDGUARD_F4_CONCURRENCY` | `4`（内网限流可调 `2`） | F4 阶段 B 线程池并发度（默认 `4`；置 `1` 退回纯串行） |
 | `BIDGUARD_OCR_THREADS` | `4` | RapidOCR 单实例 ONNX 线程上限（默认 `4`，防多核宿主机 CPU 打满） |
@@ -257,11 +257,11 @@ sudo systemctl status bidguard
 
 ```bash
 # 验证 Nginx 入口与后端服务探针（含数据库 SELECT 1 探活；DB 异常时返回 HTTP 503）
-curl http://127.0.0.1:8000/api/health
+curl http://127.0.0.1:8000/api/health   # 本机/手工模板默认；一键 install.sh 默认 80 时用 http://127.0.0.1/api/health
 # 预期返回：{"status":"ok","service":"bidguard-agent","version":"1.0.0","show_demo_login":false,"database":"ok"}
 ```
 
-打开浏览器访问 `http://服务器IP:8000`（首次用 `admin` / 设定的初始密码登录），进入 `/checks` 后按 `F5` 刷新页面验证 SPA 路由不出现 404。
+打开浏览器访问 `http://服务器IP:8000`（本机/手工模板默认；一键 `install.sh` 默认 80 时访问 `http://服务器IP`。首次用 `admin` / 设定的初始密码登录），进入 `/checks` 后按 `F5` 刷新页面验证 SPA 路由不出现 404。
 
 ### 6.2 代码升级不丢数据流程（以拉取 E19 等新版本为例）
 
@@ -315,8 +315,8 @@ docker compose ps
    - 当 `.env` 配置了 `DEBUG=0` 时，必须把 `AUTH_SECRET` 修改为非开发默认值的强随机串。
 4. **启动报 `环境中未找到配置: private`**：
    - `config/models.yaml` 内网网关档位名称为 `prod`，请将 `.env` 中的 `MODEL_ENV` 改为 `prod`。
-5. **端口 `8000` 或 `15432` 被占用（`bind: address already in use`）与多项目同机双开**：
-   - 本项目默认使用 `APP_PORT=8000` 与 `POSTGRES_PORT=15432`，已与 `Contract-Review-Agent`（`8080` + `5432`）彻底错开，两个项目的 Docker 容器可随时同时启动并行运行；若仍冲突，可在 `.env` 中自定义 `APP_PORT` 与 `POSTGRES_PORT`。
+5. **端口 `8000` / `80` 或 `15432` 被占用（`bind: address already in use`）与多项目同机双开**：
+   - 本机/手工 Docker 模板默认 `APP_PORT=8000`；一键部署包 `install.sh` 默认写入 `APP_PORT=80`（可用 `--port` 覆盖）。如端口冲突，可在 `.env` 中改 `APP_PORT` / `POSTGRES_PORT`。与合同审查智能体同机双开时，请确保两者对外 Web 端口不同，PostgreSQL 端口 `15432` / `5432` 已错开。
 6. **体检进度条长期不动，直到最后突然跳 100%**：
    - 反向代理开启了缓冲。核查 Nginx `/api/` 与 `/api/checks/[0-9]+/stream` 均已配 `proxy_buffering off;`、`proxy_cache off;`、`proxy_read_timeout 3600s;`，并重启 nginx。
 7. **修改 `.env` 中的 `POSTGRES_PASSWORD` 后 `app` 报 `password authentication failed`**：

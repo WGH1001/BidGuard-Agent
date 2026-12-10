@@ -4,14 +4,14 @@
 # 流程：导入 4 个离线镜像 -> 生成 .env（随机 AUTH_SECRET / SSO_SECRET）
 #       -> docker compose up -d --no-build -> 探针校验 /api/health
 # 用法：
-#   ./install.sh                  # 默认演示/内网测试态，Web 端口 8000
+#   ./install.sh                  # 默认内网模型档位 prod，Web 端口 80（种子数据仍为演示态）
 #   ./install.sh --port 8081      # 自定义宿主机对外端口
 #   ./install.sh --prod           # 生产模式（叠加 docker-compose.prod.yml，要求已配置强密钥）
 # ==============================================================================
 set -euo pipefail
 cd "$(dirname "$0")"
 
-PORT="8000"
+PORT="80"
 PROD_MODE=0
 APP_VERSION="1.0.0"
 
@@ -23,6 +23,12 @@ while [ $# -gt 0 ]; do
     *) echo "[X] 未知参数: $1（支持 --port <端口> / --prod）"; exit 1 ;;
   esac
 done
+
+if [ "$PORT" = "80" ]; then
+  CORS_ORIGINS="http://localhost,http://127.0.0.1"
+else
+  CORS_ORIGINS="http://localhost:$PORT,http://127.0.0.1:$PORT"
+fi
 
 command -v docker >/dev/null 2>&1 || { echo "[X] 未检测到 docker，请先安装 Docker Engine >= 20.10"; exit 1; }
 docker compose version >/dev/null 2>&1 || { echo "[X] 未检测到 docker compose 插件"; exit 1; }
@@ -60,6 +66,7 @@ else
     sed -i "s|^AUTH_SECRET=.*|AUTH_SECRET=$AUTH_SECRET|" .env
     sed -i "s|^SSO_SECRET=.*|SSO_SECRET=$SSO_SECRET|" .env
     sed -i "s|^APP_PORT=.*|APP_PORT=$PORT|" .env
+    sed -i "s|^CORS_ORIGINS=.*|CORS_ORIGINS=$CORS_ORIGINS|" .env
   else
     cat > .env <<EOF
 POSTGRES_USER=bidguard
@@ -72,11 +79,11 @@ AUTH_SECRET=$AUTH_SECRET
 SSO_SECRET=$SSO_SECRET
 ADMIN_INITIAL_PASSWORD=BidGuard2026!
 DEFAULT_TENANT_NAME=默认机构
-MODEL_ENV=demo
+MODEL_ENV=prod
 ZHIPU_API_KEY=
 PRIVATE_API_KEY=
 STRICT_INNER_MODEL_ONLY=0
-CORS_ORIGINS=http://localhost:$PORT,http://127.0.0.1:$PORT
+CORS_ORIGINS=$CORS_ORIGINS
 LOG_LEVEL=INFO
 DEBUG=1
 SEED_DEMO_DATA=1

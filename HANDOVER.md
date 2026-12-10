@@ -72,7 +72,7 @@ BidGuard-Agent/
 - **Git 最新入库 Commit**：`96ab468`（E52 技术指标图文强绑定与偏离表动态页码）← `aec3f40`（E51 查重分组/可视化直跳与围标规则扩充）← `d207ea2`（体检详情新增针对当前标书专家追问入口）← `03423ab`（登录页演示账号预设支持键盘操作与读屏标签）← `2dc5284`（E50 全站高频文本一键复制与移动端抽屉自适应布局）← `8b26e2f`（E46 企业 `.docx` 母版套打）
 - **测试基线**：全量回归基线 **384 项（58 个 `test_*.py` 文件实跑 383 passed, 1 skipped，耗时 723.10s）** + `npm --prefix frontend run build`（`vue-tsc && vite build` 1903 模块 `12.39s` 零错误，`components.d.ts` 仅同步补入 `BidReformatPanel`）；1 项 `skipped` 为依赖外部路径的 E41 环境门禁探针
 - **模型网关基线**：`config/models.yaml` 当前工作区设为 `default_env: prod`（内网私有网关 `http://10.0.2.81:3000/v1`，`GLM-5.3-Flash`，`timeout: 60`）；并行提供 `demo` 环境（智谱开放平台 `glm-5.3-flash`、`embedding: embedding-3` 激活 L2 混合检索、`timeout: 60`），`LLMClient` 统一控重试与 TUN/私有 IP 报错排查提示
-- **运行环境**：本机开发用项目自带 `.venv`（依赖已全量钉死）；生产走 Docker 四容器（`docker compose up -d --build`，默认宿主机 `APP_PORT=8000` + `POSTGRES_PORT=15432`，与老项目 `8080` + `5432` 并行共存不冲突）
+- **运行环境**：本机开发用项目自带 `.venv`（依赖已全量钉死）；生产走 Docker 四容器（本机/手工 `docker compose` 模板默认 `APP_PORT=8000`；一键部署包 `install.sh` 默认写入 `APP_PORT=80`；`POSTGRES_PORT=15432`。如 80 被占用或与合同审查同机双开，改用 8000）
 - **快速验收命令**：
 
 ```powershell
