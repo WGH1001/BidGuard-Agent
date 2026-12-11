@@ -31,8 +31,8 @@ envs:
     api_key_env: PRIVATE_API_KEY
     timeout: 60
     models:
-      flagship: DeepSeek-V4.1-Flash-1017
-      flash: DeepSeek-V4.1-Flash-1017
+      flagship: GLM-5.2-Inner
+      flash: GLM-5.2-Inner
       # embedding: <可选：待公司内网网关上架向量模型后填入模型名，即可自动激活 L2 混合检索精排>
       supports_vision: false         # E24：是否开启原生 VLM 传图（切换至 glm-4v / qwen-vl 等多模态模型时可置 true）
     chat_options:
@@ -43,3 +43,4 @@ envs:
       currency: CNY                    # 仅口径标注，引擎按模型名取价忽略此键
       GLM-5.3-Flash:  {prompt: 0.0008, completion: 0.0028}
       DeepSeek-V4.1-Flash-1017: {prompt: 0.002, completion: 0.008}
+      GLM-5.2-Inner: {prompt: 0.000028, completion: 0.0001}
