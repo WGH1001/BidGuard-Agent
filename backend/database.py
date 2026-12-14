@@ -345,7 +345,9 @@ def ensure_bootstrap_admin(session: Session) -> dict[str, int]:
 
 
 def seed_demo_data(session: Session) -> dict[str, int]:
-    """E35 演示数据层：写入多演示部门、admin/liming 账号、演示核查规则与演示证照台账。"""
+    """E35 演示数据层：仅对空库写入多演示部门、admin/liming 账号、演示核查规则与演示证照台账。
+    若库中已有租户或用户（例如管理员已将演示部门改名），则跳过补种，避免重建旧演示部门或撞 username 唯一约束。
+    """
     from backend.auth import hash_password
 
     counts = {
@@ -354,6 +356,9 @@ def seed_demo_data(session: Session) -> dict[str, int]:
         'rule_configs': 0,
         'certificates': 0,
     }
+
+    if session.query(Tenant).count() > 0 or session.query(User).count() > 0:
+        return counts
 
     tenant_map: dict[str, Tenant] = {}
     for t_name in SEED_TENANTS:
@@ -373,10 +378,7 @@ def seed_demo_data(session: Session) -> dict[str, int]:
         {'username': 'liming', 'display_name': '李明（投标商务经理）', 'role': 'member', 'tenant': primary_tenant},
     ]
     for u_spec in seed_users_spec:
-        u_obj = session.query(User).filter_by(
-            tenant_id=u_spec['tenant'].id,
-            username=u_spec['username'],
-        ).first()
+        u_obj = session.query(User).filter_by(username=u_spec['username']).first()
         if u_obj is None:
             u_obj = User(
                 tenant_id=u_spec['tenant'].id,

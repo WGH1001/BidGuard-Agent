@@ -538,3 +538,46 @@ def test_e35_long_term_cert_crud_sentinel_shield_and_legacy_migration(tmp_path: 
                 s_chk.close()
         finally:
             eng_check.dispose()
+
+
+def test_e35_demo_mode_restart_idempotent_after_renaming_tenants(tmp_path: Path, monkeypatch):
+    """SEED_DEMO_DATA=1 + SHOW_DEMO_LOGIN=1：管理员把三个演示部门改名并新增账号后重启，
+    不得重复创建旧演示部门、不得撞 users.username 唯一约束，且 show_demo_login 仍为 True。
+    """
+    db_file = tmp_path / 'e35_demo_renamed.db'
+    db_url = f"sqlite:///{db_file.as_posix()}"
+    monkeypatch.setenv('SEED_DEMO_DATA', '1')
+    monkeypatch.setenv('SHOW_DEMO_LOGIN', '1')
+
+    app1 = create_app(database_url=db_url, auto_init_db=True)
+    with TestClient(app1) as tc:
+        hdrs = {'Authorization': f"Bearer {_login(tc, 'admin')}"}
+        tenants = tc.get('/api/auth/tenants', headers=hdrs).json()
+        new_names = ['销售部', '法务部', '商务部']
+        for t, new_name in zip(tenants, new_names):
+            r = tc.patch(f"/api/auth/tenants/{t['id']}", headers=hdrs, json={'name': new_name})
+            assert r.status_code == 200, r.text
+        r_u = tc.post(
+            '/api/auth/users',
+            headers=hdrs,
+            json={
+                'tenant_id': tenants[2]['id'],
+                'username': 'admin123',
+                'password': 'Password123!',
+                'display_name': '商务管理员',
+                'role': 'admin',
+            },
+        )
+        assert r_u.status_code in (200, 201), r_u.text
+
+    # 模拟容器重启（SEED_DEMO_DATA=1 再次执行 init_db）
+    app2 = create_app(database_url=db_url, auto_init_db=True)
+    with TestClient(app2) as tc:
+        health = tc.get('/api/auth/health').json()
+        assert health['show_demo_login'] is True
+        hdrs = {'Authorization': f"Bearer {_login(tc, 'admin')}"}
+        tenants_after = tc.get('/api/auth/tenants', headers=hdrs).json()
+        assert [t['name'] for t in tenants_after] == ['销售部', '法务部', '商务部']
+        users_after = tc.get('/api/auth/users', headers=hdrs).json()
+        assert sorted(u['username'] for u in users_after) == ['admin', 'admin123', 'liming']
+
