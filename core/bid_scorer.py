@@ -443,6 +443,7 @@ def collect_scoring_criteria_items(
     # 1. 优先消费 F1 表格型评分细则
     for st in checklist.get('scoring_tables') or []:
         raw_candidates.append({
+            'no': str(st.get('no') or '').strip(),
             'section': str(st.get('section') or st.get('type') or '评分细则').strip(),
             'factor': str(st.get('factor') or '').strip(),
             'score_raw': st.get('score_max') if st.get('score_max') is not None else st.get('score'),
@@ -522,9 +523,13 @@ def collect_scoring_criteria_items(
     # 清洗、去重、量化 max_score
     criteria: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
+    seen_details_by_factor_score: dict[tuple[str, Decimal], list[str]] = {}
     has_price_item = False
 
     for cand in raw_candidates:
+        no_clean = re.sub(r'[\s:：]+', '', str(cand.get('no') or ''))
+        if no_clean in ('合计', '总分', '总计', '小计', '满分', '总分合计', '合计得分', '评审得分合计') or no_clean.startswith(('合计', '总计', '总分', '小计')):
+            continue
         factor_raw = re.sub(r'\s+', ' ', str(cand.get('factor') or '').strip())
         detail = re.sub(r'\s+', ' ', str(cand.get('detail') or '').strip())
         section_raw = re.sub(r'\s+', ' ', str(cand.get('section') or '评分细则').strip())
@@ -534,6 +539,8 @@ def collect_scoring_criteria_items(
         if not factor:
             continue
         if factor in ('合计', '总分', '总计', '小计', '满分', '评分因素', '评审因素', '评分项'):
+            continue
+        if re.fullmatch(r'\d+(?:\.\d+)?分?', factor):
             continue
 
         max_sc = _to_dec(cand.get('score_raw'), _DEC_ZERO)
@@ -551,10 +558,22 @@ def collect_scoring_criteria_items(
         ):
             continue
 
-        dedup_key = f"{normalize_zh(factor)[:24]}_{max_sc}"
+        factor_norm = normalize_zh(factor)[:24]
+        detail_norm = normalize_zh(detail)[:40]
+        cand_source = cand.get('source', 'scoring_table')
+        dedup_key = f"{factor_norm}_{max_sc}_{detail_norm}"
         if dedup_key in seen_keys:
             continue
+        # 跨来源（如段落/PDF 兜底与表格重叠）时，若同因子同分值且细则互为子串则跳过防重计；
+        # 同表格内合并父单元格的不同子项（如团队实力 5.1/5.3 同 6 分、技术方案 6.1~6.9 同 5 分）因细则不同须全部保留。
+        existing_details = seen_details_by_factor_score.get((factor_norm, max_sc), [])
+        if cand_source != 'scoring_table' and any(
+            (not detail_norm) or (detail_norm in d) or (d in detail_norm)
+            for d in existing_details
+        ):
+            continue
         seen_keys.add(dedup_key)
+        seen_details_by_factor_score.setdefault((factor_norm, max_sc), []).append(detail_norm)
 
         if cat == 'price':
             has_price_item = True

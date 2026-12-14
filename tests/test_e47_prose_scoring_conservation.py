@@ -267,3 +267,40 @@ def test_e47_real_corpus_prose_samples_conservation():
         col_lx = collect_scoring_criteria_items(str(lx))
         factors = [c['factor'] for c in col_lx['criteria']]
         assert any('项目成员能力（项目负责人、技术负责人除外）' in f for f in factors)
+
+
+def test_e47_merged_parent_subitems_and_total_row_filtered():
+    """修复 0484 评分满分变成 144/154：
+    1. 表格 no='合计' 且 factor 为空、detail='100' 的总计行必须剔除；
+    2. 合并单元格共享同一 factor 且同分值的不同子项（如 5.1/5.3 同 6 分、6.1~6.9 同 5 分）不得被误去重；
+    3. 跨来源（scoring_prose）与表格同因子同分值且细则重叠时仍须去重。
+    """
+    fake_f1 = {
+        'scoring_tables': [
+            {'no': '1', 'factor': '价格（10分）', 'detail': '最低价优先法', 'score': '10', 'score_max': 10.0},
+            {'no': '5', 'factor': '团队实力（23分）', 'detail': '5.1 项目经理持高项和架构师证书得6分', 'score': '6', 'score_max': 6.0},
+            {'no': '5', 'factor': '团队实力（23分）', 'detail': '5.2 实施人员高级职称等3项得9分', 'score': '9', 'score_max': 9.0},
+            {'no': '5', 'factor': '团队实力（23分）', 'detail': '5.3 售后人员软件评测师和系统集成得6分', 'score': '6', 'score_max': 6.0},
+            {'no': '5', 'factor': '团队实力（23分）', 'detail': '5.4 团队人数6人基础上每增3人得1分，最多2分', 'score': '2', 'score_max': 2.0},
+            {'no': '6', 'factor': '技术方案（45分）', 'detail': '6.1 提供统一用户对接方案', 'score': '5', 'score_max': 5.0},
+            {'no': '6', 'factor': '技术方案（45分）', 'detail': '6.2 提供业务需求分析方案', 'score': '5', 'score_max': 5.0},
+            {'no': '合计', 'factor': '', 'detail': '100', 'score': '', 'score_max': None},
+        ],
+        'scoring_prose': [
+            {'factor': '价格（10分）', 'detail': '最低价优先法', 'score': '10', 'score_max': 10.0},
+        ],
+    }
+    col_syn = collect_scoring_criteria_items('nonexistent_stub.docx', f1_res=fake_f1)
+    assert col_syn['items_sum'] == Decimal('43.00')
+    assert all(c['factor'] != '100' for c in col_syn['criteria'])
+    assert len(col_syn['criteria']) == 7
+
+    p_0484 = Path('data/corpus/m0_samples/JSZC-320000-SCZX-G2026-0484_江苏省科技型企业一件事软件开发.docx')
+    if p_0484.is_file():
+        col_0484 = collect_scoring_criteria_items(str(p_0484))
+        assert col_0484['declared_total_max'] == Decimal('100.00')
+        assert col_0484['items_sum'] == Decimal('100.00')
+        assert len(col_0484['criteria']) == 17
+        assert col_0484['score_scale_warning'] is None
+        assert all(c['factor'] != '100' for c in col_0484['criteria'])
+
