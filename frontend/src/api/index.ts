@@ -52,6 +52,8 @@ import type {
   IndicatorLineDetailOut,
   IndicatorLineListOut,
   IndicatorMediaAssetOut,
+  LlmUsageQueryParams,
+  LlmUsageSummaryOut,
   LoginRequest,
   LoginResponse,
   ModelConfigOut,
@@ -557,6 +559,21 @@ export const reportsApi = {
     const clean = action?.trim()
     const qs = clean ? `?action=${encodeURIComponent(clean)}` : ''
     return downloadFromApi(`/reports/audit-logs/export${qs}`, 'audit_logs.csv')
+  },
+  getUsageSummary(params?: LlmUsageQueryParams): Promise<LlmUsageSummaryOut> {
+    const cleanParams: Record<string, string | number> = {}
+    if (params?.days !== undefined) cleanParams.days = params.days
+    if (params?.scope) cleanParams.scope = params.scope
+    if (params?.module && params.module.trim()) cleanParams.module = params.module.trim()
+    return get<LlmUsageSummaryOut>('/reports/usage-summary', { params: cleanParams })
+  },
+  exportUsageCsv(params?: LlmUsageQueryParams): Promise<string> {
+    const sp = new URLSearchParams()
+    if (params?.days !== undefined) sp.set('days', String(params.days))
+    if (params?.scope) sp.set('scope', params.scope)
+    if (params?.module && params.module.trim()) sp.set('module', params.module.trim())
+    const qs = sp.toString() ? `?${sp.toString()}` : ''
+    return downloadFromApi(`/reports/usage-logs/export${qs}`, 'llm_usage_logs.csv')
   },
 }
 

@@ -44,6 +44,7 @@ from backend.worker import (
     _cleanup_task_deviation_artifacts,
     _utc_now,
     get_worker,
+    call_resolve_effective_llm_client,
     resolve_effective_llm_client,
     resolve_project_path,
 )
@@ -963,7 +964,14 @@ def trigger_score_estimate(
                     ],
                 }
 
-            llm_client, _ = resolve_effective_llm_client(sess, user_id)
+            llm_client, _ = call_resolve_effective_llm_client(
+                resolve_effective_llm_client,
+                sess,
+                user_id,
+                tenant_id=tenant_id,
+                module='check',
+                target_id=f"task:{target_task_id}",
+            )
 
             def _on_prog(pct: int, detail: str) -> None:
                 nonlocal last_pct

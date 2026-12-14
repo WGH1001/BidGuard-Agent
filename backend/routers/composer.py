@@ -63,6 +63,7 @@ from backend.utils.uploads import read_upload_bytes_limited, stream_upload_to_pa
 from backend.worker import (
     PipelineCancelled,
     get_worker,
+    call_resolve_effective_llm_client,
     resolve_effective_llm_client,
     resolve_project_path,
 )
@@ -1438,7 +1439,14 @@ def generate_composed_draft(
 
             llm_client = None
             if use_ai:
-                llm_client, _ = resolve_effective_llm_client(sess, user_id)
+                llm_client, _ = call_resolve_effective_llm_client(
+                    resolve_effective_llm_client,
+                    sess,
+                    user_id,
+                    tenant_id=tenant_id,
+                    module='composer',
+                    target_id=f"draft:{draft_id}",
+                )
 
             def _on_prog(pct: int, detail: str) -> None:
                 nonlocal last_pct, last_stage
@@ -2010,7 +2018,14 @@ def extract_composer_format_spec(
 
     llm_client = None
     if use_ai:
-        llm_client, _ = resolve_effective_llm_client(db, user_id)
+        llm_client, _ = call_resolve_effective_llm_client(
+            resolve_effective_llm_client,
+            db,
+            user_id,
+            tenant_id=tenant_id,
+            module='format',
+            target_id=(f"task:{task_id}" if task_id is not None else None),
+        )
 
     temp_extract_dir: Optional[Path] = None
     try:

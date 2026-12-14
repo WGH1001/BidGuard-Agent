@@ -17,6 +17,7 @@ from backend.worker import (
     build_and_cache_deviation_artifacts,
     deviation_stats_sidecar_path,
     get_worker,
+    call_resolve_effective_llm_client,
     resolve_effective_llm_client,
     resolve_project_path,
 )
@@ -137,7 +138,14 @@ def _deviation_entry(
         except Exception:
             pass  # 快照损坏则走重新生成兜底
 
-    client, _ = resolve_effective_llm_client(db, current_user.get('id'))
+    client, _ = call_resolve_effective_llm_client(
+        resolve_effective_llm_client,
+        db,
+        current_user.get('id'),
+        tenant_id=tenant_id,
+        module='deviation',
+        target_id=f"task:{task.id}",
+    )
     return _generate_deviation_and_cache(
         task, tender_abs, bid_abs, client, db, tenant_id,
         user_id=current_user.get('id'),

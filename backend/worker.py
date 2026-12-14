@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import inspect
 import json
 import logging
 import os
@@ -27,14 +29,17 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session, sessionmaker
 
 from backend.database import PROJECT_ROOT, get_session_factory
 from backend.models import (
     BidCheckTask,
     BidFinding,
     BidRuleConfig,
+    LlmUsageLog,
     Tenant,
+    User,
     UserModelConfig,
     ensure_bid_check_tasks_columns,
     ensure_user_model_configs_columns,
@@ -313,8 +318,220 @@ def resolve_f4_category_and_suggestion(f4_item: dict[str, Any]) -> tuple[str, st
     return cat_label, suggestion
 
 
-def resolve_effective_llm_client(session: Session, user_id: Optional[int] = None) -> tuple[Any, str]:
-    """按'用户自定义配置 -> 全局 env 配置 -> None（0 Token 确定性降级）'三级获取 LLM 客户端。"""
+_USAGE_DB_WRITE_LOCK = threading.Lock()
+_USAGE_SQLITE_RETRY_DELAYS = (0.02, 0.05)
+_VALID_USAGE_MODULES = frozenset({
+    'check', 'extract', 'radar', 'qa', 'similarity', 'composer', 'format', 'deviation', 'other',
+})
+_logger = logging.getLogger(__name__)
+
+
+def _safe_decimal_or_none(raw_val: Any) -> Optional[Decimal]:
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    try:
+        dec = Decimal(str(raw_val).strip())
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return dec if dec.is_finite() else None
+
+
+def _build_usage_hook(
+    db_bind: Any,
+    *,
+    tenant_id: int,
+    user_id: Optional[int],
+    module: str,
+    target_id: Optional[str],
+) -> Callable[[dict[str, Any]], None]:
+    """E54：构造独立短 Session 的线程安全用量落库钩子（绝不捕获外层 session 对象）。"""
+    usage_session_factory = sessionmaker(
+        bind=db_bind,
+        autocommit=False,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    dialect_name = str(getattr(getattr(db_bind, 'dialect', None), 'name', '') or '').lower()
+    is_sqlite = dialect_name == 'sqlite'
+    clean_module = str(module or 'other').strip().lower()
+    if clean_module not in _VALID_USAGE_MODULES:
+        clean_module = 'other'
+    clean_target = str(target_id).strip()[:64] if target_id is not None and str(target_id).strip() else None
+    eff_tenant_id = int(tenant_id)
+    eff_user_id = int(user_id) if user_id is not None else None
+
+    def _write_once(payload: dict[str, Any]) -> None:
+        raw_cost = _safe_decimal_or_none(payload.get('estimated_cost'))
+        pricing_matched = bool(payload.get('pricing_matched')) and raw_cost is not None
+        cost_val = (
+            raw_cost.quantize(Decimal('0.000001'), rounding=ROUND_HALF_UP)
+            if pricing_matched and raw_cost is not None
+            else None
+        )
+        pt = max(0, int(payload.get('prompt_tokens') or 0))
+        ct = max(0, int(payload.get('completion_tokens') or 0))
+        tot = max(0, int(payload.get('total_tokens') if payload.get('total_tokens') is not None else (pt + ct)))
+        call_type = str(payload.get('call_type') or 'chat').strip()[:16] or 'chat'
+        model_name = str(payload.get('model_name') or 'unknown').strip()[:128] or 'unknown'
+        currency = str(payload.get('currency') or 'CNY').strip().upper()[:12] or 'CNY'
+        usage_est = bool(payload.get('usage_estimated', False))
+
+        sess = usage_session_factory()
+        try:
+            sess.add(
+                LlmUsageLog(
+                    tenant_id=eff_tenant_id,
+                    user_id=eff_user_id,
+                    module=clean_module,
+                    target_id=clean_target,
+                    call_type=call_type,
+                    model_name=model_name,
+                    prompt_tokens=pt,
+                    completion_tokens=ct,
+                    total_tokens=tot,
+                    estimated_cost=cost_val,
+                    currency=currency,
+                    pricing_matched=pricing_matched,
+                    usage_estimated=usage_est,
+                )
+            )
+            sess.commit()
+        except Exception:
+            sess.rollback()
+            raise
+        finally:
+            sess.close()
+
+    def _hook(event: dict[str, Any]) -> None:
+        if not isinstance(event, dict):
+            return
+        try:
+            if not is_sqlite:
+                _write_once(event)
+                return
+            attempts = len(_USAGE_SQLITE_RETRY_DELAYS) + 1
+            for idx in range(attempts):
+                try:
+                    with _USAGE_DB_WRITE_LOCK:
+                        _write_once(event)
+                    return
+                except OperationalError as op_exc:
+                    msg_cf = str(op_exc or '').lower()
+                    is_lock_err = ('locked' in msg_cf) or ('busy' in msg_cf)
+                    if is_lock_err and idx < len(_USAGE_SQLITE_RETRY_DELAYS):
+                        time.sleep(_USAGE_SQLITE_RETRY_DELAYS[idx])
+                        continue
+                    raise
+        except Exception as exc:
+            _logger.debug('E54 usage_hook 落库跳过（module=%s, target=%s）: %s', clean_module, clean_target, exc)
+
+    return _hook
+
+
+def _build_task_llm_usage_payload(client: Any, llm_status: str) -> dict[str, Any]:
+    """E54：将 client.total_usage() 安全归一化写入 task.llm_usage_json（兼容旧版简陋 Mock 桩）。"""
+    raw: dict[str, Any] = {}
+    if client is not None and hasattr(client, 'total_usage'):
+        try:
+            got = client.total_usage()
+            if isinstance(got, dict):
+                raw = got
+        except Exception:
+            raw = {}
+
+    pt = max(0, int(raw.get('prompt_tokens') or 0))
+    ct = max(0, int(raw.get('completion_tokens') or 0))
+    tot = max(0, int(raw.get('total_tokens') if raw.get('total_tokens') is not None else (pt + ct)))
+    calls = max(0, int(raw.get('calls') or 0))
+    priced_calls = max(0, int(raw.get('priced_calls') or 0))
+    unpriced_calls = max(0, int(raw.get('unpriced_calls') or 0))
+    currency = str(raw.get('currency') or 'CNY').strip().upper()[:12] or 'CNY'
+    cost_dec = _safe_decimal_or_none(raw.get('cost_decimal'))
+    if cost_dec is None and raw.get('cost') is not None and priced_calls > 0:
+        cost_dec = _safe_decimal_or_none(raw.get('cost'))
+
+    if priced_calls > 0 and cost_dec is not None:
+        pricing_matched = True
+        est_cost_str: Optional[str] = format(cost_dec.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP), 'f')
+        est_cost_exact: Optional[str] = format(cost_dec.quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP), 'f')
+        cost_dec_str: Optional[str] = format(cost_dec.quantize(Decimal('0.000001'), rounding=ROUND_HALF_UP), 'f')
+    else:
+        pricing_matched = False
+        est_cost_str = None
+        est_cost_exact = None
+        cost_dec_str = None
+
+    by_model_raw = raw.get('by_model')
+    by_model_clean = dict(by_model_raw) if isinstance(by_model_raw, dict) else {}
+
+    return {
+        'llm_status': llm_status,
+        'calls': calls,
+        'prompt_tokens': pt,
+        'completion_tokens': ct,
+        'total_tokens': tot,
+        'estimated_cost': est_cost_str,
+        'estimated_cost_exact': est_cost_exact,
+        'cost_decimal': cost_dec_str,
+        'currency': currency,
+        'pricing_matched': pricing_matched,
+        'priced_calls': priced_calls,
+        'unpriced_calls': unpriced_calls,
+        'by_model': by_model_clean,
+    }
+
+
+def _attach_usage_hook_if_possible(
+    client: Any,
+    session: Session,
+    user_id: Optional[int],
+    *,
+    tenant_id: Optional[int] = None,
+    module: str = 'other',
+    target_id: Optional[str] = None,
+) -> None:
+    if client is None or not hasattr(client, 'set_usage_hook'):
+        return
+    try:
+        db_bind = session.get_bind() if session is not None else None
+    except Exception:
+        db_bind = None
+    if db_bind is None:
+        return
+
+    eff_tenant_id: Optional[int] = int(tenant_id) if tenant_id is not None else None
+    if eff_tenant_id is None and user_id is not None:
+        try:
+            u_row = session.query(User).filter_by(id=int(user_id)).first()
+            if u_row is not None and u_row.tenant_id is not None:
+                eff_tenant_id = int(u_row.tenant_id)
+        except Exception:
+            eff_tenant_id = None
+
+    if eff_tenant_id is None:
+        return
+    hook = _build_usage_hook(
+        db_bind,
+        tenant_id=eff_tenant_id,
+        user_id=user_id,
+        module=module,
+        target_id=target_id,
+    )
+    try:
+        client.set_usage_hook(hook)
+    except Exception:
+        pass
+
+
+def resolve_effective_llm_client(
+    session: Session,
+    user_id: Optional[int] = None,
+    *,
+    tenant_id: Optional[int] = None,
+    module: str = 'other',
+    target_id: Optional[str] = None,
+) -> tuple[Any, str]:
+    """按'用户自定义配置 -> 全局 env 配置 -> None（0 Token 确定性降级）'三级获取 LLM 客户端，并统一挂接 E54 用量钩子。"""
     if os.environ.get('BIDGUARD_FORCE_ZERO_TOKEN', '').strip() == '1':
         return None, 'skipped'
 
@@ -343,6 +560,10 @@ def resolve_effective_llm_client(session: Session, user_id: Optional[int] = None
                         supports_reasoning_effort=bool(cfg.supports_reasoning_effort),
                         supports_vision=bool(getattr(cfg, 'supports_vision', False)),
                     )
+                    _attach_usage_hook_if_possible(
+                        client, session, user_id,
+                        tenant_id=tenant_id, module=module, target_id=target_id,
+                    )
                     return client, 'done'
         except Exception:
             pass
@@ -353,6 +574,10 @@ def resolve_effective_llm_client(session: Session, user_id: Optional[int] = None
         if priv_key:
             try:
                 client = get_llm_client('prod')
+                _attach_usage_hook_if_possible(
+                    client, session, user_id,
+                    tenant_id=tenant_id, module=module, target_id=target_id,
+                )
                 return client, 'done'
             except Exception:
                 pass
@@ -366,11 +591,43 @@ def resolve_effective_llm_client(session: Session, user_id: Optional[int] = None
         try:
             env_name = os.environ.get('MODEL_ENV', '').strip() or None
             client = get_llm_client(env_name)
+            _attach_usage_hook_if_possible(
+                client, session, user_id,
+                tenant_id=tenant_id, module=module, target_id=target_id,
+            )
             return client, 'done'
         except Exception:
             pass
 
     return None, 'skipped'
+
+
+def call_resolve_effective_llm_client(
+    resolver: Any,
+    session: Session,
+    user_id: Optional[int] = None,
+    *,
+    tenant_id: Optional[int] = None,
+    module: str = 'other',
+    target_id: Optional[str] = None,
+) -> tuple[Any, str]:
+    """E54：兼容旧版 2 参 monkeypatch 测试桩（lambda db, uid: ...）安全调用 resolve_effective_llm_client。"""
+    kw: dict[str, Any] = {}
+    try:
+        params = inspect.signature(resolver).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if has_var_kw:
+            kw = {'tenant_id': tenant_id, 'module': module, 'target_id': target_id}
+        else:
+            if 'tenant_id' in params:
+                kw['tenant_id'] = tenant_id
+            if 'module' in params:
+                kw['module'] = module
+            if 'target_id' in params:
+                kw['target_id'] = target_id
+    except (TypeError, ValueError):
+        kw = {}
+    return resolver(session, user_id, **kw)
 
 
 class SSEBroadcaster:
@@ -618,6 +875,7 @@ class BidTaskWorker:
                 task.stage_detail = '正在启动新一轮防废标核验流水线…'
                 task.error_msg = None
                 task.stats_json = None
+                task.llm_usage_json = None
                 task.started_at = None
                 task.finished_at = None
                 task.duration_json = None
@@ -705,6 +963,8 @@ class BidTaskWorker:
             cancel_ev = self.register_task_execution(task_id)
         session: Session = self.session_factory()
         pipeline_t0 = time.perf_counter()
+        client: Any = None
+        llm_status = 'skipped'
         duration_record: dict[str, Optional[int]] = {
             'f1_ms': None,
             'f_parse_ms': None,
@@ -734,7 +994,14 @@ class BidTaskWorker:
             if not tender_abs.is_file() or not bid_abs.is_file():
                 raise FileNotFoundError("招标文件或投标文件不存在，无法执行体检流水线")
 
-            client, llm_status = resolve_effective_llm_client(session, task.user_id)
+            client, llm_status = call_resolve_effective_llm_client(
+                resolve_effective_llm_client,
+                session,
+                task.user_id,
+                tenant_id=task.tenant_id,
+                module='check',
+                target_id=f"task:{task.id}",
+            )
 
             cfg_snap = dict(task.config_json or {})
             rule_cfg = (
@@ -1466,7 +1733,7 @@ class BidTaskWorker:
             if task.started_at is not None and finished_utc < task.started_at:
                 finished_utc = task.started_at
             task.stats_json = stats_payload
-            task.llm_usage_json = {'llm_status': llm_status}
+            task.llm_usage_json = _build_task_llm_usage_payload(client, llm_status)
             task.status = 'delivered'
             task.progress = 100
             task.stage_detail = f"体检完成：检出 {err_cnt} 处一票否决项、{warn_cnt} 处预警项"
@@ -1516,6 +1783,7 @@ class BidTaskWorker:
                     task.error_msg = '用户中断'
                     task.stage_detail = '用户中断'
                     task.stats_json = None
+                    task.llm_usage_json = _build_task_llm_usage_payload(client, llm_status)
                     task.finished_at = finished_utc
                     task.duration_json = json.dumps(duration_record, ensure_ascii=False)
                     task.updated_at = finished_utc
@@ -1563,6 +1831,7 @@ class BidTaskWorker:
                     task.status = 'failed'
                     task.error_msg = err_msg
                     task.stage_detail = f"核验异常中断：{err_msg}"
+                    task.llm_usage_json = _build_task_llm_usage_payload(client, llm_status)
                     task.finished_at = finished_utc
                     task.duration_json = json.dumps(duration_record, ensure_ascii=False)
                     task.updated_at = finished_utc

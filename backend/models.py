@@ -60,6 +60,12 @@ class Tenant(Base):
     similarity_reports = relationship('SimilarityReport', back_populates='tenant', cascade='all, delete-orphan')
     compose_drafts = relationship('BidComposeDraft', back_populates='tenant', cascade='all, delete-orphan')
     composer_skills = relationship('ComposerSkill', back_populates='tenant', cascade='all, delete-orphan')
+    llm_usage_logs = relationship(
+        'LlmUsageLog',
+        back_populates='tenant',
+        cascade='all, delete-orphan',
+        passive_deletes=True,
+    )
 
 
 # ── 2. users（用户与角色鉴权表）──────────────────────────────────────────
@@ -421,6 +427,29 @@ class ComposerSkill(Base):
     updated_at = Column(DateTime, nullable=False, default=_utc_now, onupdate=_utc_now)
 
     tenant = relationship('Tenant', back_populates='composer_skills')
+
+
+# ── 15. llm_usage_logs（E54 全链路 LLM Token 用量与参考成本明细表）──────────
+class LlmUsageLog(Base):
+    __tablename__ = 'llm_usage_logs'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tenant_id = Column(Integer, ForeignKey('tenants.id', ondelete='CASCADE'), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='SET NULL'), nullable=True, index=True)
+    module = Column(String(32), nullable=False, index=True)  # 'check'|'extract'|'radar'|'qa'|'similarity'|'composer'|'format'|'deviation'|'other'
+    target_id = Column(String(64), nullable=True, index=True)
+    call_type = Column(String(16), nullable=False, default='chat')  # 'chat'|'chat_stream'|'embed'
+    model_name = Column(String(128), nullable=False, index=True)
+    prompt_tokens = Column(Integer, nullable=False, default=0)
+    completion_tokens = Column(Integer, nullable=False, default=0)
+    total_tokens = Column(Integer, nullable=False, default=0)
+    estimated_cost = Column(Numeric(12, 6), nullable=True)  # 未命中单价存 NULL，禁填假 0
+    currency = Column(String(12), nullable=False, default='CNY')
+    pricing_matched = Column(Boolean, nullable=False, default=False)
+    usage_estimated = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime, nullable=False, default=_utc_now, index=True)
+
+    tenant = relationship('Tenant', back_populates='llm_usage_logs')
 
 
 # ── E11 老库平滑加列守卫（无 Alembic 环境下自动探测缺列并执行 ALTER TABLE）────

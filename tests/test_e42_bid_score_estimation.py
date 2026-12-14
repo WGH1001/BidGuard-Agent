@@ -252,7 +252,7 @@ def test_e42_api_score_estimate_lifecycle_and_column_migration(tmp_path: Path, m
     b_path = _build_sample_bid_docx(tmp_path / 'api_b.docx')
 
     app = create_app(database_url=db_url)
-    assert len(Base.metadata.tables) == 14
+    assert len(Base.metadata.tables) == 15
 
     with TestClient(app) as tc:
         admin_headers = _login_headers(tc, 'admin', 'BidGuard2026!')

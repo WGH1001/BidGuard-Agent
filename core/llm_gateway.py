@@ -11,6 +11,8 @@
     LLMClient.total_usage() -> dict   # 累计用量
 """
 import base64
+import copy
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import inspect
 import ipaddress
 import os
@@ -18,7 +20,7 @@ from pathlib import Path
 import re
 import threading
 import time
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 from urllib.parse import urlparse
 import yaml
 
@@ -477,6 +479,128 @@ def _is_timeout_error(err: Exception) -> bool:
     return any(k in msg for k in ('timed out', 'read timeout', 'connect timeout', 'timeout'))
 
 
+def _to_non_negative_decimal(raw_val: Any) -> Optional[Decimal]:
+    """将 YAML 或字典中的单价安全转为非负 Decimal（严格走 str 转换，禁 float 尾差）。"""
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    try:
+        dec = Decimal(str(raw_val).strip())
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if not dec.is_finite() or dec < Decimal('0'):
+        return None
+    return dec
+
+
+def _parse_pricing_entry(raw_entry: Any) -> Optional[tuple[Decimal, Decimal]]:
+    if not isinstance(raw_entry, dict):
+        return None
+    p_in = _to_non_negative_decimal(raw_entry.get('prompt'))
+    p_out = _to_non_negative_decimal(raw_entry.get('completion'))
+    if p_in is None and p_out is None:
+        return None
+    return (p_in if p_in is not None else Decimal('0'), p_out if p_out is not None else Decimal('0'))
+
+
+def get_effective_pricing_catalog() -> dict[str, Any]:
+    """E54：从 config/models.yaml 只读合并各环境参考单价（prod 优先，单位：每千 Tokens）。"""
+    default_currency = 'CNY'
+    merged_models: dict[str, dict[str, str]] = {}
+    cf_to_canonical: dict[str, str] = {}
+    try:
+        with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
+            cfg = yaml.safe_load(f) or {}
+    except Exception:
+        return {'currency': default_currency, 'models': {}}
+
+    envs = cfg.get('envs') if isinstance(cfg, dict) else None
+    if not isinstance(envs, dict):
+        return {'currency': default_currency, 'models': {}}
+
+    ordered_env_names = [k for k in envs.keys() if k != 'prod']
+    if 'prod' in envs:
+        ordered_env_names.append('prod')
+
+    for env_name in ordered_env_names:
+        env_cfg = envs.get(env_name)
+        if not isinstance(env_cfg, dict):
+            continue
+        p_map = env_cfg.get('pricing')
+        if not isinstance(p_map, dict):
+            continue
+        raw_cur = p_map.get('currency')
+        if isinstance(raw_cur, str) and raw_cur.strip():
+            default_currency = raw_cur.strip().upper()[:12]
+        for k, v in p_map.items():
+            key_str = str(k or '').strip()
+            if not key_str or key_str.lower() == 'currency':
+                continue
+            parsed = _parse_pricing_entry(v)
+            if parsed is None:
+                continue
+            p_in, p_out = parsed
+            key_cf = key_str.lower()
+            prev_key = cf_to_canonical.get(key_cf)
+            if prev_key is not None and prev_key != key_str:
+                merged_models.pop(prev_key, None)
+            cf_to_canonical[key_cf] = key_str
+            merged_models[key_str] = {
+                'prompt': format(p_in, 'f'),
+                'completion': format(p_out, 'f'),
+            }
+
+    return {'currency': default_currency, 'models': merged_models}
+
+
+def _resolve_model_pricing(
+    pricing_map: dict,
+    model_name: str,
+) -> tuple[Optional[Decimal], Optional[Decimal], bool, str]:
+    """E54：大小写不敏感匹配模型单价；实例 pricing 为空时回查全局 models.yaml 定价表。"""
+    target_name = str(model_name or '').strip()
+    target_cf = target_name.lower()
+
+    currency = 'CNY'
+    source_map: dict[str, Any] = pricing_map if isinstance(pricing_map, dict) else {}
+    raw_cur = source_map.get('currency')
+    if isinstance(raw_cur, str) and raw_cur.strip():
+        currency = raw_cur.strip().upper()[:12]
+
+    def _lookup_in_map(m: dict[str, Any]) -> Optional[tuple[Decimal, Decimal]]:
+        if not target_name:
+            return None
+        if target_name in m and target_cf != 'currency':
+            parsed = _parse_pricing_entry(m.get(target_name))
+            if parsed is not None:
+                return parsed
+        for k, v in m.items():
+            ks = str(k or '').strip().lower()
+            if ks == 'currency' or ks != target_cf:
+                continue
+            parsed = _parse_pricing_entry(v)
+            if parsed is not None:
+                return parsed
+        return None
+
+    has_instance_models = any(
+        str(k or '').strip().lower() != 'currency'
+        for k in source_map.keys()
+    )
+    if has_instance_models:
+        hit = _lookup_in_map(source_map)
+        if hit is not None:
+            return hit[0], hit[1], True, currency
+        return None, None, False, currency
+
+    catalog = get_effective_pricing_catalog()
+    cat_currency = str(catalog.get('currency') or currency).strip().upper()[:12] or 'CNY'
+    cat_models = catalog.get('models') if isinstance(catalog.get('models'), dict) else {}
+    hit = _lookup_in_map(cat_models)
+    if hit is not None:
+        return hit[0], hit[1], True, cat_currency
+    return None, None, False, cat_currency
+
+
 def _callable_accepts_kwarg(fn: Any, kw_name: str) -> bool:
     """检测可调用对象是否接受指定关键字参数（含 **kwargs），兼容简化 Mock 测试桩。"""
     if not callable(fn):
@@ -491,7 +615,12 @@ def _callable_accepts_kwarg(fn: Any, kw_name: str) -> bool:
 
 
 class LLMClient:
-    def __init__(self, env_config: dict, api_key: str):
+    def __init__(
+        self,
+        env_config: dict,
+        api_key: str,
+        usage_hook: Optional[Callable[[dict[str, Any]], None]] = None,
+    ):
         self.env_config = env_config
         self.api_key = api_key
         self.base_url = env_config.get('base_url')
@@ -508,12 +637,27 @@ class LLMClient:
             or (self.models.get('supports_vision', False) if isinstance(self.models, dict) else False)
         )
         self._lock = threading.Lock()  # 并发批次下的用量累加保护
+        self._usage_hook: Optional[Callable[[dict[str, Any]], None]] = usage_hook
+        raw_cur = self.pricing.get('currency') if isinstance(self.pricing, dict) else None
+        init_currency = (
+            raw_cur.strip().upper()[:12]
+            if isinstance(raw_cur, str) and raw_cur.strip()
+            else 'CNY'
+        )
+        self._usage_cost_dec = Decimal('0')
+        self._by_model_cost_dec: dict[str, Decimal] = {}
 
-        self._usage = {
+        self._usage: dict[str, Any] = {
             'prompt_tokens': 0,
             'completion_tokens': 0,
+            'total_tokens': 0,
             'cost': 0.0,
+            'cost_decimal': '0.000000',
+            'currency': init_currency,
             'calls': 0,
+            'priced_calls': 0,
+            'unpriced_calls': 0,
+            'by_model': {},
             'privacy_id_masked': 0,
             'privacy_bank_masked': 0,
             'privacy_phone_masked': 0,
@@ -602,20 +746,102 @@ class LLMClient:
                 extra_body['thinking'] = {'type': 'enabled', 'budget': int(budget)}
         return extra_body
 
-    def _calc_and_record_usage(self, model_name: str, prompt_tokens: int, completion_tokens: int) -> float:
-        """计算单次调用成本并线程安全地累加至实例账本。"""
-        model_pricing = self.pricing.get(model_name, {})
-        price_prompt = model_pricing.get('prompt', 0.0)
-        price_completion = model_pricing.get('completion', 0.0)
-        cost = (prompt_tokens / 1000.0 * price_prompt) + (completion_tokens / 1000.0 * price_completion)
+    def set_usage_hook(self, cb: Optional[Callable[[dict[str, Any]], None]]) -> None:
+        """E54：线程安全地设置/清除单次调用用量上报回调。"""
+        with self._lock:
+            self._usage_hook = cb
+
+    def _calc_and_record_usage(
+        self,
+        model_name: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        *,
+        call_type: str = 'chat',
+        usage_estimated: bool = False,
+    ) -> float:
+        """E54：以 Decimal 精算单次调用成本，线程安全累加账本并在锁外触发可选 usage_hook。"""
+        pt = max(0, int(prompt_tokens or 0))
+        ct = max(0, int(completion_tokens or 0))
+        tot = pt + ct
+        m_name = str(model_name or '')
+
+        p_in, p_out, matched, currency = _resolve_model_pricing(self.pricing, m_name)
+        if matched and p_in is not None and p_out is not None:
+            cost_dec: Optional[Decimal] = (
+                (Decimal(pt) * p_in + Decimal(ct) * p_out) / Decimal('1000')
+            ).quantize(Decimal('0.000001'), rounding=ROUND_HALF_UP)
+            cost_float = float(cost_dec)
+        else:
+            cost_dec = None
+            cost_float = 0.0
 
         with self._lock:
-            self._usage['prompt_tokens'] += prompt_tokens
-            self._usage['completion_tokens'] += completion_tokens
-            self._usage['cost'] += cost
+            self._usage['prompt_tokens'] += pt
+            self._usage['completion_tokens'] += ct
+            self._usage['total_tokens'] += tot
             self._usage['calls'] += 1
+            self._usage['currency'] = currency
+            if matched and cost_dec is not None:
+                self._usage['priced_calls'] += 1
+                self._usage_cost_dec = (self._usage_cost_dec + cost_dec).quantize(
+                    Decimal('0.000001'), rounding=ROUND_HALF_UP
+                )
+            else:
+                self._usage['unpriced_calls'] += 1
+            self._usage['cost_decimal'] = format(
+                self._usage_cost_dec.quantize(Decimal('0.000001'), rounding=ROUND_HALF_UP),
+                'f',
+            )
+            self._usage['cost'] = float(self._usage_cost_dec)
 
-        return cost
+            by_model = self._usage['by_model']
+            m_entry = by_model.get(m_name)
+            if m_entry is None:
+                m_entry = {
+                    'calls': 0,
+                    'prompt_tokens': 0,
+                    'completion_tokens': 0,
+                    'total_tokens': 0,
+                    'cost_decimal': '0.000000',
+                    'pricing_matched': matched,
+                }
+                by_model[m_name] = m_entry
+                self._by_model_cost_dec[m_name] = Decimal('0')
+
+            m_entry['calls'] += 1
+            m_entry['prompt_tokens'] += pt
+            m_entry['completion_tokens'] += ct
+            m_entry['total_tokens'] += tot
+            if matched and cost_dec is not None:
+                m_entry['pricing_matched'] = True
+                self._by_model_cost_dec[m_name] = (
+                    self._by_model_cost_dec[m_name] + cost_dec
+                ).quantize(Decimal('0.000001'), rounding=ROUND_HALF_UP)
+            m_entry['cost_decimal'] = format(
+                self._by_model_cost_dec[m_name].quantize(Decimal('0.000001'), rounding=ROUND_HALF_UP),
+                'f',
+            )
+            hook = self._usage_hook
+
+        if hook is not None:
+            event_payload = {
+                'model_name': m_name,
+                'call_type': call_type,
+                'prompt_tokens': pt,
+                'completion_tokens': ct,
+                'total_tokens': tot,
+                'estimated_cost': format(cost_dec, 'f') if cost_dec is not None else None,
+                'currency': currency,
+                'pricing_matched': matched,
+                'usage_estimated': bool(usage_estimated),
+            }
+            try:
+                hook(event_payload)
+            except Exception:
+                pass
+
+        return cost_float
 
     def _record_privacy_stats(self, stats: dict[str, int]) -> None:
         """E40 / E45：线程安全记录网关出口脱敏屏蔽数量（不写日志明细、不打印号码）。"""
@@ -698,8 +924,9 @@ class LLMClient:
 
                     response = self.client.chat.completions.create(**req_kwargs)
                     content = response.choices[0].message.content
-                    prompt_tokens = response.usage.prompt_tokens
-                    completion_tokens = response.usage.completion_tokens
+                    usage_obj = getattr(response, 'usage', None)
+                    prompt_tokens = max(0, int(getattr(usage_obj, 'prompt_tokens', 0) or 0))
+                    completion_tokens = max(0, int(getattr(usage_obj, 'completion_tokens', 0) or 0))
                 else:
                     headers = {
                         "Authorization": f"Bearer {self.api_key}",
@@ -728,10 +955,17 @@ class LLMClient:
                     resp.raise_for_status()
                     data = resp.json()
                     content = data['choices'][0]['message']['content']
-                    prompt_tokens = data['usage']['prompt_tokens']
-                    completion_tokens = data['usage']['completion_tokens']
+                    usage_dict = data.get('usage') or {}
+                    prompt_tokens = max(0, int(usage_dict.get('prompt_tokens', 0) or 0))
+                    completion_tokens = max(0, int(usage_dict.get('completion_tokens', 0) or 0))
 
-                cost = self._calc_and_record_usage(model_name, prompt_tokens, completion_tokens)
+                cost = self._calc_and_record_usage(
+                    model_name,
+                    prompt_tokens,
+                    completion_tokens,
+                    call_type='chat',
+                    usage_estimated=False,
+                )
 
                 return LLMResponse(
                     content=content,
@@ -862,14 +1096,21 @@ class LLMClient:
 
         full_text = "".join(collected_chunks)
 
-        # 若上游流未返回 usage，安全估算（对 image_url 按固定 512 字符计，严禁把 Base64 长度 // 2 当 token）
+        # 若上游流未返回 usage，先记录 usage_estimated 再执行安全字符估算（严禁把 Base64 长度 // 2 当 token）
+        usage_estimated = (prompt_tokens is None) or (completion_tokens is None)
         if prompt_tokens is None:
             total_prompt_chars = _estimate_messages_prompt_chars(active_messages)
             prompt_tokens = max(1, total_prompt_chars // 2)
         if completion_tokens is None:
             completion_tokens = max(1, len(full_text) // 2) if full_text else 0
 
-        cost = self._calc_and_record_usage(model_name, prompt_tokens, completion_tokens)
+        cost = self._calc_and_record_usage(
+            model_name,
+            prompt_tokens,
+            completion_tokens,
+            call_type='chat_stream',
+            usage_estimated=usage_estimated,
+        )
         final_resp = LLMResponse(
             content=full_text,
             model=model_name,
@@ -880,8 +1121,11 @@ class LLMClient:
         yield {'type': 'final', 'response': final_resp}
 
     def total_usage(self) -> dict:
-        """返回累计用量 {'prompt_tokens','completion_tokens','cost','calls'}。"""
-        return self._usage.copy()
+        """线程安全返回累计用量深拷贝快照（含 E54 Decimal 成本与 by_model 明细）。"""
+        with self._lock:
+            snap = dict(self._usage)
+            snap['by_model'] = copy.deepcopy(self._usage.get('by_model') or {})
+            return snap
 
     def embed(self, texts, *, timeout: float = 15.0) -> list:
         """E12 / E49 B4：调用向量模型返回浮点向量列表（OpenAI 兼容 /v1/embeddings 规范，支持 timeout 保护）。"""
@@ -949,5 +1193,11 @@ class LLMClient:
         if len(vecs) != len(texts_list):
             raise RuntimeError(f"embeddings 返回数量与输入不一致：{len(vecs)} != {len(texts_list)}")
 
-        self._calc_and_record_usage(model_name, prompt_tokens, 0)
+        self._calc_and_record_usage(
+            model_name,
+            prompt_tokens,
+            0,
+            call_type='embed',
+            usage_estimated=False,
+        )
         return vecs

@@ -33,7 +33,7 @@ from backend.schemas import (
     SimilarityReportListOut,
     SimilarityReportSummaryOut,
 )
-from backend.worker import PipelineCancelled, get_worker, resolve_effective_llm_client
+from backend.worker import PipelineCancelled, call_resolve_effective_llm_client, get_worker, resolve_effective_llm_client
 from core.bid_similarity import analyze_bid_similarity, export_similarity_report_docx, normalize_custom_keywords
 
 router = APIRouter(prefix='/api/similarity', tags=['similarity'])
@@ -331,7 +331,14 @@ def compare_bids(
 
             llm_client = None
             if enable_ai_review:
-                llm_client, _ = resolve_effective_llm_client(sess, user_id)
+                llm_client, _ = call_resolve_effective_llm_client(
+                    resolve_effective_llm_client,
+                    sess,
+                    user_id,
+                    tenant_id=tenant_id,
+                    module='similarity',
+                    target_id=f"similarity:{report_id}",
+                )
 
             def _on_prog(pct: int, detail: str) -> None:
                 nonlocal last_pct, last_stage, last_db_ts
@@ -547,7 +554,14 @@ def rerun_similarity_report(
 
             llm_client = None
             if use_ai:
-                llm_client, _ = resolve_effective_llm_client(sess, user_id)
+                llm_client, _ = call_resolve_effective_llm_client(
+                    resolve_effective_llm_client,
+                    sess,
+                    user_id,
+                    tenant_id=tenant_id,
+                    module='similarity',
+                    target_id=f"similarity:{report_id}",
+                )
 
             def _on_prog(pct: int, detail: str) -> None:
                 nonlocal last_pct, last_stage, last_db_ts

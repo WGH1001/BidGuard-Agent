@@ -31,7 +31,7 @@ from backend.schemas import (
     QaSessionOut,
     QaSessionRenameRequest,
 )
-from backend.worker import resolve_effective_llm_client, resolve_project_path
+from backend.worker import call_resolve_effective_llm_client, resolve_effective_llm_client, resolve_project_path
 from core.bid_react_agent import ask_bid_expert, ask_bid_expert_stream
 from core.parser import parse_qa_attachment
 from core.privacy_sanitizer import scan_document_text
@@ -724,7 +724,14 @@ def ask_in_session(
 
     runtime_atts, bubble_atts = _resolve_turn_attachments(qa_sess, body.attachment_ids)
     prior_history = _extract_session_history(qa_sess.messages_json)
-    client, _ = resolve_effective_llm_client(db, current_user.get('id'))
+    client, _ = call_resolve_effective_llm_client(
+        resolve_effective_llm_client,
+        db,
+        current_user.get('id'),
+        tenant_id=tenant_id,
+        module='qa',
+        target_id=f"qa:{qa_sess.id}",
+    )
     raw_effort = (body.reasoning_effort or '').strip().lower()
     valid_effort = raw_effort if raw_effort in ('low', 'medium', 'high') else None
     try:
@@ -849,7 +856,14 @@ def ask_in_session_stream(
 
     runtime_atts, bubble_atts = _resolve_turn_attachments(qa_sess, body.attachment_ids)
     prior_history = _extract_session_history(qa_sess.messages_json)
-    client, _ = resolve_effective_llm_client(db, user_id)
+    client, _ = call_resolve_effective_llm_client(
+        resolve_effective_llm_client,
+        db,
+        user_id,
+        tenant_id=tenant_id,
+        module='qa',
+        target_id=f"qa:{qa_sess.id}",
+    )
     raw_effort = (body.reasoning_effort or '').strip().lower()
     valid_effort = raw_effort if raw_effort in ('low', 'medium', 'high') else None
     clean_question = body.question.strip()

@@ -182,8 +182,8 @@ def test_e44_rerank_client_passthrough_and_silent_l1_fallback(tmp_path: Path, mo
 
 
 def test_e44_model_embedding_config_api_migration_and_worker_injection(monkeypatch):
-    """验收 2：model_embedding 老库平滑加列（14表不变）、API 读写、非阻断 /test 探活与 worker 注入。"""
-    assert len(Base.metadata.tables) == 14
+    """验收 2：model_embedding 老库平滑加列（不新增表，当前全库 15 表）、API 读写、非阻断 /test 探活与 worker 注入。"""
+    assert len(Base.metadata.tables) == 15
 
     # 1. 验证老库缺 model_embedding 列时平滑补齐
     legacy_engine = create_engine('sqlite:///:memory:')

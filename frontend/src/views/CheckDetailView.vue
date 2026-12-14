@@ -5,15 +5,18 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { checksApi, reportsApi } from '@/api'
-import type {
-  BidFindingOut,
-  BidTaskOut,
-  BidTaskStats,
-  PriceManualBackfillOut,
-  ScoreCriterionItemOut,
-  ScoreEstimateOut,
+import {
+  formatCompactTokens,
+  type BidFindingOut,
+  type BidTaskOut,
+  type BidTaskStats,
+  type PriceManualBackfillOut,
+  type ScoreCriterionItemOut,
+  type ScoreEstimateOut,
+  type TaskLlmUsageSummary,
 } from '@/api/types'
 import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
 import { useNotificationStore } from '@/stores/notifications'
 
 import CheckTaskList from '@/components/CheckTaskList.vue'
@@ -122,6 +125,50 @@ const totalDurationLabel = computed<string>(() => {
   const t = currentTaskExt.value
   if (!t?.duration) return '—'
   return formatDurationMs(t.duration.total_ms)
+})
+
+const authStore = useAuthStore()
+
+const taskLlmUsage = computed(() => {
+  const raw = (currentTask.value?.llm_usage_json ?? null) as TaskLlmUsageSummary | null
+  if (!raw || typeof raw !== 'object') return null
+  const pt = Math.max(0, Math.round(Number(raw.prompt_tokens ?? 0)))
+  const ct = Math.max(0, Math.round(Number(raw.completion_tokens ?? 0)))
+  const totRaw = raw.total_tokens !== undefined ? Number(raw.total_tokens) : pt + ct
+  const tot = Math.max(0, Math.round(Number.isFinite(totRaw) ? totRaw : 0))
+  if (tot <= 0) return null
+  const calls = Math.max(0, Math.round(Number(raw.calls ?? 0)))
+  const priced = Boolean(raw.pricing_matched) && raw.estimated_cost !== null && raw.estimated_cost !== undefined && raw.estimated_cost !== ''
+  const estCost = raw.estimated_cost ? String(raw.estimated_cost) : null
+  const estExact = raw.estimated_cost_exact ? String(raw.estimated_cost_exact) : null
+  const displayCost = priced
+    ? (Number(estCost) === 0 && estExact && Number(estExact) > 0 ? estExact : estCost)
+    : null
+  const unpricedCalls = Math.max(0, Math.round(Number(raw.unpriced_calls ?? 0)))
+  const compactTot = formatCompactTokens(tot)
+  const label = authStore.isAdmin
+    ? `Tokens：${compactTot} · ${priced && displayCost ? `参考 ¥${displayCost}` : '未配单价'}`
+    : `Tokens：${compactTot}`
+  const tooltipParts = [
+    `输入：${pt.toLocaleString('zh-CN')} Tokens`,
+    `输出：${ct.toLocaleString('zh-CN')} Tokens`,
+    `调用：${calls} 次`,
+  ]
+  if (authStore.isAdmin) {
+    if (priced && estExact) {
+      tooltipParts.push(`参考成本：¥${estExact}（按配置单价估算）`)
+    } else {
+      tooltipParts.push('参考成本：未配置模型单价')
+    }
+    if (unpricedCalls > 0) {
+      tooltipParts.push(`含 ${unpricedCalls} 次未定价调用`)
+    }
+  }
+  return {
+    totalTokens: tot,
+    label,
+    tooltip: tooltipParts.join(' ｜ '),
+  }
 })
 
 const nowTick = ref<number>(Date.now())
@@ -1093,6 +1140,15 @@ onBeforeUnmount(() => {
               >
                 总耗时：{{ totalDurationLabel }}
               </span>
+              <el-tooltip
+                v-if="!isRunningTask && taskLlmUsage"
+                :content="taskLlmUsage.tooltip"
+                placement="top"
+              >
+                <span class="sev-pill neutral mono-num cwt-token-pill">
+                  {{ taskLlmUsage.label }}
+                </span>
+              </el-tooltip>
             </div>
             <div v-if="editingDetailTitle" class="cwt-title-edit-row">
               <input
@@ -1732,6 +1788,13 @@ onBeforeUnmount(() => {
   gap: 8px;
   flex-wrap: wrap;
   margin-bottom: 6px;
+}
+
+.cwt-meta .sev-pill,
+.cwt-token-pill {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .cwt-id {

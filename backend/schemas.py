@@ -1183,4 +1183,80 @@ class FormatJobListOut(BaseModel):
     items: list[FormatJobOut] = Field(default_factory=list)
 
 
+# ── E54 · 全链路 LLM Token 用量与参考成本统计响应契约 ───────────────────────
+class LlmUsageTenantItemOut(BaseModel):
+    tenant_id: int
+    tenant_name: str
+    calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    estimated_cost: Optional[str] = None
+    estimated_cost_exact: Optional[str] = None
+    unpriced_calls: int = 0
+
+
+class LlmUsageModuleItemOut(BaseModel):
+    module: str
+    module_label: str
+    calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    estimated_cost: Optional[str] = None
+    estimated_cost_exact: Optional[str] = None
+    unpriced_calls: int = 0
+
+
+class LlmUsageModelItemOut(BaseModel):
+    model_name: str
+    calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    estimated_cost: Optional[str] = None
+    estimated_cost_exact: Optional[str] = None
+    priced_calls: int = 0
+    unpriced_calls: int = 0
+    pricing_matched: bool = False
+    unit_prompt_price: Optional[str] = None
+    unit_completion_price: Optional[str] = None
+    currency: str = 'CNY'
+
+
+class LlmUsageDailyItemOut(BaseModel):
+    date: str
+    calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    estimated_cost: Optional[str] = None
+    estimated_cost_exact: Optional[str] = None
+    unpriced_calls: int = 0
+
+
+class LlmUsageSummaryOut(BaseModel):
+    scope: Literal['tenant', 'all'] = 'tenant'
+    days: int = 30
+    module_filter: Optional[str] = None
+    total_calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    estimated_cost: Optional[str] = None
+    estimated_cost_exact: Optional[str] = None
+    currency: str = 'CNY'
+    priced_calls: int = 0
+    unpriced_calls: int = 0
+    estimated_token_calls: int = 0
+    by_tenant: list[LlmUsageTenantItemOut] = Field(default_factory=list)
+    by_module: list[LlmUsageModuleItemOut] = Field(default_factory=list)
+    by_model: list[LlmUsageModelItemOut] = Field(default_factory=list)
+    daily_trend: list[LlmUsageDailyItemOut] = Field(default_factory=list)
+    pricing_catalog: dict[str, Any] = Field(default_factory=dict)
+    pricing_disclaimer: str = (
+        '费用基于 config/models.yaml 公开或内部参考单价估算，未配置单价的模型仅统计 Token，实际以网关账单为准。'
+    )
+
+
 DashboardStatsOut.model_rebuild()

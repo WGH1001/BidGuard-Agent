@@ -12,13 +12,15 @@ import type {
 } from '@/api/types'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
+import UsageCostPanel from '@/components/UsageCostPanel.vue'
 
 defineOptions({ name: 'ReportsAndAuditView' })
 
 const authStore = useAuthStore()
 const appStore = useAppStore()
 
-const activeTab = ref<'deliver' | 'audit'>('deliver')
+const activeTab = ref<'deliver' | 'audit' | 'usage'>('deliver')
+const usagePanelRef = ref<InstanceType<typeof UsageCostPanel> | null>(null)
 
 // ── 页签 ①：封标交付中心状态 ───────────────────────────────────────────
 const loadingTasks = ref(false)
@@ -298,7 +300,9 @@ async function fetchAuditLogs(): Promise<void> {
 function handleTabChange(name: string | number): void {
   if (name === 'audit') {
     void fetchAuditLogs()
-  } else {
+  } else if (name === 'usage') {
+    void usagePanelRef.value?.refresh()
+  } else if (name === 'deliver') {
     void fetchDeliveredTasks()
   }
 }
@@ -498,8 +502,8 @@ onMounted(() => {
                   v-model.trim="actionFilter"
                   size="small"
                   clearable
+                  class="audit-filter-input"
                   placeholder="按动作过滤（如 login / export_deliver_zip）"
-                  style="width: 260px"
                   @keyup.enter="fetchAuditLogs"
                   @clear="fetchAuditLogs"
                 />
@@ -564,6 +568,11 @@ onMounted(() => {
               />
             </div>
           </div>
+        </el-tab-pane>
+
+        <!-- 页签 ③：全链路 Token 用量与参考成本（仅 admin 可见数据，member 展示权限提示） -->
+        <el-tab-pane label="③ Token 用量与参考成本" name="usage">
+          <UsageCostPanel ref="usagePanelRef" />
         </el-tab-pane>
       </el-tabs>
     </div>
@@ -759,6 +768,11 @@ onMounted(() => {
   display: flex;
   gap: 8px;
   align-items: center;
+  flex-wrap: wrap;
+}
+
+.audit-filter-input {
+  width: 260px;
 }
 
 .act-code {
@@ -811,5 +825,24 @@ onMounted(() => {
   background: #1e293b;
   border-color: #1e293b;
   color: #ffffff;
+}
+
+@media (max-width: 768px) {
+  .ra-card {
+    padding: 12px;
+  }
+
+  .dp-hd-actions {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .audit-filters {
+    width: 100%;
+  }
+
+  .audit-filter-input {
+    width: 100%;
+  }
 }
 </style>

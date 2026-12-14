@@ -18,7 +18,7 @@ from backend.database import get_db
 from backend.models import CompanyCertificate
 from backend.schemas import BlindBidInfoOut, ExtractChecklistOut, PrivacyStatsOut
 from backend.utils.uploads import stream_upload_to_path
-from backend.worker import resolve_effective_llm_client
+from backend.worker import call_resolve_effective_llm_client, resolve_effective_llm_client
 from core.parser import parse_document
 from core.privacy_sanitizer import scan_document_file
 from core.qualification_scanner import match_required_certificates_with_ledger
@@ -65,7 +65,13 @@ def extract_tender_checklists(
             too_large_message='上传文件超过 100MB 上限',
         )
         p_stats = scan_document_file(tmp_path)
-        client, llm_status = resolve_effective_llm_client(db, current_user.get('id'))
+        client, llm_status = call_resolve_effective_llm_client(
+            resolve_effective_llm_client,
+            db,
+            current_user.get('id'),
+            tenant_id=int(current_user.tenant_id),
+            module='extract',
+        )
         if client is not None:
             try:
                 res = extract_tender_with_llm(

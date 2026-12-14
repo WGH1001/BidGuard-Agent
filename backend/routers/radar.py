@@ -27,7 +27,7 @@ from backend.schemas import (
     RadarScanOut,
     SuspiciousParamOut,
 )
-from backend.worker import PipelineCancelled, get_worker, resolve_effective_llm_client, resolve_project_path
+from backend.worker import PipelineCancelled, call_resolve_effective_llm_client, get_worker, resolve_effective_llm_client, resolve_project_path
 from core.parser import parse_document
 from core.rigging_radar import scan_rigging_radar
 from core.tender_extractor import extract_open_date_with_evidence
@@ -53,7 +53,14 @@ def _execute_radar_scan(
     cancel_ev = worker.register_task_execution(task.id)
     try:
         worker.check_cancelled(task.id, cancel_ev)
-        client, _ = resolve_effective_llm_client(db, user_id)
+        client, _ = call_resolve_effective_llm_client(
+            resolve_effective_llm_client,
+            db,
+            user_id,
+            tenant_id=tenant_id,
+            module='radar',
+            target_id=f"task:{task.id}",
+        )
 
         detected_open_date: Optional[str] = None
         open_date_source: Optional[str] = None

@@ -55,5 +55,6 @@ declare module 'vue' {
     RouterView: typeof import('vue-router')['RouterView']
     SidebarNavContent: typeof import('./components/SidebarNavContent.vue')['default']
     SseProgress: typeof import('./components/SseProgress.vue')['default']
+    UsageCostPanel: typeof import('./components/UsageCostPanel.vue')['default']
   }
 }

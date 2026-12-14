@@ -77,7 +77,7 @@ def test_nine_tables_created_and_schema_matches_interface(db_session):
     eng, session = db_session
     inspector = inspect(eng)
     actual_tables = set(inspector.get_table_names())
-    # E4 扩容 11 表，E36 扩容 12 表，E37 扩容 13 表，E38 扩容为 14 张表（新增 composer_skills）
+    # E4 扩容 11 表，E36 扩容 12 表，E37 扩容 13 表，E38 扩容 14 表，E54 扩容为 15 张表（新增 llm_usage_logs）
     expected_tables = {
         'tenants',
         'users',
@@ -93,9 +93,10 @@ def test_nine_tables_created_and_schema_matches_interface(db_session):
         'similarity_reports',
         'bid_compose_drafts',
         'composer_skills',
+        'llm_usage_logs',
     }
     assert actual_tables == expected_tables
-    assert len(actual_tables) == 14
+    assert len(actual_tables) == 15
 
     # 逐表核对 INTERFACE.md §2 关键字段
     expected_cols = {
@@ -155,6 +156,12 @@ def test_nine_tables_created_and_schema_matches_interface(db_session):
             'id', 'tenant_id', 'user_id', 'name', 'description', 'source_type',
             'source_url', 'writing_instructions', 'layout_spec_json',
             'is_builtin', 'is_default', 'created_at', 'updated_at',
+        },
+        'llm_usage_logs': {
+            'id', 'tenant_id', 'user_id', 'module', 'target_id', 'call_type',
+            'model_name', 'prompt_tokens', 'completion_tokens', 'total_tokens',
+            'estimated_cost', 'currency', 'pricing_matched', 'usage_estimated',
+            'created_at',
         },
     }
     for tbl_name, req_cols in expected_cols.items():
