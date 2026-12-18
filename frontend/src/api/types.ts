@@ -808,6 +808,24 @@ export interface BatchDeliverZipOut {
 }
 
 // ── 10. 个人模型配置 (/api/model-config) ─────────────────────────────────
+export interface ModelCustomPricingItem {
+  prompt_per_1m?: string | null
+  completion_per_1m?: string | null
+}
+
+export interface ModelPricingCatalogEntry {
+  prompt_per_1m?: string
+  completion_per_1m?: string
+  prompt?: string
+  completion?: string
+}
+
+export interface ModelPricingCatalog {
+  currency?: string
+  unit?: string
+  models?: Record<string, ModelPricingCatalogEntry>
+}
+
 export interface ModelConfigUpsertRequest {
   base_url: string
   api_key?: string
@@ -816,6 +834,7 @@ export interface ModelConfigUpsertRequest {
   model_embedding?: string
   supports_reasoning_effort: boolean
   supports_vision?: boolean
+  custom_pricing?: Record<string, ModelCustomPricingItem> | null
 }
 
 export interface ModelConfigOut {
@@ -828,6 +847,8 @@ export interface ModelConfigOut {
   model_embedding?: string
   supports_reasoning_effort: boolean
   supports_vision?: boolean
+  custom_pricing?: Record<string, ModelCustomPricingItem>
+  default_pricing_catalog?: ModelPricingCatalog
   updated_at?: string | null
 }
 
@@ -1679,6 +1700,8 @@ export interface LlmUsageModelItemOut {
   pricing_matched: boolean
   unit_prompt_price?: string | null
   unit_completion_price?: string | null
+  pricing_unit?: string
+  pricing_source?: 'catalog' | 'custom' | 'unpriced'
   currency: string
 }
 
@@ -1704,6 +1727,7 @@ export interface LlmUsageSummaryOut {
   estimated_cost?: string | null
   estimated_cost_exact?: string | null
   currency: string
+  pricing_unit?: string
   priced_calls: number
   unpriced_calls: number
   estimated_token_calls: number
@@ -1711,10 +1735,7 @@ export interface LlmUsageSummaryOut {
   by_module: LlmUsageModuleItemOut[]
   by_model: LlmUsageModelItemOut[]
   daily_trend: LlmUsageDailyItemOut[]
-  pricing_catalog: {
-    currency?: string
-    models?: Record<string, { prompt: string; completion: string }>
-  }
+  pricing_catalog: ModelPricingCatalog
   pricing_disclaimer: string
 }
 

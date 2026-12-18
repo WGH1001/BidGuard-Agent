@@ -765,7 +765,8 @@ _USAGE_MODULE_LABELS: dict[str, str] = {
     'other': '其他模块',
 }
 _USAGE_PRICING_DISCLAIMER = (
-    '费用基于 config/models.yaml 公开或内部参考单价估算，未配置单价的模型仅统计 Token，实际以网关账单为准。'
+    '费用基于 config/models.yaml 参考单价或用户自定义单价估算（优先采用用户自定义单价，单位：元 / 百万 Tokens）；'
+    '未配置单价的模型仅统计 Token，实际以网关账单为准；预设模型的自定义单价覆盖在历史汇总看板中不单独拆分。'
 )
 _MAX_USAGE_EXPORT_ROWS = 10000
 
@@ -976,6 +977,14 @@ def get_llm_usage_summary(
     by_model_out: list[LlmUsageModelItemOut] = []
     for a in sorted(by_model_acc.values(), key=lambda x: (-x['total_tokens'], x['model_name'])):
         cat_unit = cat_models.get(a['model_name']) or cat_models_cf.get(a['model_name'].lower())
+        if isinstance(cat_unit, dict):
+            pricing_source = 'catalog'
+        elif a['priced_calls'] > 0:
+            pricing_source = 'custom'
+        else:
+            pricing_source = 'unpriced'
+        cat_prompt_1m = cat_unit.get('prompt_per_1m') if isinstance(cat_unit, dict) else None
+        cat_completion_1m = cat_unit.get('completion_per_1m') if isinstance(cat_unit, dict) else None
         by_model_out.append(
             LlmUsageModelItemOut(
                 model_name=a['model_name'],
@@ -988,8 +997,10 @@ def get_llm_usage_summary(
                 priced_calls=a['priced_calls'],
                 unpriced_calls=a['unpriced_calls'],
                 pricing_matched=(a['priced_calls'] > 0) or (cat_unit is not None),
-                unit_prompt_price=str(cat_unit.get('prompt')) if isinstance(cat_unit, dict) and cat_unit.get('prompt') is not None else None,
-                unit_completion_price=str(cat_unit.get('completion')) if isinstance(cat_unit, dict) and cat_unit.get('completion') is not None else None,
+                unit_prompt_price=str(cat_prompt_1m) if cat_prompt_1m is not None else None,
+                unit_completion_price=str(cat_completion_1m) if cat_completion_1m is not None else None,
+                pricing_unit='per_1m_tokens',
+                pricing_source=pricing_source,
                 currency=a['currency'],
             )
         )
@@ -1019,6 +1030,7 @@ def get_llm_usage_summary(
         estimated_cost=_fmt_usage_cost(total_cost_dec, priced_calls, '0.01'),
         estimated_cost_exact=_fmt_usage_cost(total_cost_dec, priced_calls, '0.0001'),
         currency=cat_currency,
+        pricing_unit='per_1m_tokens',
         priced_calls=priced_calls,
         unpriced_calls=unpriced_calls,
         estimated_token_calls=estimated_token_calls,

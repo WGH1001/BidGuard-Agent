@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { modelConfigApi } from '@/api'
+import type { ModelCustomPricingItem, ModelPricingCatalog } from '@/api/types'
 
 const loading = ref(false)
 const saving = ref(false)
@@ -32,6 +33,108 @@ const form = reactive({
   supports_reasoning_effort: true,
   supports_vision: false,
 })
+
+// ── E55：模型自定义参考单价（元 / 百万 Tokens） ─────────────────────────
+interface PricingRow {
+  key: string
+  name: string
+  embeddingOnly: boolean
+}
+
+const defaultPricingCatalog = ref<ModelPricingCatalog>({})
+const customPricing = reactive<Record<string, { prompt_per_1m: string; completion_per_1m: string }>>({})
+
+const pricingRows = computed<PricingRow[]>(() => {
+  const rows: PricingRow[] = []
+  const seen = new Map<string, number>()
+  const addRow = (raw: string, embeddingOnly: boolean): void => {
+    const name = (raw || '').trim()
+    if (!name) return
+    const key = name.toLowerCase()
+    const idx = seen.get(key)
+    if (idx !== undefined) {
+      if (!embeddingOnly) rows[idx].embeddingOnly = false
+      return
+    }
+    seen.set(key, rows.length)
+    rows.push({ key, name, embeddingOnly })
+  }
+  addRow(form.model_flash, false)
+  addRow(form.model_flagship || form.model_flash, false)
+  addRow(form.model_embedding, true)
+  return rows
+})
+
+function ensurePricingRowEntries(): void {
+  for (const row of pricingRows.value) {
+    if (!customPricing[row.key]) {
+      customPricing[row.key] = { prompt_per_1m: '', completion_per_1m: '' }
+    }
+  }
+}
+
+watch(
+  () => [form.model_flash, form.model_flagship, form.model_embedding],
+  () => {
+    ensurePricingRowEntries()
+  },
+  { immediate: true, flush: 'sync' },
+)
+
+function clearCustomPricing(): void {
+  for (const key of Object.keys(customPricing)) {
+    delete customPricing[key]
+  }
+}
+
+function setCustomPricingFromServer(raw?: Record<string, ModelCustomPricingItem> | null): void {
+  clearCustomPricing()
+  if (raw) {
+    for (const [rawName, item] of Object.entries(raw)) {
+      const key = String(rawName || '').trim().toLowerCase()
+      if (!key || !item) continue
+      customPricing[key] = {
+        prompt_per_1m: item.prompt_per_1m != null ? String(item.prompt_per_1m) : '',
+        completion_per_1m: item.completion_per_1m != null ? String(item.completion_per_1m) : '',
+      }
+    }
+  }
+  ensurePricingRowEntries()
+}
+
+const catalogByLower = computed<Record<string, { prompt_per_1m?: string; completion_per_1m?: string }>>(() => {
+  const out: Record<string, { prompt_per_1m?: string; completion_per_1m?: string }> = {}
+  const models = defaultPricingCatalog.value?.models || {}
+  for (const [name, entry] of Object.entries(models)) {
+    if (!entry) continue
+    out[name.trim().toLowerCase()] = entry
+  }
+  return out
+})
+
+function pricePlaceholder(name: string, field: 'prompt_per_1m' | 'completion_per_1m'): string {
+  const entry = catalogByLower.value[name.trim().toLowerCase()]
+  const val = entry ? entry[field] : undefined
+  if (val !== undefined && val !== null && String(val).trim() !== '') {
+    return `默认 ${val} 元/百万`
+  }
+  return '留空按未定价处理，填 0 视为免费'
+}
+
+function buildCustomPricingPayload(): Record<string, ModelCustomPricingItem> {
+  const payload: Record<string, ModelCustomPricingItem> = {}
+  for (const row of pricingRows.value) {
+    const entry = customPricing[row.key]
+    const promptVal = (entry?.prompt_per_1m || '').trim()
+    const completionVal = row.embeddingOnly ? '' : (entry?.completion_per_1m || '').trim()
+    if (!promptVal && !completionVal) continue
+    const item: ModelCustomPricingItem = {}
+    if (promptVal) item.prompt_per_1m = promptVal
+    if (completionVal) item.completion_per_1m = completionVal
+    payload[row.name] = item
+  }
+  return payload
+}
 
 interface EndpointPreset {
   /** 模板标识：仅前端用于选中高亮与回显匹配，不提交后端 */
@@ -126,6 +229,8 @@ function applyPreset(p: EndpointPreset): void {
   form.model_embedding = p.model_embedding || ''
   form.supports_reasoning_effort = p.supports_reasoning_effort
   form.supports_vision = Boolean(p.supports_vision)
+  clearCustomPricing()
+  ensurePricingRowEntries()
 }
 
 async function fetchConfig(): Promise<void> {
@@ -137,6 +242,7 @@ async function fetchConfig(): Promise<void> {
     meta.api_key_last4 = res.api_key_last4 || ''
     meta.api_key_masked = res.api_key_masked || ''
     meta.updated_at = res.updated_at
+    defaultPricingCatalog.value = res.default_pricing_catalog || {}
     if (res.configured) {
       form.base_url = res.base_url
       form.model_flash = res.model_flash
@@ -144,8 +250,11 @@ async function fetchConfig(): Promise<void> {
       form.model_embedding = (res.model_embedding || '').trim()
       form.supports_reasoning_effort = res.supports_reasoning_effort
       form.supports_vision = Boolean(res.supports_vision)
+      setCustomPricingFromServer(res.custom_pricing)
       const matched = PRESETS.find((p) => p.base_url === res.base_url)
       selectedKey.value = matched ? matched.key : 'custom'
+    } else {
+      setCustomPricingFromServer({})
     }
   } finally {
     loading.value = false
@@ -171,13 +280,16 @@ async function handleSave(): Promise<void> {
       model_embedding: form.model_embedding.trim(),
       supports_reasoning_effort: form.supports_reasoning_effort,
       supports_vision: Boolean(form.supports_vision),
+      custom_pricing: buildCustomPricingPayload(),
     })
     meta.configured = res.configured
     meta.api_key_last4 = res.api_key_last4
     meta.api_key_masked = res.api_key_masked
     meta.updated_at = res.updated_at
+    defaultPricingCatalog.value = res.default_pricing_catalog || defaultPricingCatalog.value
     form.model_embedding = (res.model_embedding || '').trim()
     form.supports_vision = Boolean(res.supports_vision)
+    setCustomPricingFromServer(res.custom_pricing)
     form.api_key = ''
     ElMessage.success(`模型配置已加密保存（当前密钥尾号：${res.api_key_last4}）`)
   } finally {
@@ -201,6 +313,7 @@ async function handleTest(): Promise<void> {
       model_embedding: form.model_embedding.trim() || undefined,
       supports_reasoning_effort: form.supports_reasoning_effort,
       supports_vision: Boolean(form.supports_vision),
+      custom_pricing: buildCustomPricingPayload(),
     })
     const latency = res.latency_ms ?? 0
     const embOk = typeof res.embedding_ok === 'boolean' ? res.embedding_ok : null
@@ -245,6 +358,7 @@ async function handleUnbind(): Promise<void> {
     meta.api_key_last4 = ''
     meta.api_key_masked = ''
     form.api_key = ''
+    setCustomPricingFromServer({})
     testResult.value = null
     ElMessage.success('已解绑个人模型配置，恢复使用系统默认网关')
   } finally {
@@ -347,6 +461,47 @@ onMounted(() => {
             仅当所填模型为多模态视觉模型（如 GLM-4V / Qwen-VL / GPT-4o）时开启；未开启或上游不支持时自动降级为离线文字识别模式
           </span>
         </el-form-item>
+
+        <div class="pricing-block">
+          <div class="pricing-hd">
+            <span class="pricing-title">模型参考单价配置（选填，单位：元 / 百万 Tokens）</span>
+            <span class="pricing-sub">
+              留空回退系统默认价，填 0 计为免费模型；仅对保存后的新调用生效，不影响历史用量账本
+            </span>
+          </div>
+          <div v-if="pricingRows.length === 0" class="field-sub-tip">请先填写上方模型名称</div>
+          <div v-else class="pricing-rows">
+            <div v-for="row in pricingRows" :key="row.key" class="pricing-row">
+              <div class="pricing-model" :title="row.name">
+                <span class="pricing-model-name mono-num">{{ row.name }}</span>
+                <span v-if="row.embeddingOnly" class="pricing-role-tag">向量模型</span>
+              </div>
+              <div class="pricing-field">
+                <span class="pricing-field-lbl">输入单价（元 / 百万 Tokens）</span>
+                <el-input
+                  v-model.trim="customPricing[row.key].prompt_per_1m"
+                  inputmode="decimal"
+                  autocomplete="off"
+                  :placeholder="pricePlaceholder(row.name, 'prompt_per_1m')"
+                />
+              </div>
+              <div class="pricing-field">
+                <span class="pricing-field-lbl">输出单价（元 / 百万 Tokens）</span>
+                <el-input
+                  v-model.trim="customPricing[row.key].completion_per_1m"
+                  inputmode="decimal"
+                  autocomplete="off"
+                  :disabled="row.embeddingOnly"
+                  :placeholder="
+                    row.embeddingOnly
+                      ? '向量模型默认输出为 0'
+                      : pricePlaceholder(row.name, 'completion_per_1m')
+                  "
+                />
+              </div>
+            </div>
+          </div>
+        </div>
 
         <div
           v-if="testResult"
@@ -570,6 +725,92 @@ onMounted(() => {
   line-height: 1.5;
 }
 
+.pricing-block {
+  margin: 4px 0 16px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border-line);
+  background: var(--bg-subtle);
+}
+
+.pricing-hd {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-bottom: 10px;
+}
+
+.pricing-title {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--txt-strong);
+}
+
+.pricing-sub {
+  font-size: 11.5px;
+  color: var(--txt-muted);
+  line-height: 1.5;
+}
+
+.pricing-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pricing-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  align-items: end;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid var(--border-line);
+}
+
+.pricing-model {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-bottom: 8px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--txt-strong);
+}
+
+.pricing-model-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pricing-role-tag {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--brand-soft, #eff6ff);
+  border: 1px solid #dbeafe;
+  color: var(--brand, #1d4ed8);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.pricing-field {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pricing-field-lbl {
+  font-size: 11px;
+  color: var(--txt-sec);
+  font-weight: 600;
+}
+
 .ms-actions {
   display: flex;
   gap: 10px;
@@ -762,5 +1003,44 @@ onMounted(() => {
   flex: 1;
   min-width: 0;
   word-break: break-word;
+}
+
+@media (max-width: 768px) {
+  .ms-card {
+    padding: 16px 14px;
+  }
+
+  .ms-header {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .two-col {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+
+  .ms-actions {
+    flex-wrap: wrap;
+  }
+
+  .provider-tag {
+    margin-left: 0;
+  }
+
+  .switch-tip {
+    display: block;
+    margin-left: 0;
+    margin-top: 4px;
+  }
+
+  .pricing-row {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .pricing-model {
+    padding-bottom: 0;
+  }
 }
 </style>

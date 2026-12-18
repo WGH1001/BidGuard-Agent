@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import time
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -16,6 +16,7 @@ from backend.models import (
     UserModelConfig,
     ensure_user_model_configs_columns,
     ensure_user_model_configs_e44_columns,
+    ensure_user_model_configs_e55_columns,
 )
 from backend.schemas import (
     ModelConfigOut,
@@ -26,6 +27,7 @@ from backend.schemas import (
 from backend.utils.crypto import decrypt_api_key, encrypt_api_key, mask_api_key_last4
 from core.llm_gateway import (
     build_client_from_user_config,
+    get_effective_pricing_catalog,
     is_inner_model_url_allowed,
     is_strict_inner_model_only,
 )
@@ -73,16 +75,59 @@ def _validate_base_url(raw_url: str) -> str:
     return normalized_url
 
 
+def _build_default_pricing_catalog() -> dict[str, Any]:
+    """E55：返回 config/models.yaml 参考单价表（元 / 百万 Tokens），异常兜底空模型表。"""
+    try:
+        catalog = get_effective_pricing_catalog()
+        if isinstance(catalog, dict):
+            return catalog
+    except Exception:
+        pass
+    return {'currency': 'CNY', 'unit': 'per_1m_tokens', 'models': {}}
+
+
+def _normalize_custom_pricing_map(raw: Any) -> dict[str, dict[str, str]]:
+    """E55：清洗库内/请求中的自定义单价映射，剔除空条目并对单边缺失补 '0'。"""
+    out: dict[str, dict[str, str]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for raw_name, item in raw.items():
+        name = str(raw_name or '').strip()
+        if not name:
+            continue
+        if isinstance(item, dict):
+            p_in = item.get('prompt_per_1m')
+            p_out = item.get('completion_per_1m')
+        else:
+            p_in = getattr(item, 'prompt_per_1m', None)
+            p_out = getattr(item, 'completion_per_1m', None)
+        p_in_s = str(p_in).strip() if p_in is not None else ''
+        p_out_s = str(p_out).strip() if p_out is not None else ''
+        if not p_in_s and not p_out_s:
+            continue
+        out[name] = {
+            'prompt_per_1m': p_in_s or '0',
+            'completion_per_1m': p_out_s or '0',
+        }
+        if len(out) >= 16:
+            break
+    return out
+
+
 def _row_to_out(row: Optional[UserModelConfig]) -> ModelConfigOut:
+    default_catalog = _build_default_pricing_catalog()
     if row is None:
-        return ModelConfigOut(configured=False)
+        return ModelConfigOut(configured=False, default_pricing_catalog=default_catalog)
     try:
         plain_key = decrypt_api_key(row.api_key_encrypted)
     except Exception:
-        return ModelConfigOut(configured=False)
+        return ModelConfigOut(configured=False, default_pricing_catalog=default_catalog)
 
     clean_k = plain_key.strip()
     last4 = clean_k[-4:] if len(clean_k) >= 4 else clean_k
+    stored_custom = _normalize_custom_pricing_map(
+        getattr(row, 'custom_pricing_json', None) or {}
+    )
     return ModelConfigOut(
         configured=True,
         base_url=row.base_url or '',
@@ -93,6 +138,8 @@ def _row_to_out(row: Optional[UserModelConfig]) -> ModelConfigOut:
         model_embedding=str(getattr(row, 'model_embedding', None) or '').strip(),
         supports_reasoning_effort=bool(row.supports_reasoning_effort),
         supports_vision=bool(getattr(row, 'supports_vision', False)),
+        custom_pricing=stored_custom,
+        default_pricing_catalog=default_catalog,
         updated_at=row.updated_at.isoformat() if row.updated_at else None,
     )
 
@@ -196,6 +243,7 @@ def get_my_model_config(
     """获取当前登录用户的模型配置（仅回显 configured: true 与尾四位，绝不返回明文 Key）。"""
     ensure_user_model_configs_columns(db.get_bind())
     ensure_user_model_configs_e44_columns(db.get_bind())
+    ensure_user_model_configs_e55_columns(db.get_bind())
     uid = current_user.get('id')
     if uid is None:
         return ModelConfigOut(configured=False)
@@ -214,6 +262,7 @@ def save_my_model_config(
     """保存或更新当前用户的模型配置（经 backend/utils/crypto.py 加密落库）。"""
     ensure_user_model_configs_columns(db.get_bind())
     ensure_user_model_configs_e44_columns(db.get_bind())
+    ensure_user_model_configs_e55_columns(db.get_bind())
     uid = int(current_user.id)
     base_url = _validate_base_url(body.base_url)
     flash = body.model_flash.strip()
@@ -232,6 +281,13 @@ def save_my_model_config(
             )
         cipher = row.api_key_encrypted
 
+    if body.custom_pricing is None:
+        custom_pricing_clean = _normalize_custom_pricing_map(
+            getattr(row, 'custom_pricing_json', None) or {}
+        ) if row is not None else {}
+    else:
+        custom_pricing_clean = _normalize_custom_pricing_map(body.custom_pricing)
+
     if row is None:
         row = UserModelConfig(
             user_id=uid,
@@ -240,6 +296,7 @@ def save_my_model_config(
             model_flash=flash,
             model_flagship=flagship,
             model_embedding=embedding,
+            custom_pricing_json=dict(custom_pricing_clean),
             supports_reasoning_effort=bool(body.supports_reasoning_effort),
             supports_vision=bool(body.supports_vision),
         )
@@ -250,6 +307,7 @@ def save_my_model_config(
         row.model_flash = flash
         row.model_flagship = flagship
         row.model_embedding = embedding
+        row.custom_pricing_json = dict(custom_pricing_clean)
         row.supports_reasoning_effort = bool(body.supports_reasoning_effort)
         row.supports_vision = bool(body.supports_vision)
 
@@ -266,6 +324,7 @@ def save_my_model_config(
             'base_url': base_url,
             'model_flash': flash,
             'model_embedding': embedding or '',
+            'custom_pricing_models': len(custom_pricing_clean),
         },
     )
     return _row_to_out(row)
@@ -278,6 +337,9 @@ def delete_my_model_config(
     db: Session = Depends(get_db),
 ) -> OkResponse:
     """清除当前用户的自定义模型配置。"""
+    ensure_user_model_configs_columns(db.get_bind())
+    ensure_user_model_configs_e44_columns(db.get_bind())
+    ensure_user_model_configs_e55_columns(db.get_bind())
     uid = int(current_user.id)
     row = db.query(UserModelConfig).filter_by(user_id=uid).first()
     if row is not None:
@@ -302,6 +364,7 @@ def test_model_config_connection(
     """两段式验证模型配置连通性并统计毫秒延迟（优先 GET /models 验鉴权与模型名；若 404/405 则回退最小 chat 请求）。"""
     ensure_user_model_configs_columns(db.get_bind())
     ensure_user_model_configs_e44_columns(db.get_bind())
+    ensure_user_model_configs_e55_columns(db.get_bind())
     uid = int(current_user.id)
     base_url = _validate_base_url(body.base_url)
     flash = body.model_flash.strip()

@@ -644,8 +644,11 @@ reformat_docx_document(
 ```python
 # core/llm_gateway.py —— 仅新增只读定价表、Decimal 精算与可选 usage_hook 回调（严禁改动 E40 脱敏与内网锁）
 get_effective_pricing_catalog() -> dict[str, Any]
-# 合并 config/models.yaml 各环境 pricing（prod 优先，忽略 currency 键，异常读盘兜底空表），
-# 单价一律经 Decimal(str(val)) 转换，返回 {'currency': 'CNY', 'models': {model_name: {'prompt': str, 'completion': str}}}（单位：每千 Tokens）
+# E54/E55：合并 config/models.yaml 各环境 pricing（prod 优先，忽略 currency/unit 元信息键，异常读盘兜底空表）；
+# 统一归一化为元 / 百万 Tokens，返回
+# {'currency': 'CNY', 'unit': 'per_1m_tokens', 'models': {model_name: {
+#     'prompt_per_1m': str, 'completion_per_1m': str, 'prompt': str, 'completion': str}}}
+# 其中 prompt/completion 为旧千 Token 兼容键（per_1m / 1000）；数字经 Decimal 去尾零格式化（零值 '0'，禁科学计数法）
 
 LLMClient.__init__(
     self,
@@ -657,6 +660,40 @@ LLMClient.set_usage_hook(cb: Optional[Callable[[dict[str, Any]], None]]) -> None
 # total_usage() 在 with self._lock: 内深拷贝 by_model 返回，保持既有 prompt_tokens/completion_tokens/cost/calls/privacy_* 字段并新增
 # total_tokens / cost_decimal / currency / priced_calls / unpriced_calls / by_model；
 # chat_stream() 在字符估算覆盖 None 前记录 usage_estimated；usage_hook 在释放锁后于 try...except 内调用
+```
+
+### 1.19 E55 · 自定义模型单价与元 / 百万 Token 口径（`core/llm_gateway.py` & `backend/`）
+
+```python
+build_client_from_user_config(
+    base_url: str,
+    api_key: str,
+    model_flash: str,
+    model_flagship: Optional[str] = None,
+    supports_reasoning_effort: bool = False,
+    model_embedding: Optional[str] = None,
+    supports_vision: bool = False,
+    custom_pricing: Optional[dict[str, Any]] = None,   # E55：置于参数列表末尾，兼容既有位置参数调用
+) -> LLMClient
+# custom_pricing 形如 {'模型名': {'prompt_per_1m': '1.5', 'completion_per_1m': '6'}}（元/百万 Tokens，字符串化 Decimal）；
+# 写入 env_config['pricing'] 并置 env_config['pricing_fallback_to_catalog'] = True；
+# LLMClient 保存 self._pricing_fallback_to_catalog 并在 _calc_and_record_usage() 中透传给
+# _resolve_model_pricing(pricing_map, model_name, *, fallback_to_catalog=False)：
+#   1) 实例 pricing_map 大小写不敏感命中（忽略 currency/unit 元信息键）；
+#   2) 无实例模型，或 fallback_to_catalog=True 且实例未命中时回查 config/models.yaml 默认参考价；
+#   3) 均未命中返回未定价；计费公式 ((pt*p_in_1m + ct*p_out_1m) / 1_000_000).quantize('0.000001', ROUND_HALF_UP)
+# _parse_pricing_entry 新口径 prompt_per_1m/completion_per_1m 至少一侧为合法非空 Decimal 时优先，否则旧键 prompt/completion × 1000
+# 严禁触碰 E40 脱敏出口与 STRICT_INNER_MODEL_ONLY 内网锁逻辑
+
+ensure_user_model_configs_e55_columns(bind_or_conn, *, auto_commit=True) -> list[str]
+# backend/models.py：老库 user_model_configs 平滑补齐 custom_pricing_json JSON 列（不合并进 E24/E44 ensure；总表数仍 15）；
+# 同时挂入 Base.metadata after_create 与 apply_sqlite_pragmas()；旧行读出 None 须由调用方以 `or {}` 防御
+# ModelCustomPricingItem(prompt_per_1m: Optional[str], completion_per_1m: Optional[str])：空串视为 None，拒绝 NaN/Inf/负值/超 6 位小数/超 100000；
+# ModelConfigUpsertRequest.custom_pricing: Optional[dict[str, ModelCustomPricingItem]] = None（None 保留旧值，显式字典含 {} 覆盖），
+# 模型名去空白、键长 <=128、最多 16 键；ModelConfigOut 新增 custom_pricing 与 default_pricing_catalog（configured=False 也返回）；
+# GET/PUT/POST /test/DELETE /api/model-config 与 worker.resolve_effective_llm_client 查询前均调用 ensure_user_model_configs_e55_columns；
+# GET /api/reports/usage-summary 与 LlmUsageModelItemOut 新增 pricing_unit='per_1m_tokens' 与
+# pricing_source: 'catalog'（在 models.yaml）/ 'custom'（不在 catalog 且 priced_calls>0）/ 'unpriced'，unit 单价改读 prompt_per_1m/completion_per_1m
 ```
 
 ---
@@ -676,7 +713,7 @@ LLMClient.set_usage_hook(cb: Optional[Callable[[dict[str, Any]], None]]) -> None
 | 6 | `company_certificates` | 企业证照效期台账 | `tenant_id`、`cert_name`、`cert_no`、`valid_until`(Date)、`is_long_term`(Boolean, 默认 False)、`warn_days`(默认 30)、`remark`、`attachment_name`、`attachment_path`、`attachment_size` |
 | 7 | `qa_sessions` | F7 追问会话持久化 | `tenant_id`、`user_id`、`task_id`(可空 FK)、`title`、`tender_path`、`bid_path`、`messages_json`、`attachments_json` |
 | 8 | `audit_logs` | 安全审计留痕 | `tenant_id`、`user_id`、`action`、`target`、`detail_json`、`ip` |
-| 9 | `user_model_configs` | 用户级自定义模型配置 | `user_id`(唯一 FK)、`base_url`、`api_key_encrypted`、`model_flash`、`model_flagship`、`model_embedding`(可空，E44 复用主 URL/Key)、`supports_reasoning_effort`(bool)、`supports_vision`(bool) |
+| 9 | `user_model_configs` | 用户级自定义模型配置 | `user_id`(唯一 FK)、`base_url`、`api_key_encrypted`、`model_flash`、`model_flagship`、`model_embedding`(可空，E44 复用主 URL/Key)、`custom_pricing_json`(JSON，E55 用户自定义模型单价，元/百万 Tokens)、`supports_reasoning_effort`(bool)、`supports_vision`(bool) |
 | 10 | `regulation_laws` | E4 招投标法规主表 | `name`（唯一《...》全称）、`issuing_body`、`effective_date`、`source_url`、`article_count`、`content_hash`、`fetched_at`、`is_seed`(bool) |
 | 11 | `regulation_articles` | E4 法规条文表 | `law_id` FK(级联删除)、`article_no`("第X条")、`article_title`(可空)、`content`(Text)、`content_hash`、`UNIQUE(law_id, article_no)` |
 | 12 | `similarity_reports` | E36/E38/E51 多标书交叉比对报告 | `tenant_id`、`user_id`、`title`、`status`、`progress`、`stage_detail`、`error_msg`、`tender_filename`、`tender_path`、`bidders_json`、`pair_matrix_json`、`findings_json`、`ai_review_json`、`custom_keywords_json`、`analysis_meta_json`、`max_similarity_pct`(Numeric 5,2)、`risk_level`(low/medium/high)、`started_at`、`finished_at` |
@@ -765,3 +802,4 @@ LLMClient.set_usage_hook(cb: Optional[Callable[[dict[str, Any]], None]]) -> None
 | 2026-12-09 | E52 技术指标图文强绑定与偏离表动态页码卡：`core/indicator_library.py` 新增按 `tenant_id` 隔离的指标截图仓（`data/indicator_media/{tenant_id}/`，`jpeg->jpg` 归一、`caption`/`feature_tags` 强制过 `_BID_MONEY_RE` 防造假锁、`attach_indicator_media` / `list_indicator_media_for_tenant` / `delete_indicator_media` / `purge_indicator_entry_media` / `resolve_indicator_media_file`）并扩展 `IndicatorLibraryProvider`/`get_biz_line_indicator_overview`/`list_indicator_lines` 接收 `tenant_id`/`media_dir`；`core/bid_composer.py` 新增 `bid_role`（`'main'|'backup'`）、第五部分挂载 `media_candidates`（默认 `selected=False` 防盲插，确定性嵌图带图题或留占位槽，暗标严禁嵌图）、在 `s5_blocks` 构建且完成 `_san()` 脱敏后映射 `s4_blocks` 偏离表目标章节与 `bg_resp_NNN` 书签，以及 `export_composed_bid_docx`/`_export_with_company_template` 新增 `tenant_id`/`media_dir` 参数、扫描现有 `w:bookmarkStart/End` 最大整型 `w:id` 从 `max_id+1` 注入成对书签、偏离表第 6 列写入原生 `PAGEREF` 域及 `settings.xml` `<w:updateFields w:val="true"/>`；`backend/routers/composer.py` + `schemas.py` 开放登录态租户媒体上传删除拉取端点、管理员全局删条跨租户清孤儿媒体、草稿 `PUT /media-selections`（深拷贝+`flag_modified`+清缓存）及 `/download` 按需重导内存回填 `CompanyCertificate.attachment_path`（`hide_media` 跳过）；前端 `types.ts`/`index.ts`/`RulesAndCertsView.vue`/`BidComposerView.vue` 完成自助截图管理、主副标切换、选图确认与偏离表正文引用展示 | 实现 + 验收 |
 | 2026-12-10 | E53 百页合标动态排版引擎卡：新增 `core/doc_formatter.py`（阶段 A：`parse_cn_or_pt_font_size`/`normalize_doc_layout_spec`/`locate_format_spec_windows`/`extract_tender_layout_spec`，`.docx`/`.pdf`/`.txt` `ocr_images=False` 抽取+`verify_quote` 溯源+国标/通用预设回退；阶段 B：`reformat_docx_document` 纯确定性 OOXML 全书无损重排，清除 `*Theme` 主题字体属性并跳过图片/公式/域控制 Run、七重保护白名单与两级保守标题识别、非破坏性 `blind_mode_strip`+合规告警、原件逐字节只读、同目录临时文件 `os.replace` 原子写盘及剔除新插 `TOC` 的自洽 `integrity_check`）；`backend/schemas.py` + `backend/routers/composer.py` + `backend/main.py` 挂载零建表 `/api/composer/format/*` 6 端点（`extract-spec` 支持 `.docx`/`.pdf`/`.txt`，`apply` 严格 `.docx` `PK\x03\x04` 防护与 `elapsed_ms`，`jobs` 倒序返回、24h TTL 与 `lifespan` 清理、租户隔离+`AuditLog`）；前端 `types.ts`/`index.ts` 扩展及独立子组件 `BidReformatPanel.vue`（挂入 `BidComposerView.vue` Tab 3，`components.d.ts` 同步声明） | 实现 + 验收 |
 | 2026-12-14 | E54 全链路 Token 用量与参考成本统计卡：`core/llm_gateway.py` 新增 `get_effective_pricing_catalog`（`Decimal(str)` 读 `config/models.yaml`、`prod` 优先、异常兜底空表）、`_resolve_model_pricing`（大小写不敏感匹配）、`LLMClient(..., usage_hook=None)` / `set_usage_hook`（锁内赋读、锁外执行）、`total_usage()` 锁内深拷贝 `by_model` 及 `chat_stream()` 估算前标记 `usage_estimated`（严禁触碰 E40 脱敏与内网锁）；`backend/models.py` + `database.py` 新增第 15 表 `llm_usage_logs`（`passive_deletes=True`、`Numeric(12,6)` 未定价存 `NULL`）；`backend/worker.py` 新增 `_USAGE_DB_WRITE_LOCK`（仅 SQLite 加锁 + `20ms/50ms` 重试）、预绑 `db_bind` 独立短 `Session`、`_reset_task_for_rerun` 置空 `llm_usage_json` 与三终态安全回填；8 组业务路由透传 `tenant_id`/`module`/`target_id`；`backend/routers/reports.py` + `schemas.py` 新增 `require_admin` 的 `GET /api/reports/usage-summary` 与 `GET /api/reports/usage-logs/export`（UTF-8 BOM CSV 防注入、`export_llm_usage` 审计）；前端 `types.ts`/`index.ts`（`reportsApi`）、`UsageCostPanel.vue`、`ReportsAndAuditView.vue`（3 页签 + `<=768px` E50 断点）与 `CheckDetailView.vue`（`useAuthStore` 分级 Token 角标 + 窄屏溢出防护） | 实现 + 验收 |
+| 2026-12-18 | E55 自定义模型单价配置与百万 Token 计价口径升级卡：`config/models.yaml` 单价表切换为 `unit: per_1m_tokens` + `prompt_per_1m`/`completion_per_1m` 并对齐注释；`core/llm_gateway.py` `_parse_pricing_entry()` 新口径优先/旧千 Token 键 ×1000 兼容、`get_effective_pricing_catalog()` 三路径统一含 `unit` 与去尾零格式化及旧键兼容、`_resolve_model_pricing(..., fallback_to_catalog=False)` 三层优先级且忽略 `currency`/`unit` 元信息键、`build_client_from_user_config(..., custom_pricing=None)` 末尾可选参数与 `LLMClient._pricing_fallback_to_catalog` 接线（严禁触碰 E40 脱敏与内网锁）；`backend/models.py` 为 `UserModelConfig` 新增 `custom_pricing_json`（保持 15 表）与独立 `ensure_user_model_configs_e55_columns`（挂 after_create 与 `apply_sqlite_pragmas`）；`backend/schemas.py` 新增 `ModelCustomPricingItem` 严格校验、`ModelConfigUpsertRequest.custom_pricing` Optional 保留/覆盖语义、`ModelConfigOut.custom_pricing`/`default_pricing_catalog`、`LlmUsageModelItemOut.pricing_source`/`pricing_unit` 与三处统一免责声明；`backend/routers/model_config.py` GET/PUT/POST test/DELETE 均迁移补列并回显、`backend/worker.py` 透传自定义单价、`backend/routers/reports.py` 单价列改读每百万键并输出三态 `pricing_source`；前端 `types.ts` 补 `ModelPricingCatalog`/`ModelCustomPricingItem` 等类型、`ModelSettingsView.vue` 新增动态模型单价区块（大小写不敏感去重与默认价 placeholder、fetch 回填/preset 清旧键/保存裁剪、`<=768px` 移动端断点，零新增 Element Plus 组件）、`UsageCostPanel.vue` 更新「元 / 百万 Tokens」表头与自定义单价标签；新增 `tests/test_e55_custom_pricing_and_per_1m.py` | 实现 + 验收 |

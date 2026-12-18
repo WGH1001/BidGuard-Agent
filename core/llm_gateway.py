@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""T5 / T60 / E12 / E22 / E24 模型网关 [Gemini-Flash] —— 业务代码与模型/部署形态之间的唯一隔断层
+"""T5 / T60 / E12 / E22 / E24 / E55 模型网关 [Gemini-Flash] —— 业务代码与模型/部署形态之间的唯一隔断层
 
-实现规格（签名不得修改）：
+实现规格（既有签名不得破坏）：
     get_llm_client(env=None) -> LLMClient
-    build_client_from_user_config(base_url, api_key, model_flash, model_flagship=None, supports_reasoning_effort=False, model_embedding=None, supports_vision=False) -> LLMClient
+    build_client_from_user_config(base_url, api_key, model_flash, model_flagship=None, supports_reasoning_effort=False, model_embedding=None, supports_vision=False, custom_pricing=None) -> LLMClient
     encode_image_for_vlm(file_path, max_edge=2048, target_bytes=2*1024*1024) -> dict
     LLMClient.chat(messages, model_tier='flagship', max_tokens=None, reasoning_effort=None, temperature=None) -> LLMResponse
     LLMClient.chat_stream(messages, model_tier='flagship', max_tokens=None) -> Iterator[dict]
@@ -259,8 +259,9 @@ def build_client_from_user_config(
     supports_reasoning_effort: bool = False,
     model_embedding: Optional[str] = None,
     supports_vision: bool = False,
+    custom_pricing: Optional[dict[str, Any]] = None,
 ) -> 'LLMClient':
-    """T60 / E12 / E24 根据用户级自定义配置构造 LLMClient 实例（不改既有 get_llm_client 签名）。
+    """T60 / E12 / E24 / E55 根据用户级自定义配置构造 LLMClient 实例（不改既有 get_llm_client 签名）。
 
     Args:
         base_url: OpenAI 兼容接口地址（如 https://api.deepseek.com/v1）。
@@ -271,6 +272,8 @@ def build_client_from_user_config(
         model_embedding: 可选向量模型名（E12：配置后激活 L2 混合检索 Rerank；
             缺省 None = 不配置向量模型，检索自动停留 Level 1）。
         supports_vision: E24 是否支持 OpenAI 多模态 image_url 视觉输入（缺省 False）。
+        custom_pricing: E55 用户自定义模型单价（元 / 百万 Tokens，键为模型名，值为含
+            prompt_per_1m / completion_per_1m 的字典）；缺省 None 表示无自定义单价。
     """
     if not base_url or not str(base_url).strip():
         raise ValueError("base_url 不能为空")
@@ -293,13 +296,18 @@ def build_client_from_user_config(
     if model_embedding and str(model_embedding).strip():
         models_cfg['embedding'] = str(model_embedding).strip()
 
+    pricing_cfg: dict[str, Any] = (
+        copy.deepcopy(custom_pricing) if isinstance(custom_pricing, dict) else {}
+    )
     env_config = {
         'provider': 'user_custom',
         'base_url': str(base_url).strip().rstrip('/'),
         'models': models_cfg,
         'chat_options': chat_options,
         'supports_vision': bool(supports_vision),
-        'pricing': {},
+        'pricing': pricing_cfg,
+        # E55：实例含部分自定义单价时，未自定义模型仍可回退 config/models.yaml 预设参考价
+        'pricing_fallback_to_catalog': True,
     }
     client = LLMClient(env_config, str(api_key).strip())
     client.supports_reasoning_effort = bool(supports_reasoning_effort)
@@ -492,35 +500,71 @@ def _to_non_negative_decimal(raw_val: Any) -> Optional[Decimal]:
     return dec
 
 
+_PRICING_META_KEYS = frozenset({'currency', 'unit'})
+_PRICING_UNIT_PER_1M = 'per_1m_tokens'
+
+
+def _format_decimal_trimmed(dec: Decimal) -> str:
+    """E55：Decimal 转非科学计数法字符串并去除多余尾零（零值固定返回 '0'）。"""
+    if dec == 0:
+        return '0'
+    text = format(dec, 'f')
+    if '.' in text:
+        text = text.rstrip('0').rstrip('.')
+    return text or '0'
+
+
 def _parse_pricing_entry(raw_entry: Any) -> Optional[tuple[Decimal, Decimal]]:
+    """E55：解析单模型单价条目，统一返回 (输入, 输出) 元 / 百万 Tokens 的 Decimal 元组。
+
+    优先新口径 prompt_per_1m / completion_per_1m（仅当至少一侧为合法非空 Decimal 时生效）；
+    否则回落旧千 Token 键 prompt / completion 并乘以 1000 归一为每百万单价。
+    """
     if not isinstance(raw_entry, dict):
         return None
+    new_in = _to_non_negative_decimal(raw_entry.get('prompt_per_1m'))
+    new_out = _to_non_negative_decimal(raw_entry.get('completion_per_1m'))
+    if new_in is not None or new_out is not None:
+        return (
+            new_in if new_in is not None else Decimal('0'),
+            new_out if new_out is not None else Decimal('0'),
+        )
     p_in = _to_non_negative_decimal(raw_entry.get('prompt'))
     p_out = _to_non_negative_decimal(raw_entry.get('completion'))
     if p_in is None and p_out is None:
         return None
-    return (p_in if p_in is not None else Decimal('0'), p_out if p_out is not None else Decimal('0'))
+    scale = Decimal('1000')
+    return (
+        (p_in if p_in is not None else Decimal('0')) * scale,
+        (p_out if p_out is not None else Decimal('0')) * scale,
+    )
 
 
 def get_effective_pricing_catalog() -> dict[str, Any]:
-    """E54：从 config/models.yaml 只读合并各环境参考单价（prod 优先，单位：每千 Tokens）。"""
+    """E54 / E55：从 config/models.yaml 只读合并各环境参考单价（prod 优先，单位：元 / 百万 Tokens）。"""
     default_currency = 'CNY'
+    empty_catalog = {
+        'currency': default_currency,
+        'unit': _PRICING_UNIT_PER_1M,
+        'models': {},
+    }
     merged_models: dict[str, dict[str, str]] = {}
     cf_to_canonical: dict[str, str] = {}
     try:
         with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
             cfg = yaml.safe_load(f) or {}
     except Exception:
-        return {'currency': default_currency, 'models': {}}
+        return dict(empty_catalog)
 
     envs = cfg.get('envs') if isinstance(cfg, dict) else None
     if not isinstance(envs, dict):
-        return {'currency': default_currency, 'models': {}}
+        return dict(empty_catalog)
 
     ordered_env_names = [k for k in envs.keys() if k != 'prod']
     if 'prod' in envs:
         ordered_env_names.append('prod')
 
+    thousand = Decimal('1000')
     for env_name in ordered_env_names:
         env_cfg = envs.get(env_name)
         if not isinstance(env_cfg, dict):
@@ -533,7 +577,7 @@ def get_effective_pricing_catalog() -> dict[str, Any]:
             default_currency = raw_cur.strip().upper()[:12]
         for k, v in p_map.items():
             key_str = str(k or '').strip()
-            if not key_str or key_str.lower() == 'currency':
+            if not key_str or key_str.lower() in _PRICING_META_KEYS:
                 continue
             parsed = _parse_pricing_entry(v)
             if parsed is None:
@@ -545,18 +589,31 @@ def get_effective_pricing_catalog() -> dict[str, Any]:
                 merged_models.pop(prev_key, None)
             cf_to_canonical[key_cf] = key_str
             merged_models[key_str] = {
-                'prompt': format(p_in, 'f'),
-                'completion': format(p_out, 'f'),
+                'prompt_per_1m': _format_decimal_trimmed(p_in),
+                'completion_per_1m': _format_decimal_trimmed(p_out),
+                'prompt': _format_decimal_trimmed(p_in / thousand),
+                'completion': _format_decimal_trimmed(p_out / thousand),
             }
 
-    return {'currency': default_currency, 'models': merged_models}
+    return {
+        'currency': default_currency,
+        'unit': _PRICING_UNIT_PER_1M,
+        'models': merged_models,
+    }
 
 
 def _resolve_model_pricing(
     pricing_map: dict,
     model_name: str,
+    *,
+    fallback_to_catalog: bool = False,
 ) -> tuple[Optional[Decimal], Optional[Decimal], bool, str]:
-    """E54：大小写不敏感匹配模型单价；实例 pricing 为空时回查全局 models.yaml 定价表。"""
+    """E54 / E55：大小写不敏感匹配模型单价（元 / 百万 Tokens），支持三层优先级回退。
+
+    1. 实例 pricing_map 命中；
+    2. 无实例模型，或 fallback_to_catalog=True 且实例未命中时回查 config/models.yaml；
+    3. 均未命中返回未定价。
+    """
     target_name = str(model_name or '').strip()
     target_cf = target_name.lower()
 
@@ -567,15 +624,15 @@ def _resolve_model_pricing(
         currency = raw_cur.strip().upper()[:12]
 
     def _lookup_in_map(m: dict[str, Any]) -> Optional[tuple[Decimal, Decimal]]:
-        if not target_name:
+        if not target_name or target_cf in _PRICING_META_KEYS:
             return None
-        if target_name in m and target_cf != 'currency':
+        if target_name in m and target_cf not in _PRICING_META_KEYS:
             parsed = _parse_pricing_entry(m.get(target_name))
             if parsed is not None:
                 return parsed
         for k, v in m.items():
             ks = str(k or '').strip().lower()
-            if ks == 'currency' or ks != target_cf:
+            if ks in _PRICING_META_KEYS or ks != target_cf:
                 continue
             parsed = _parse_pricing_entry(v)
             if parsed is not None:
@@ -583,14 +640,15 @@ def _resolve_model_pricing(
         return None
 
     has_instance_models = any(
-        str(k or '').strip().lower() != 'currency'
-        for k in source_map.keys()
+        str(k or '').strip().lower() not in _PRICING_META_KEYS and isinstance(v, dict)
+        for k, v in source_map.items()
     )
     if has_instance_models:
         hit = _lookup_in_map(source_map)
         if hit is not None:
             return hit[0], hit[1], True, currency
-        return None, None, False, currency
+        if not fallback_to_catalog:
+            return None, None, False, currency
 
     catalog = get_effective_pricing_catalog()
     cat_currency = str(catalog.get('currency') or currency).strip().upper()[:12] or 'CNY'
@@ -626,6 +684,7 @@ class LLMClient:
         self.base_url = env_config.get('base_url')
         self.models = env_config.get('models', {})
         self.pricing = env_config.get('pricing', {})
+        self._pricing_fallback_to_catalog = bool(env_config.get('pricing_fallback_to_catalog', False))
         self.chat_options = env_config.get('chat_options', {}) or {}
         raw_timeout = env_config.get('timeout', self.chat_options.get('timeout', 60.0))
         try:
@@ -766,10 +825,14 @@ class LLMClient:
         tot = pt + ct
         m_name = str(model_name or '')
 
-        p_in, p_out, matched, currency = _resolve_model_pricing(self.pricing, m_name)
+        p_in, p_out, matched, currency = _resolve_model_pricing(
+            self.pricing,
+            m_name,
+            fallback_to_catalog=self._pricing_fallback_to_catalog,
+        )
         if matched and p_in is not None and p_out is not None:
             cost_dec: Optional[Decimal] = (
-                (Decimal(pt) * p_in + Decimal(ct) * p_out) / Decimal('1000')
+                (Decimal(pt) * p_in + Decimal(ct) * p_out) / Decimal('1000000')
             ).quantize(Decimal('0.000001'), rounding=ROUND_HALF_UP)
             cost_float = float(cost_dec)
         else:

@@ -44,6 +44,7 @@ from backend.models import (
     ensure_bid_check_tasks_columns,
     ensure_user_model_configs_columns,
     ensure_user_model_configs_e44_columns,
+    ensure_user_model_configs_e55_columns,
 )
 from backend.utils.crypto import decrypt_api_key
 from core.deviation_exporter import export_deviation_table
@@ -541,6 +542,7 @@ def resolve_effective_llm_client(
         try:
             ensure_user_model_configs_columns(session.get_bind())
             ensure_user_model_configs_e44_columns(session.get_bind())
+            ensure_user_model_configs_e55_columns(session.get_bind())
             cfg = session.query(UserModelConfig).filter_by(user_id=int(user_id)).first()
             if cfg is not None and cfg.base_url and cfg.api_key_encrypted and cfg.model_flash:
                 if strict_inner and not is_inner_model_url_allowed(cfg.base_url):
@@ -551,6 +553,7 @@ def resolve_effective_llm_client(
                 else:
                     plain_key = decrypt_api_key(cfg.api_key_encrypted)
                     cfg_embedding = str(getattr(cfg, 'model_embedding', None) or '').strip() or None
+                    cfg_custom_pricing = getattr(cfg, 'custom_pricing_json', None) or {}
                     client = build_client_from_user_config(
                         base_url=cfg.base_url,
                         api_key=plain_key,
@@ -559,6 +562,7 @@ def resolve_effective_llm_client(
                         model_embedding=cfg_embedding,
                         supports_reasoning_effort=bool(cfg.supports_reasoning_effort),
                         supports_vision=bool(getattr(cfg, 'supports_vision', False)),
+                        custom_pricing=cfg_custom_pricing if isinstance(cfg_custom_pricing, dict) else {},
                     )
                     _attach_usage_hook_if_possible(
                         client, session, user_id,

@@ -288,6 +288,7 @@ class UserModelConfig(Base):
     model_flash = Column(String(128), nullable=False)
     model_flagship = Column(String(128), nullable=True)
     model_embedding = Column(String(128), nullable=True)  # E44：可选向量精排模型（留空静默降级 L1 BM25）
+    custom_pricing_json = Column(JSON, nullable=False, default=dict)  # E55：用户自定义模型单价（元/百万 Tokens）
     supports_reasoning_effort = Column(Boolean, nullable=False, default=False)
     supports_vision = Column(Boolean, nullable=False, default=False)  # E24：是否支持原生 VLM 视觉传图
     created_at = Column(DateTime, nullable=False, default=_utc_now)
@@ -603,6 +604,10 @@ _E44_MODEL_CONFIG_NEW_COLS = (
     ('model_embedding', 'VARCHAR(128)', 'VARCHAR(128)'),
 )
 
+_E55_MODEL_CONFIG_NEW_COLS = (
+    ('custom_pricing_json', 'JSON', 'JSON'),
+)
+
 _USERS_TOKEN_VERSION_COLS = (
     ('token_version', 'INTEGER NOT NULL DEFAULT 1', 'INTEGER NOT NULL DEFAULT 1'),
 )
@@ -624,6 +629,16 @@ def ensure_user_model_configs_e44_columns(bind_or_conn: Any, *, auto_commit: boo
         bind_or_conn,
         'user_model_configs',
         _E44_MODEL_CONFIG_NEW_COLS,
+        auto_commit=auto_commit,
+    )
+
+
+def ensure_user_model_configs_e55_columns(bind_or_conn: Any, *, auto_commit: bool = True) -> list[str]:
+    """E55：老库 user_model_configs 表平滑补齐 custom_pricing_json 用户自定义单价列。"""
+    return _ensure_table_columns_generic(
+        bind_or_conn,
+        'user_model_configs',
+        _E55_MODEL_CONFIG_NEW_COLS,
         auto_commit=auto_commit,
     )
 
@@ -676,6 +691,7 @@ def _auto_migrate_bid_check_tasks_after_create(target, connection, **kwargs):
     ensure_qa_sessions_columns(connection, auto_commit=False)
     ensure_user_model_configs_columns(connection, auto_commit=False)
     ensure_user_model_configs_e44_columns(connection, auto_commit=False)
+    ensure_user_model_configs_e55_columns(connection, auto_commit=False)
     ensure_company_certificates_columns(connection, auto_commit=False)
     ensure_company_certificates_e35_columns(connection, auto_commit=False)
     ensure_similarity_reports_columns(connection, auto_commit=False)
@@ -716,6 +732,8 @@ def apply_sqlite_pragmas(engine: Any) -> None:
                 cursor.execute("ALTER TABLE user_model_configs ADD COLUMN supports_vision BOOLEAN NOT NULL DEFAULT 0")
             if mc_cols and 'model_embedding' not in mc_cols:
                 cursor.execute("ALTER TABLE user_model_configs ADD COLUMN model_embedding VARCHAR(128)")
+            if mc_cols and 'custom_pricing_json' not in mc_cols:
+                cursor.execute("ALTER TABLE user_model_configs ADD COLUMN custom_pricing_json JSON")
             # E25 / E35：同步探测补齐 company_certificates 的附件列与 is_long_term
             cursor.execute("PRAGMA table_info(company_certificates)")
             cc_cols = {row[1] for row in cursor.fetchall()}

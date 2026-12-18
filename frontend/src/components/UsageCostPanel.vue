@@ -9,6 +9,9 @@ defineOptions({ name: 'UsageCostPanel' })
 
 const authStore = useAuthStore()
 
+const PRICING_DISCLAIMER_FALLBACK =
+  '费用基于 config/models.yaml 参考单价或用户自定义单价估算（优先采用用户自定义单价，单位：元 / 百万 Tokens）；未配置单价的模型仅统计 Token，实际以网关账单为准；预设模型的自定义单价覆盖在历史汇总看板中不单独拆分。'
+
 const daysFilter = ref<number>(30)
 const scopeFilter = ref<'tenant' | 'all'>('tenant')
 const moduleFilter = ref<string>('')
@@ -160,7 +163,7 @@ onMounted(() => {
     </div>
 
     <div class="up-disclaimer">
-      {{ summary?.pricing_disclaimer || '费用基于 config/models.yaml 公开或内部参考单价估算，未配置单价的模型仅统计 Token，实际以网关账单为准。' }}
+      {{ summary?.pricing_disclaimer || PRICING_DISCLAIMER_FALLBACK }}
     </div>
 
     <!-- 顶部 4 张 KPI 卡片 -->
@@ -286,7 +289,7 @@ onMounted(() => {
     <!-- 按模型明细与生效参考单价 -->
     <section class="up-section">
       <div class="sec-hd">
-        <h4>按模型明细与生效参考单价（单位：元 / 千 Tokens）</h4>
+        <h4>按模型明细与生效参考单价（单位：元 / 百万 Tokens）</h4>
       </div>
       <div v-if="(summary?.by_model?.length ?? 0) > 0" class="table-scroll">
         <table class="mini-table wide-table">
@@ -310,7 +313,8 @@ onMounted(() => {
               <td class="num-col mono-num">{{ md.completion_tokens.toLocaleString('zh-CN') }}</td>
               <td class="num-col mono-num">{{ md.total_tokens.toLocaleString('zh-CN') }}</td>
               <td class="num-col mono-num">
-                <template v-if="md.unit_prompt_price !== null && md.unit_prompt_price !== undefined">
+                <span v-if="md.pricing_source === 'custom'" class="sev-pill neutral">自定义单价</span>
+                <template v-else-if="md.unit_prompt_price !== null && md.unit_prompt_price !== undefined">
                   {{ md.unit_prompt_price }} / {{ md.unit_completion_price ?? '0' }}
                 </template>
                 <span v-else class="muted-txt">—</span>

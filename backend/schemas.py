@@ -6,10 +6,10 @@
 from __future__ import annotations
 
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
 
 from core.privacy_sanitizer import is_contact_privacy_mask_enabled
 
@@ -629,6 +629,44 @@ class AuditLogListOut(BaseModel):
 
 
 # ── 10. /api/model-config 契约 ───────────────────────────────────────────
+class ModelCustomPricingItem(BaseModel):
+    """E55：单个模型的自定义参考单价（单位：元 / 百万 Tokens，Decimal 字符串化）。"""
+    model_config = ConfigDict(extra='ignore')
+
+    prompt_per_1m: Optional[str] = None
+    completion_per_1m: Optional[str] = None
+
+    @field_validator('prompt_per_1m', 'completion_per_1m', mode='before')
+    @classmethod
+    def _validate_unit_price(cls, value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError('单价必须为非负有限数字')
+        if isinstance(value, (int, float, Decimal)):
+            value = str(value)
+        if not isinstance(value, str):
+            raise ValueError('单价必须为非负有限数字')
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            dec = Decimal(text)
+        except (InvalidOperation, ValueError):
+            raise ValueError('单价必须为合法数字')
+        if not dec.is_finite() or dec < 0:
+            raise ValueError('单价必须为非负有限数字')
+        if dec > Decimal('100000'):
+            raise ValueError('单价不能超过 100000 元 / 百万 Tokens')
+        exponent = dec.as_tuple().exponent
+        if isinstance(exponent, int) and exponent < -6:
+            raise ValueError('单价最多保留 6 位小数')
+        out = format(dec, 'f')
+        if '.' in out:
+            out = out.rstrip('0').rstrip('.')
+        return out or '0'
+
+
 class ModelConfigUpsertRequest(BaseModel):
     model_config = ConfigDict(extra='ignore')
 
@@ -639,6 +677,27 @@ class ModelConfigUpsertRequest(BaseModel):
     model_embedding: Optional[str] = Field(default=None, max_length=128)
     supports_reasoning_effort: bool = False
     supports_vision: bool = False
+    # E55：None 表示保留库内旧值；显式传入字典（含 {}）表示覆盖
+    custom_pricing: Optional[dict[str, ModelCustomPricingItem]] = None
+
+    @field_validator('custom_pricing')
+    @classmethod
+    def _validate_custom_pricing_map(
+        cls, value: Optional[dict[str, ModelCustomPricingItem]],
+    ) -> Optional[dict[str, ModelCustomPricingItem]]:
+        if value is None:
+            return None
+        cleaned: dict[str, ModelCustomPricingItem] = {}
+        for raw_name, item in value.items():
+            name = str(raw_name or '').strip()
+            if not name:
+                continue
+            if len(name) > 128:
+                raise ValueError('模型名称长度不能超过 128 个字符')
+            cleaned[name] = item
+        if len(cleaned) > 16:
+            raise ValueError('custom_pricing 最多配置 16 个模型')
+        return cleaned
 
 
 class ModelConfigOut(BaseModel):
@@ -651,6 +710,8 @@ class ModelConfigOut(BaseModel):
     model_embedding: str = ''
     supports_reasoning_effort: bool = False
     supports_vision: bool = False
+    custom_pricing: dict[str, ModelCustomPricingItem] = Field(default_factory=dict)
+    default_pricing_catalog: dict[str, Any] = Field(default_factory=dict)
     updated_at: Optional[str] = None
 
 
@@ -1221,6 +1282,8 @@ class LlmUsageModelItemOut(BaseModel):
     pricing_matched: bool = False
     unit_prompt_price: Optional[str] = None
     unit_completion_price: Optional[str] = None
+    pricing_unit: str = 'per_1m_tokens'
+    pricing_source: Literal['catalog', 'custom', 'unpriced'] = 'unpriced'
     currency: str = 'CNY'
 
 
@@ -1246,6 +1309,7 @@ class LlmUsageSummaryOut(BaseModel):
     estimated_cost: Optional[str] = None
     estimated_cost_exact: Optional[str] = None
     currency: str = 'CNY'
+    pricing_unit: str = 'per_1m_tokens'
     priced_calls: int = 0
     unpriced_calls: int = 0
     estimated_token_calls: int = 0
@@ -1255,7 +1319,8 @@ class LlmUsageSummaryOut(BaseModel):
     daily_trend: list[LlmUsageDailyItemOut] = Field(default_factory=list)
     pricing_catalog: dict[str, Any] = Field(default_factory=dict)
     pricing_disclaimer: str = (
-        '费用基于 config/models.yaml 公开或内部参考单价估算，未配置单价的模型仅统计 Token，实际以网关账单为准。'
+        '费用基于 config/models.yaml 参考单价或用户自定义单价估算（优先采用用户自定义单价，单位：元 / 百万 Tokens）；'
+        '未配置单价的模型仅统计 Token，实际以网关账单为准；预设模型的自定义单价覆盖在历史汇总看板中不单独拆分。'
     )
 
 
