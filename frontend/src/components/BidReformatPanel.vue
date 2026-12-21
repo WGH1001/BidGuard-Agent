@@ -9,6 +9,7 @@ import type {
   FormatEvidenceItemOut,
   FormatJobOut,
   FormatPresetOut,
+  FormatSampleEvidenceItemOut,
 } from '@/api/types'
 
 defineOptions({ name: 'BidReformatPanel' })
@@ -47,6 +48,13 @@ const extractingSpec = ref(false)
 const extractionMode = ref<string>('')
 const matchedWindowCount = ref(0)
 const evidenceItems = ref<FormatEvidenceItemOut[]>([])
+
+const samplingStyle = ref(false)
+const sampleStyleInputRef = ref<HTMLInputElement | null>(null)
+const sampleStyleSource = ref('')
+const sampleStyleEvidence = ref<FormatSampleEvidenceItemOut[]>([])
+const sampleStyleWarnings = ref<string[]>([])
+const sampleHasHeaderFooter = ref(false)
 
 const bidDocxFile = ref<File | null>(null)
 const applyingFormat = ref(false)
@@ -98,6 +106,10 @@ function handlePresetChange(presetId: string): void {
   editableSpec.value = cloneSpec(hit.spec)
   extractionMode.value = ''
   evidenceItems.value = []
+  sampleStyleSource.value = ''
+  sampleStyleEvidence.value = []
+  sampleStyleWarnings.value = []
+  sampleHasHeaderFooter.value = false
 }
 
 function handleTenderExtractFileChange(ev: Event): void {
@@ -127,6 +139,54 @@ function handleBidDocxFileChange(ev: Event): void {
     return
   }
   bidDocxFile.value = f
+}
+
+async function handleSampleStyleFileChange(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement
+  const f = input.files?.[0]
+  input.value = ''
+  if (!f) return
+  if (!f.name.toLowerCase().endsWith('.docx')) {
+    ElMessage.warning('样稿样式吸取仅支持 Word .docx 文件')
+    return
+  }
+  if (f.size > 100 * 1024 * 1024) {
+    ElMessage.warning('样稿文件大小不能超过 100MB')
+    return
+  }
+  samplingStyle.value = true
+  try {
+    const res = await composerApi.sampleFormatStyle({
+      sampleFile: f,
+      basePreset: selectedPresetId.value,
+    })
+    selectedPresetId.value = res.preset_id
+    editableSpec.value = cloneSpec(res.spec)
+    extractionMode.value = 'sample_docx'
+    evidenceItems.value = []
+    sampleStyleSource.value = res.source_filename
+    sampleStyleEvidence.value = res.evidence || []
+    sampleStyleWarnings.value = res.stats?.warnings || []
+    sampleHasHeaderFooter.value = Boolean(res.has_header_footer)
+    ElMessage.success(
+      `已从样稿吸取样式（正文 ${res.stats?.body_samples || 0} 段 / 表格 ${res.stats?.table_samples || 0} 格），请核对微调`,
+    )
+  } finally {
+    samplingStyle.value = false
+  }
+}
+
+function sampleConfTagType(conf: string): 'success' | 'warning' | 'info' {
+  if (conf === 'high') return 'success'
+  if (conf === 'medium' || conf === 'low') return 'warning'
+  return 'info'
+}
+
+function sampleConfLabel(conf: string): string {
+  if (conf === 'high') return '高置信'
+  if (conf === 'medium') return '中置信'
+  if (conf === 'low') return '低置信'
+  return '预设回退'
 }
 
 async function handleExtractFromTender(): Promise<void> {
@@ -243,7 +303,9 @@ onMounted(async () => {
                   ? '招标 AI+溯源匹配'
                   : extractionMode === 'tender_regex'
                     ? '招标规则提取'
-                    : '国标/预设兜底'
+                    : extractionMode === 'sample_docx'
+                      ? '样稿 XML 吸取'
+                      : '国标/预设兜底'
               }}
             </el-tag>
           </div>
@@ -323,6 +385,45 @@ onMounted(async () => {
           </div>
         </div>
 
+        <div class="fmt-extract-box">
+          <div class="fmt-extract-top">
+            <span class="fmt-row-label">或从写好的标书样稿吸取真实样式（.docx）</span>
+            <input
+              ref="sampleStyleInputRef"
+              type="file"
+              accept=".docx"
+              style="display: none"
+              @change="handleSampleStyleFileChange"
+            />
+            <el-button
+              size="small"
+              type="primary"
+              plain
+              :loading="samplingStyle"
+              @click="sampleStyleInputRef?.click()"
+            >
+              上传样稿并吸取
+            </el-button>
+          </div>
+          <div class="fmt-hint">
+            0-Token 直接读取样稿 XML 实际字体、字号、行距、首行缩进、页边距与 H1～H4 样式（穿透样式继承与 Theme）；默认不覆写新项目页眉页脚。
+          </div>
+          <div v-if="sampleStyleEvidence.length > 0" class="fmt-evidence-box">
+            <div class="fmt-ev-title">
+              样稿「{{ sampleStyleSource }}」样式采样依据{{ sampleHasHeaderFooter ? '（检测到样稿含页眉/页脚，出于安全未自动启用覆写）' : '' }}：
+            </div>
+            <div v-for="(ev, idx) in sampleStyleEvidence" :key="`${ev.field}-${idx}`" class="fmt-ev-item">
+              <el-tag size="small" :type="sampleConfTagType(ev.confidence)">
+                {{ sampleConfLabel(ev.confidence) }} · {{ ev.sample_count }}
+              </el-tag>
+              <span class="fmt-ev-quote">{{ ev.summary }}</span>
+            </div>
+            <div v-for="(wMsg, wi) in sampleStyleWarnings" :key="wi" class="fmt-hint">
+              提示：{{ wMsg }}
+            </div>
+          </div>
+        </div>
+
         <!-- 参数可编辑表单 -->
         <div v-if="editableSpec" class="fmt-spec-form">
           <div class="fmt-group-title">页面边距（A4 · 单位 mm）</div>
@@ -350,7 +451,7 @@ onMounted(async () => {
           <div class="fmt-heading-rows">
             <div v-for="lvl in (['h1', 'h2', 'h3'] as const)" :key="lvl" class="fmt-h-row">
               <span class="fmt-h-badge">{{ lvl.toUpperCase() }}</span>
-              <el-select v-model="editableSpec.headings[lvl].font_zh" size="small" style="width: 115px">
+              <el-select v-model="editableSpec.headings[lvl].font_zh" size="small" filterable allow-create style="width: 122px">
                 <el-option v-for="fn in FONT_OPTIONS" :key="fn" :label="fn" :value="fn" />
               </el-select>
               <el-input-number v-model="editableSpec.headings[lvl].size_pt" :min="10.5" :max="26" :step="0.5" size="small" controls-position="right" style="width: 98px" />
@@ -362,7 +463,7 @@ onMounted(async () => {
           <div class="fmt-4col">
             <div>
               <small>表格字体</small>
-              <el-select v-model="editableSpec.table.font_zh" size="small">
+              <el-select v-model="editableSpec.table.font_zh" size="small" filterable allow-create>
                 <el-option v-for="fn in FONT_OPTIONS" :key="fn" :label="fn" :value="fn" />
               </el-select>
             </div>

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import copy
+from collections import Counter
 import hashlib
 import json
 import os
@@ -24,6 +25,8 @@ import re
 import time
 from typing import Any, Optional
 import uuid
+import xml.etree.ElementTree as ET
+import zipfile
 
 from docx import Document
 from docx.enum.section import WD_ORIENT
@@ -2110,4 +2113,716 @@ def reformat_docx_document(
         },
         'protected_samples': samples[:12],
         'warnings': warnings,
+    }
+
+
+# ── E56 · Word 样稿样式自动吸取（0-Token 纯 Python 确定性解析） ──────────────
+
+_FONT_ALIAS_TO_ZH: dict[str, str] = {
+    'simsun': '宋体',
+    'nsimsun': '宋体',
+    'stsong': '宋体',
+    'songti sc': '宋体',
+    'songti tc': '宋体',
+    '宋体': '宋体',
+    '新宋体': '宋体',
+    'simhei': '黑体',
+    'stheiti': '黑体',
+    'heiti sc': '黑体',
+    'heiti tc': '黑体',
+    '黑体': '黑体',
+    'fangsong': '仿宋',
+    'fangsongti': '仿宋',
+    'stfangsong': '仿宋',
+    '仿宋': '仿宋',
+    'fangsong_gb2312': '仿宋_GB2312',
+    'fangsong gb2312': '仿宋_GB2312',
+    '仿宋_gb2312': '仿宋_GB2312',
+    'kaiti': '楷体',
+    'stkaiti': '楷体',
+    'kaiti sc': '楷体',
+    'kaiti tc': '楷体',
+    '楷体': '楷体',
+    'kaiti_gb2312': '楷体_GB2312',
+    'kaiti gb2312': '楷体_GB2312',
+    '楷体_gb2312': '楷体_GB2312',
+    'microsoft yahei': '微软雅黑',
+    'microsoft yahei ui': '微软雅黑',
+    'msyh': '微软雅黑',
+    '微软雅黑': '微软雅黑',
+    'dengxian': '等线',
+    'dengxian light': '等线',
+    '等线': '等线',
+    '等线 light': '等线',
+    'source han sans': '思源黑体',
+    'source han sans cn': '思源黑体',
+    'noto sans cjk sc': '思源黑体',
+    '思源黑体': '思源黑体',
+}
+
+_SKILL_FONT_NORMALIZE_MAP: dict[str, str] = {
+    '仿宋_GB2312': '仿宋',
+    '楷体_GB2312': '楷体',
+    '等线': '微软雅黑',
+    '思源黑体': '微软雅黑',
+    '新宋体': '宋体',
+}
+
+_SKILL_VALID_FONTS = frozenset({'宋体', '仿宋', '黑体', '微软雅黑', '楷体'})
+_TWIPS_PER_MM = 56.6929133858
+
+
+def _normalize_extracted_font_zh(raw_name: Optional[str]) -> Optional[str]:
+    """将 Word 英文/别名字体名确定性映射为标准中文字体名；无有效名返 None。"""
+    if not raw_name:
+        return None
+    cleaned = re.sub(r'[\r\n\t<>]+', '', str(raw_name)).strip()
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+    if low in _FONT_ALIAS_TO_ZH:
+        return _FONT_ALIAS_TO_ZH[low]
+    # 剥离常见字重/变体后缀再查表
+    trimmed = re.sub(r'\s*(?:regular|bold|light|medium|gb2312)$', '', low).strip()
+    if trimmed in _FONT_ALIAS_TO_ZH:
+        return _FONT_ALIAS_TO_ZH[trimmed]
+    if low.endswith('_gb2312'):
+        stem = low[:-7].strip()
+        if stem in ('fangsong', '仿宋'):
+            return '仿宋_GB2312'
+        if stem in ('kaiti', '楷体'):
+            return '楷体_GB2312'
+    return cleaned[:40]
+
+
+def _map_font_to_skill(font_zh: str, fallback: str = '仿宋') -> str:
+    """将吸取到的中文字体名归一映射到 composer_skills._VALID_FONTS。"""
+    cand = _normalize_extracted_font_zh(font_zh) or ''
+    cand = _SKILL_FONT_NORMALIZE_MAP.get(cand, cand)
+    if cand in _SKILL_VALID_FONTS:
+        return cand
+    if '仿宋' in cand:
+        return '仿宋'
+    if '楷' in cand:
+        return '楷体'
+    if '黑' in cand:
+        return '黑体'
+    if '雅黑' in cand or '等线' in cand:
+        return '微软雅黑'
+    if '宋' in cand:
+        return '宋体'
+    return fallback if fallback in _SKILL_VALID_FONTS else '仿宋'
+
+
+def _load_theme_font_map(docx_path: Path) -> dict[str, str]:
+    """从 word/theme/theme1.xml 读取 major/minor 的东亚与拉丁字体映射。"""
+    theme_map: dict[str, str] = {}
+    a_ns = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+    try:
+        with zipfile.ZipFile(docx_path, 'r') as zf:
+            if 'word/theme/theme1.xml' not in zf.namelist():
+                return theme_map
+            root = ET.fromstring(zf.read('word/theme/theme1.xml'))
+    except Exception:
+        return theme_map
+
+    font_scheme = root.find(f'.//{{{a_ns}}}fontScheme')
+    if font_scheme is None:
+        return theme_map
+
+    for slot, prefix in (('majorFont', 'major'), ('minorFont', 'minor')):
+        el = font_scheme.find(f'{{{a_ns}}}{slot}')
+        if el is None:
+            continue
+        latin = el.find(f'{{{a_ns}}}latin')
+        if latin is not None:
+            tf = (latin.get('typeface') or '').strip()
+            if tf:
+                theme_map[f'{prefix}Ascii'] = tf
+                theme_map[f'{prefix}HAnsi'] = tf
+        ea = el.find(f'{{{a_ns}}}ea')
+        if ea is not None:
+            tf = (ea.get('typeface') or '').strip()
+            if tf:
+                theme_map[f'{prefix}EastAsia'] = tf
+        # 若 <a:ea> 为空，按 Hans 简体中文脚本字体兜底
+        if f'{prefix}EastAsia' not in theme_map:
+            for font_el in el.findall(f'{{{a_ns}}}font'):
+                if font_el.get('script') == 'Hans':
+                    tf = (font_el.get('typeface') or '').strip()
+                    if tf:
+                        theme_map[f'{prefix}EastAsia'] = tf
+                        break
+    return theme_map
+
+
+def _extract_rPr_fonts(rPr, theme_map: dict[str, str]) -> tuple[Optional[str], Optional[str]]:
+    """提取 rPr 中 (中文字体, 英文字体)，支持 eastAsiaTheme/asciiTheme 穿透。"""
+    if rPr is None:
+        return None, None
+    rFonts = rPr.find(qn('w:rFonts'))
+    if rFonts is None:
+        return None, None
+    zh = rFonts.get(qn('w:eastAsia'))
+    if not zh:
+        ea_theme = rFonts.get(qn('w:eastAsiaTheme')) or ''
+        if ea_theme and ea_theme in theme_map:
+            zh = theme_map[ea_theme]
+    en = rFonts.get(qn('w:ascii')) or rFonts.get(qn('w:hAnsi'))
+    if not en:
+        asc_theme = rFonts.get(qn('w:asciiTheme')) or rFonts.get(qn('w:hAnsiTheme')) or ''
+        if asc_theme and asc_theme in theme_map:
+            en = theme_map[asc_theme]
+    # 若仅设置了 ascii 字体（如 SimSun/FangSong/Microsoft YaHei），同步尝试识别中文别名
+    if not zh and en:
+        mapped_en = _normalize_extracted_font_zh(en)
+        if mapped_en and mapped_en in _FONT_ALIAS_TO_ZH.values():
+            zh = mapped_en
+    return (zh.strip() if zh else None), (en.strip() if en else None)
+
+
+def _extract_rPr_bold(rPr) -> Optional[bool]:
+    if rPr is None:
+        return None
+    b = rPr.find(qn('w:b'))
+    if b is None:
+        return None
+    val = (b.get(qn('w:val')) or '').strip().lower()
+    if val in ('0', 'false', 'off', 'none'):
+        return False
+    return True
+
+
+def _extract_pPr_spacing_indent(pPr) -> dict[str, Any]:
+    """提取 pPr 中的 line / lineRule / before / after / firstLineChars / firstLine。"""
+    out: dict[str, Any] = {}
+    if pPr is None:
+        return out
+    sp = pPr.find(qn('w:spacing'))
+    if sp is not None:
+        line_val = sp.get(qn('w:line'))
+        line_rule = (sp.get(qn('w:lineRule')) or '').strip().lower()
+        if line_val:
+            try:
+                out['line'] = int(line_val)
+                out['line_rule'] = line_rule or 'auto'
+            except (TypeError, ValueError):
+                pass
+        for attr, key in (('w:before', 'before_twips'), ('w:after', 'after_twips')):
+            raw = sp.get(qn(attr))
+            if raw:
+                try:
+                    out[key] = int(raw)
+                except (TypeError, ValueError):
+                    pass
+    ind = pPr.find(qn('w:ind'))
+    if ind is not None:
+        flc = ind.get(qn('w:firstLineChars'))
+        if flc:
+            try:
+                out['first_line_chars'] = int(flc) / 100.0
+            except (TypeError, ValueError):
+                pass
+        fl = ind.get(qn('w:firstLine'))
+        if fl:
+            try:
+                out['first_line_pt'] = int(fl) / 20.0
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
+def _build_full_style_inheritance_maps(
+    doc: Document,
+    theme_map: dict[str, str],
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """穿透 styles.xml 继承链（basedOn + docDefaults + theme1.xml）获取每个样式的完整属性。"""
+    styles_by_id: dict[str, Any] = {}
+    for st in doc.styles:
+        el = getattr(st, '_element', None)
+        if el is None:
+            continue
+        sid = el.get(qn('w:styleId'))
+        if sid:
+            styles_by_id[sid] = el
+
+    defaults: dict[str, Any] = {
+        'size_pt': None,
+        'font_zh': None,
+        'font_en': None,
+        'bold': None,
+        'spacing': {},
+    }
+    styles_el = getattr(doc.styles, 'element', None)
+    if styles_el is not None:
+        dd = styles_el.find(qn('w:docDefaults'))
+        if dd is not None:
+            rpr_def = dd.find(qn('w:rPrDefault'))
+            if rpr_def is not None:
+                rpr = rpr_def.find(qn('w:rPr'))
+                defaults['size_pt'] = _extract_rPr_size_pt(rpr)
+                fz, fe = _extract_rPr_fonts(rpr, theme_map)
+                defaults['font_zh'] = fz
+                defaults['font_en'] = fe
+                defaults['bold'] = _extract_rPr_bold(rpr)
+            ppr_def = dd.find(qn('w:pPrDefault'))
+            if ppr_def is not None:
+                defaults['spacing'] = _extract_pPr_spacing_indent(ppr_def.find(qn('w:pPr')))
+
+    cache: dict[str, dict[str, Any]] = {}
+
+    def _resolve(sid: str, visiting: set[str]) -> dict[str, Any]:
+        if sid in cache:
+            return cache[sid]
+        if sid in visiting or sid not in styles_by_id:
+            return copy.deepcopy(defaults)
+        visiting.add(sid)
+        el = styles_by_id[sid]
+        bo = el.find(qn('w:basedOn'))
+        parent_id = bo.get(qn('w:val')) if bo is not None else ''
+        base = _resolve(parent_id, visiting) if parent_id else copy.deepcopy(defaults)
+
+        rpr = el.find(qn('w:rPr'))
+        sz = _extract_rPr_size_pt(rpr)
+        fz, fe = _extract_rPr_fonts(rpr, theme_map)
+        bd = _extract_rPr_bold(rpr)
+        sp_cur = _extract_pPr_spacing_indent(el.find(qn('w:pPr')))
+
+        merged_sp = dict(base.get('spacing') or {})
+        merged_sp.update(sp_cur)
+        resolved = {
+            'size_pt': sz if sz is not None else base.get('size_pt'),
+            'font_zh': fz if fz is not None else base.get('font_zh'),
+            'font_en': fe if fe is not None else base.get('font_en'),
+            'bold': bd if bd is not None else base.get('bold'),
+            'spacing': merged_sp,
+        }
+        cache[sid] = resolved
+        return resolved
+
+    for sid in styles_by_id:
+        _resolve(sid, set())
+    return cache, defaults
+
+
+def _weighted_mode(counter: Counter) -> tuple[Optional[Any], int]:
+    """返回 Counter 中加权权重最大的键与有效样本总数（weight_sum）。"""
+    if not counter:
+        return None, 0
+    best_key, _ = counter.most_common(1)[0]
+    return best_key, sum(int(v) for v in counter.values())
+
+
+def _sample_confidence(para_count: int, *, high_min: int = 8, med_min: int = 2) -> str:
+    if para_count >= high_min:
+        return 'high'
+    if para_count >= med_min:
+        return 'medium'
+    if para_count >= 1:
+        return 'low'
+    return 'fallback'
+
+
+def _line_spec_to_multiplier(sp: dict[str, Any], body_size_pt: float) -> tuple[Optional[float], bool]:
+    """返回 (行距倍数, 是否由固定磅值近似换算)。"""
+    line_val = sp.get('line')
+    if not line_val:
+        return None, False
+    line_rule = sp.get('line_rule') or 'auto'
+    if line_rule == 'auto':
+        return _clamp_float(line_val / 240.0, 1.0, 2.5, 1.5), False
+    # exact / atLeast：twips → pt，再除以字号
+    pt_val = line_val / 20.0
+    denom = max(7.5, body_size_pt or 12.0)
+    approx = _clamp_float(pt_val / denom, 1.0, 2.5, 1.5)
+    return approx, True
+
+
+def _doc_has_header_footer(doc: Document) -> bool:
+    for sec in doc.sections:
+        for attr in ('header', 'first_page_header', 'even_page_header', 'footer', 'first_page_footer', 'even_page_footer'):
+            hf = getattr(sec, attr, None)
+            if hf is None:
+                continue
+            try:
+                if getattr(hf, 'is_linked_to_previous', False) and attr not in ('header', 'footer'):
+                    continue
+                for p in hf.paragraphs:
+                    if (p.text or '').strip():
+                        return True
+                for t in hf.tables:
+                    if any((c.text or '').strip() for r in t.rows for c in r.cells):
+                        return True
+            except Exception:
+                continue
+    return False
+
+
+def extract_docx_style_profile(
+    docx_path: str | Path,
+    *,
+    base_preset: str = 'gov_standard',
+) -> dict[str, Any]:
+    """E56 · 0-Token 纯 Python 确定性吸取 Word `.docx` 样稿真实排版样式。
+
+    特点：
+    - 原件逐字节只读，零 LLM 调用；
+    - 穿透 Run -> 段落样式 -> basedOn -> docDefaults -> word/theme/theme1.xml；
+    - 过滤封面、目录行、图片/公式段、短段落，按字符加权众数统计；
+    - 表格严格按 `cell._tc` 去重，严禁使用 `id()`；
+    - `spec.header_footer.apply_header_footer` 固定保持 `False`（仅回传 `has_header_footer`）；
+    - `skill_patch` 字体归一映射至 `composer_skills._VALID_FONTS`，`line_spacing` 钳位 `[1.0, 2.2]`。
+    """
+    src_p = Path(docx_path)
+    if not src_p.is_file():
+        raise FileNotFoundError(f"样稿文件不存在: {src_p}")
+
+    base_spec = normalize_doc_layout_spec(None, base_preset=base_preset)
+    doc = Document(str(src_p))
+    theme_map = _load_theme_font_map(src_p)
+    num_pr_map, outline_map, _, _ = _build_style_maps(doc)
+    style_props_map, default_props = _build_full_style_inheritance_maps(doc, theme_map)
+    style_name_by_id: dict[str, str] = {}
+    for st in doc.styles:
+        el = getattr(st, '_element', None)
+        if el is not None:
+            sid = el.get(qn('w:styleId'))
+            if sid:
+                style_name_by_id[sid] = str(getattr(st, 'name', '') or '')
+
+    cover_paras, _ = _detect_cover_elements(doc)
+    table_paras = _collect_table_p_elements(doc)
+    has_toc = _doc_has_toc_field(doc)
+    has_hf = _doc_has_header_footer(doc)
+
+    # 1. 页面边距（仅统计纵向 A4/常规分节，跳过横向节）
+    margin_counter: Counter = Counter()
+    for sec in doc.sections:
+        if getattr(sec, 'orientation', None) == WD_ORIENT.LANDSCAPE:
+            continue
+        vals = []
+        for attr in ('top_margin', 'bottom_margin', 'left_margin', 'right_margin'):
+            raw_len = getattr(sec, attr, None)
+            if raw_len is None:
+                vals = []
+                break
+            twips = int(raw_len) / 635.0
+            mm = round((twips / _TWIPS_PER_MM) * 2.0) / 2.0
+            vals.append(_clamp_float(mm, 10.0, 45.0, 25.0))
+        if len(vals) == 4:
+            margin_counter[tuple(vals)] += 1
+
+    # 2. 正文与 H1~H4 样式统计
+    body_zh_fonts: Counter = Counter()
+    body_en_fonts: Counter = Counter()
+    body_sizes: Counter = Counter()
+    body_line_mults: Counter = Counter()
+    body_line_exact_hits = 0
+    body_indents: Counter = Counter()
+    body_space_before: Counter = Counter()
+    body_space_after: Counter = Counter()
+    body_para_count = 0
+
+    heading_stats: dict[int, dict[str, Any]] = {
+        lvl: {'fonts': Counter(), 'sizes': Counter(), 'bolds': Counter(), 'count': 0}
+        for lvl in (1, 2, 3, 4)
+    }
+
+    def _effective_para_spacing(p_el, sid: str) -> dict[str, Any]:
+        st_sp = dict((style_props_map.get(sid) or default_props).get('spacing') or {})
+        st_sp.update(_extract_pPr_spacing_indent(p_el.find(qn('w:pPr'))))
+        return st_sp
+
+    for p in doc.paragraphs:
+        p_el = p._p
+        if p_el in cover_paras or p_el in table_paras:
+            continue
+        if _para_has_toc_field(p_el):
+            continue
+        text = (p.text or '').strip()
+        if not text:
+            continue
+        if _TOC_LEADER_RE.search(text):
+            continue
+        if _para_has_media(p_el) and len(text) < 20:
+            continue
+
+        sid = _para_style_id(p_el)
+        st_props = style_props_map.get(sid) or default_props
+        lvl_str = _classify_heading_level(
+            p,
+            is_cover=False,
+            has_num_pr=_para_has_num_pr(p_el, num_pr_map),
+            has_media=_para_has_media(p_el),
+            style_outline_map=outline_map,
+        )
+        lvl = int(lvl_str[1]) if lvl_str in ('h1', 'h2', 'h3', 'h4') else None
+
+        # 统计段落内有效文本 Run
+        run_entries: list[tuple[int, Optional[str], Optional[str], Optional[float], Optional[bool]]] = []
+        for r_el in p_el.findall(qn('w:r')):
+            if _run_has_protected_child(r_el):
+                continue
+            r_txt = ''.join(t.text or '' for t in r_el.findall(qn('w:t'))).strip()
+            if not r_txt:
+                continue
+            rPr = r_el.find(qn('w:rPr'))
+            sz = _extract_rPr_size_pt(rPr)
+            if sz is None:
+                sz = st_props.get('size_pt')
+            fz, fe = _extract_rPr_fonts(rPr, theme_map)
+            if not fz:
+                fz = st_props.get('font_zh')
+            if not fe:
+                fe = st_props.get('font_en')
+            bd = _extract_rPr_bold(rPr)
+            if bd is None:
+                bd = st_props.get('bold')
+            run_entries.append((len(r_txt), fz, fe, sz, bd))
+
+        if not run_entries:
+            continue
+
+        if lvl in (1, 2, 3, 4):
+            hs = heading_stats[lvl]
+            hs['count'] += 1
+            for w_len, fz, _, sz, bd in run_entries:
+                norm_fz = _normalize_extracted_font_zh(fz)
+                if norm_fz:
+                    hs['fonts'][norm_fz] += w_len
+                if sz is not None and 8.0 <= sz <= 36.0:
+                    hs['sizes'][round(sz * 2.0) / 2.0] += w_len
+                if bd is not None:
+                    hs['bolds'][bool(bd)] += w_len
+            continue
+
+        # 正文过滤过短段（防落款/图注/碎片干扰）
+        if len(text) < 12:
+            continue
+        body_para_count += 1
+        para_sz_cand: Counter = Counter()
+        for w_len, fz, fe, sz, _ in run_entries:
+            norm_fz = _normalize_extracted_font_zh(fz)
+            if norm_fz:
+                body_zh_fonts[norm_fz] += w_len
+            if fe:
+                body_en_fonts[fe] += w_len
+            if sz is not None and 7.5 <= sz <= 22.0:
+                sz_r = round(sz * 2.0) / 2.0
+                body_sizes[sz_r] += w_len
+                para_sz_cand[sz_r] += w_len
+
+        eff_sp = _effective_para_spacing(p_el, sid)
+        eff_sz = para_sz_cand.most_common(1)[0][0] if para_sz_cand else (st_props.get('size_pt') or base_spec['body']['size_pt'])
+        mult, is_exact = _line_spec_to_multiplier(eff_sp, float(eff_sz))
+        if mult is not None:
+            body_line_mults[round(mult * 20.0) / 20.0] += 1
+            if is_exact:
+                body_line_exact_hits += 1
+        if 'first_line_chars' in eff_sp:
+            body_indents[_clamp_float(eff_sp['first_line_chars'], 0.0, 4.0, 2.0)] += 1
+        elif 'first_line_pt' in eff_sp and eff_sz:
+            approx_ch = round((eff_sp['first_line_pt'] / float(eff_sz)) * 2.0) / 2.0
+            body_indents[_clamp_float(approx_ch, 0.0, 4.0, 2.0)] += 1
+        if 'before_twips' in eff_sp:
+            body_space_before[round(_clamp_float(eff_sp['before_twips'] / 20.0, 0.0, 30.0, 0.0) * 2.0) / 2.0] += 1
+        if 'after_twips' in eff_sp:
+            body_space_after[round(_clamp_float(eff_sp['after_twips'] / 20.0, 0.0, 30.0, 4.0) * 2.0) / 2.0] += 1
+
+    # 3. 表格样式统计（严格按 cell._tc 本体去重，严禁 id()）
+    table_fonts: Counter = Counter()
+    table_sizes: Counter = Counter()
+    table_tc_count = 0
+    seen_tc: set[Any] = set()
+    for tbl in doc.tables:
+        for row in tbl.rows:
+            for cell in row.cells:
+                if cell._tc in seen_tc:
+                    continue
+                seen_tc.add(cell._tc)
+                has_txt = False
+                for p in cell.paragraphs:
+                    p_el = p._p
+                    sid = _para_style_id(p_el)
+                    st_props = style_props_map.get(sid) or default_props
+                    for r_el in p_el.findall(qn('w:r')):
+                        if _run_has_protected_child(r_el):
+                            continue
+                        r_txt = ''.join(t.text or '' for t in r_el.findall(qn('w:t'))).strip()
+                        if not r_txt:
+                            continue
+                        has_txt = True
+                        rPr = r_el.find(qn('w:rPr'))
+                        fz, _ = _extract_rPr_fonts(rPr, theme_map)
+                        if not fz:
+                            fz = st_props.get('font_zh')
+                        sz = _extract_rPr_size_pt(rPr)
+                        if sz is None:
+                            sz = st_props.get('size_pt')
+                        norm_fz = _normalize_extracted_font_zh(fz)
+                        if norm_fz:
+                            table_fonts[norm_fz] += len(r_txt)
+                        if sz is not None and 7.0 <= sz <= 16.0:
+                            table_sizes[round(sz * 2.0) / 2.0] += len(r_txt)
+                if has_txt:
+                    table_tc_count += 1
+
+    # 4. 组装 spec + evidence + warnings
+    spec = copy.deepcopy(base_spec)
+    evidence: list[dict[str, Any]] = []
+    warnings: list[str] = []
+
+    best_margins, m_cnt = _weighted_mode(margin_counter)
+    if best_margins is not None:
+        mt, mb, ml, mr = best_margins
+        spec['margins_mm'] = {'top': mt, 'bottom': mb, 'left': ml, 'right': mr}
+        margins_source = 'section_mode'
+        evidence.append({
+            'field': 'margins',
+            'summary': f"页边距：上{mt:g} / 下{mb:g} / 左{ml:g} / 右{mr:g} mm",
+            'sample_count': m_cnt,
+            'confidence': 'high' if m_cnt >= 1 else 'fallback',
+        })
+    else:
+        margins_source = 'fallback'
+        warnings.append('未检测到有效的纵向分节页边距，已回退预设页边距。')
+        evidence.append({
+            'field': 'margins',
+            'summary': f"页边距（预设回退）：上{spec['margins_mm']['top']:g} / 下{spec['margins_mm']['bottom']:g} / 左{spec['margins_mm']['left']:g} / 右{spec['margins_mm']['right']:g} mm",
+            'sample_count': 0,
+            'confidence': 'fallback',
+        })
+
+    body_conf = _sample_confidence(body_para_count)
+    b_font_zh, _ = _weighted_mode(body_zh_fonts)
+    b_font_en, _ = _weighted_mode(body_en_fonts)
+    b_size_pt, _ = _weighted_mode(body_sizes)
+    b_line, _ = _weighted_mode(body_line_mults)
+    b_indent, _ = _weighted_mode(body_indents)
+    b_sb, _ = _weighted_mode(body_space_before)
+    b_sa, _ = _weighted_mode(body_space_after)
+
+    if body_para_count > 0:
+        if b_font_zh:
+            spec['body']['font_zh'] = _clean_font_name(b_font_zh, spec['body']['font_zh'])
+        if b_font_en:
+            spec['body']['font_en'] = _clean_font_name(b_font_en, spec['body']['font_en'])
+        if b_size_pt is not None:
+            spec['body']['size_pt'] = _clamp_float(b_size_pt, 9.0, 16.0, spec['body']['size_pt'])
+        if b_line is not None:
+            spec['body']['line_spacing'] = _clamp_float(b_line, 1.0, 2.5, spec['body']['line_spacing'])
+        if b_indent is not None:
+            spec['body']['first_line_indent_chars'] = _clamp_float(b_indent, 0.0, 4.0, spec['body']['first_line_indent_chars'])
+        if b_sb is not None:
+            spec['body']['space_before_pt'] = _clamp_float(b_sb, 0.0, 24.0, spec['body']['space_before_pt'])
+        if b_sa is not None:
+            spec['body']['space_after_pt'] = _clamp_float(b_sa, 0.0, 24.0, spec['body']['space_after_pt'])
+        exact_note = '（固定值换算）' if (body_line_exact_hits > 0 and b_line is not None and body_line_exact_hits >= sum(body_line_mults.values()) / 2) else ''
+        evidence.append({
+            'field': 'body',
+            'summary': (
+                f"正文：{spec['body']['font_zh']} {spec['body']['size_pt']:g}pt，"
+                f"{spec['body']['line_spacing']:g} 倍行距{exact_note}，"
+                f"首行缩进 {spec['body']['first_line_indent_chars']:g} 字"
+            ),
+            'sample_count': body_para_count,
+            'confidence': body_conf,
+        })
+        if exact_note:
+            warnings.append('正文行距检测到 Word 固定磅值（exact/atLeast），已按字号比例近似换算为倍数，请人工微调。')
+        if body_conf == 'low':
+            warnings.append('正文有效采样段落较少（<2 段），请重点人工核对正文字体与字号。')
+    else:
+        warnings.append('未检测到足够的正文文本段落（已排除封面/目录/表格/短段），正文样式已回退预设。')
+        evidence.append({
+            'field': 'body',
+            'summary': f"正文（预设回退）：{spec['body']['font_zh']} {spec['body']['size_pt']:g}pt，{spec['body']['line_spacing']:g} 倍行距",
+            'sample_count': 0,
+            'confidence': 'fallback',
+        })
+
+    for lvl in (1, 2, 3, 4):
+        key = f'h{lvl}'
+        hs = heading_stats[lvl]
+        cnt = int(hs['count'])
+        if cnt > 0:
+            hf, _ = _weighted_mode(hs['fonts'])
+            hsz, _ = _weighted_mode(hs['sizes'])
+            hbd, _ = _weighted_mode(hs['bolds'])
+            if hf:
+                spec['headings'][key]['font_zh'] = _clean_font_name(hf, spec['headings'][key]['font_zh'])
+            if hsz is not None:
+                spec['headings'][key]['size_pt'] = _clamp_float(hsz, 9.0, 26.0, spec['headings'][key]['size_pt'])
+            if hbd is not None:
+                spec['headings'][key]['bold'] = bool(hbd)
+            bold_txt = '加粗' if spec['headings'][key]['bold'] else '常规'
+            evidence.append({
+                'field': key,
+                'summary': f"{key.upper()} 标题：{spec['headings'][key]['font_zh']} {spec['headings'][key]['size_pt']:g}pt（{bold_txt}）",
+                'sample_count': cnt,
+                'confidence': _sample_confidence(cnt, high_min=4, med_min=2),
+            })
+        else:
+            evidence.append({
+                'field': key,
+                'summary': f"{key.upper()} 标题（预设回退）：{spec['headings'][key]['font_zh']} {spec['headings'][key]['size_pt']:g}pt",
+                'sample_count': 0,
+                'confidence': 'fallback',
+            })
+            if lvl <= 3:
+                warnings.append(f"样稿中未识别到 {key.upper()} 标题样本，已沿用预设值。")
+
+    if table_tc_count > 0:
+        tf, _ = _weighted_mode(table_fonts)
+        tsz, _ = _weighted_mode(table_sizes)
+        if tf:
+            spec['table']['font_zh'] = _clean_font_name(tf, spec['table']['font_zh'])
+        if tsz is not None:
+            spec['table']['size_pt'] = _clamp_float(tsz, 7.5, 12.0, spec['table']['size_pt'])
+        evidence.append({
+            'field': 'table',
+            'summary': f"表格：{spec['table']['font_zh']} {spec['table']['size_pt']:g}pt",
+            'sample_count': table_tc_count,
+            'confidence': _sample_confidence(table_tc_count, high_min=10, med_min=3),
+        })
+    else:
+        warnings.append('样稿中未检测到有效表格文本单元格，表格样式已沿用预设值。')
+        evidence.append({
+            'field': 'table',
+            'summary': f"表格（预设回退）：{spec['table']['font_zh']} {spec['table']['size_pt']:g}pt",
+            'sample_count': 0,
+            'confidence': 'fallback',
+        })
+
+    # 安全保护：绝不默认覆写新项目的页眉文案，仅返回 has_header_footer 供参考
+    spec['header_footer']['apply_header_footer'] = False
+    spec = normalize_doc_layout_spec(spec, base_preset=base_preset)
+    spec['header_footer']['apply_header_footer'] = False
+
+    skill_patch = {
+        'font_zh': _map_font_to_skill(spec['body']['font_zh'], fallback='仿宋'),
+        'heading_font_zh': _map_font_to_skill(spec['headings']['h1']['font_zh'], fallback='黑体'),
+        'font_size_pt': _clamp_float(spec['body']['size_pt'], 9.0, 16.0, 11.5),
+        'line_spacing': _clamp_float(spec['body']['line_spacing'], 1.0, 2.2, 1.35),
+        'include_toc': bool(has_toc),
+    }
+
+    return {
+        'preset_id': spec['preset_id'],
+        'source_filename': src_p.name,
+        'spec': spec,
+        'skill_patch': skill_patch,
+        'has_header_footer': bool(has_hf),
+        'has_toc': bool(has_toc),
+        'stats': {
+            'body_samples': int(body_para_count),
+            'table_samples': int(table_tc_count),
+            'h1_samples': int(heading_stats[1]['count']),
+            'h2_samples': int(heading_stats[2]['count']),
+            'h3_samples': int(heading_stats[3]['count']),
+            'h4_samples': int(heading_stats[4]['count']),
+            'margins_source': margins_source,
+            'warnings': warnings,
+        },
+        'evidence': evidence,
     }

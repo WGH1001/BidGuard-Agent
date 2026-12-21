@@ -1245,6 +1245,44 @@ class FormatJobListOut(BaseModel):
     items: list[FormatJobOut] = Field(default_factory=list)
 
 
+# ── E56 · Word 样稿样式自动吸取响应契约 ────────────────────────────────────
+class FormatSampleEvidenceItemOut(BaseModel):
+    field: str
+    summary: str
+    sample_count: int = 0
+    confidence: Literal['high', 'medium', 'low', 'fallback'] = 'fallback'
+
+
+class FormatSampleSkillPatchOut(BaseModel):
+    font_zh: str
+    heading_font_zh: str
+    font_size_pt: float
+    line_spacing: float
+    include_toc: bool = False
+
+
+class FormatSampleStatsOut(BaseModel):
+    body_samples: int = 0
+    table_samples: int = 0
+    h1_samples: int = 0
+    h2_samples: int = 0
+    h3_samples: int = 0
+    h4_samples: int = 0
+    margins_source: str = 'fallback'
+    warnings: list[str] = Field(default_factory=list)
+
+
+class FormatSampleStyleOut(BaseModel):
+    preset_id: str
+    source_filename: str
+    spec: DocLayoutSpecSchema
+    skill_patch: FormatSampleSkillPatchOut
+    has_header_footer: bool = False
+    has_toc: bool = False
+    stats: FormatSampleStatsOut
+    evidence: list[FormatSampleEvidenceItemOut] = Field(default_factory=list)
+
+
 # ── E54 · 全链路 LLM Token 用量与参考成本统计响应契约 ───────────────────────
 class LlmUsageTenantItemOut(BaseModel):
     tenant_id: int

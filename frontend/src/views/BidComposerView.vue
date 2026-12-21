@@ -64,6 +64,9 @@ const skillModalVisible = ref(false)
 const skillModalTab = ref<'list' | 'edit' | 'import'>('list')
 const editingSkillId = ref<number | null>(null)
 const savingSkill = ref(false)
+const samplingSkillStyle = ref(false)
+const skillSampleInputRef = ref<HTMLInputElement | null>(null)
+const skillSampleHint = ref('')
 
 const skillForm = reactive<{
   name: string
@@ -498,6 +501,7 @@ function openSkillModal(tab: 'list' | 'edit' | 'import' = 'list'): void {
 
 function resetSkillForm(): void {
   editingSkillId.value = null
+  skillSampleHint.value = ''
   skillForm.name = ''
   skillForm.description = ''
   skillForm.biz_line = 'general'
@@ -518,8 +522,35 @@ function resetSkillForm(): void {
   }
 }
 
+async function handleSampleSkillStyle(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement
+  const f = input.files?.[0]
+  input.value = ''
+  if (!f) return
+  if (!f.name.toLowerCase().endsWith('.docx')) {
+    ElMessage.warning('样稿样式吸取仅支持 Word .docx 文件')
+    return
+  }
+  samplingSkillStyle.value = true
+  try {
+    const res = await composerApi.sampleFormatStyle({ sampleFile: f, basePreset: 'gov_standard' })
+    const patch = res.skill_patch
+    skillForm.layout_spec.font_zh = patch.font_zh
+    skillForm.layout_spec.heading_font_zh = patch.heading_font_zh
+    skillForm.layout_spec.font_size_pt = patch.font_size_pt
+    skillForm.layout_spec.line_spacing = patch.line_spacing
+    skillForm.layout_spec.include_toc = Boolean(patch.include_toc)
+    skillSampleHint.value =
+      `已吸取「${res.source_filename}」：正文 ${patch.font_zh} ${patch.font_size_pt}pt / 行距 ${patch.line_spacing} / 标题 ${patch.heading_font_zh} / 目录 ${patch.include_toc ? '含' : '无'}`
+    ElMessage.success('已从样稿吸取样式并预填，请核对后保存 Skill')
+  } finally {
+    samplingSkillStyle.value = false
+  }
+}
+
 function startEditSkill(sk: ComposerSkillOut): void {
   editingSkillId.value = sk.id
+  skillSampleHint.value = ''
   skillForm.name = sk.name
   skillForm.description = sk.description
   skillForm.biz_line = (sk.biz_line || 'general') as BizLineType
@@ -2344,6 +2375,28 @@ onUnmounted(() => {
                 placeholder="定义 AI 写作视角、应答格式、技术侧重与禁止事项…"
               />
             </el-form-item>
+            <el-form-item label="样稿快速预填">
+              <div class="skill-inline-grid">
+                <input
+                  ref="skillSampleInputRef"
+                  type="file"
+                  accept=".docx"
+                  style="display: none"
+                  @change="handleSampleSkillStyle"
+                />
+                <el-button
+                  size="small"
+                  type="primary"
+                  plain
+                  :loading="samplingSkillStyle"
+                  @click="skillSampleInputRef?.click()"
+                >
+                  从样稿 .docx 吸取样式
+                </el-button>
+                <span v-if="skillSampleHint" class="tpl-ph-hint">{{ skillSampleHint }}</span>
+                <span v-else class="tpl-ph-hint">自动读取样稿正文字体、标题字体、字号、行距与目录并回填下方字段（0 Token）</span>
+              </div>
+            </el-form-item>
             <el-form-item label="封面与色调">
               <div class="skill-inline-grid">
                 <el-select v-model="skillForm.layout_spec.cover_style" style="width: 150px">
@@ -2351,16 +2404,28 @@ onUnmounted(() => {
                   <el-option value="navy_business" label="商务深青风 (navy_business)" />
                   <el-option value="tech_modern" label="现代科技风 (tech_modern)" />
                 </el-select>
-                <el-select v-model="skillForm.layout_spec.font_zh" style="width: 120px">
-                  <el-option value="仿宋" label="仿宋" />
-                  <el-option value="宋体" label="宋体" />
-                  <el-option value="微软雅黑" label="微软雅黑" />
-                  <el-option value="黑体" label="黑体" />
-                </el-select>
                 <el-select v-model="skillForm.layout_spec.tone" style="width: 140px">
                   <el-option value="formal_gov" label="严谨政采风" />
                   <el-option value="technical_deep" label="深度技术架构风" />
                   <el-option value="concise_direct" label="简洁条文风" />
+                </el-select>
+              </div>
+            </el-form-item>
+            <el-form-item label="正文 / 标题字体">
+              <div class="skill-inline-grid">
+                <el-select v-model="skillForm.layout_spec.font_zh" style="width: 120px" placeholder="正文字体">
+                  <el-option value="仿宋" label="仿宋" />
+                  <el-option value="宋体" label="宋体" />
+                  <el-option value="微软雅黑" label="微软雅黑" />
+                  <el-option value="黑体" label="黑体" />
+                  <el-option value="楷体" label="楷体" />
+                </el-select>
+                <el-select v-model="skillForm.layout_spec.heading_font_zh" style="width: 120px" placeholder="标题字体">
+                  <el-option value="黑体" label="黑体" />
+                  <el-option value="仿宋" label="仿宋" />
+                  <el-option value="宋体" label="宋体" />
+                  <el-option value="微软雅黑" label="微软雅黑" />
+                  <el-option value="楷体" label="楷体" />
                 </el-select>
               </div>
             </el-form-item>

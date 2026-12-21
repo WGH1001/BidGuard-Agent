@@ -1592,6 +1592,43 @@ export interface FormatJobListOut {
   items: FormatJobOut[]
 }
 
+export interface FormatSampleEvidenceItemOut {
+  field: string
+  summary: string
+  sample_count: number
+  confidence: 'high' | 'medium' | 'low' | 'fallback'
+}
+
+export interface FormatSampleSkillPatchOut {
+  font_zh: string
+  heading_font_zh: string
+  font_size_pt: number
+  line_spacing: number
+  include_toc: boolean
+}
+
+export interface FormatSampleStatsOut {
+  body_samples: number
+  table_samples: number
+  h1_samples: number
+  h2_samples: number
+  h3_samples: number
+  h4_samples: number
+  margins_source: string
+  warnings: string[]
+}
+
+export interface FormatSampleStyleOut {
+  preset_id: string
+  source_filename: string
+  spec: DocLayoutSpec
+  skill_patch: FormatSampleSkillPatchOut
+  has_header_footer: boolean
+  has_toc: boolean
+  stats: FormatSampleStatsOut
+  evidence: FormatSampleEvidenceItemOut[]
+}
+
 export interface PageFormatOptions {
   isDocx?: boolean
   footerPage?: number | null

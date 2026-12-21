@@ -44,6 +44,7 @@ import type {
   FormatJobListOut,
   FormatJobOut,
   FormatPresetListOut,
+  FormatSampleStyleOut,
   HealthOut,
   IndicatorApprovePayload,
   IndicatorEntryUpsertOut,
@@ -961,5 +962,17 @@ export const composerApi = {
   },
   deleteFormatJob(jobId: string): Promise<OkResponse> {
     return del<OkResponse>(`/composer/format/jobs/${encodeURIComponent(jobId)}`)
+  },
+  sampleFormatStyle(payload: {
+    sampleFile: File
+    basePreset?: string
+  }): Promise<FormatSampleStyleOut> {
+    const fd = new FormData()
+    fd.append('sample_file', payload.sampleFile, payload.sampleFile.name)
+    fd.append('base_preset', payload.basePreset || 'gov_standard')
+    return post<FormatSampleStyleOut>('/composer/format/sample-style', fd, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 120000,
+    })
   },
 }

@@ -47,6 +47,7 @@ from backend.schemas import (
     FormatJobOut,
     FormatPresetListOut,
     FormatPresetOut,
+    FormatSampleStyleOut,
     IndicatorApproveRequest,
     IndicatorEntryUpsertOut,
     IndicatorEntryUpsertRequest,
@@ -85,6 +86,7 @@ from core.composer_skills import (
 from core.doc_formatter import (
     CN_FONT_SIZE_PT_MAP,
     FORMAT_PRESETS,
+    extract_docx_style_profile,
     extract_tender_layout_spec,
     normalize_doc_layout_spec,
     reformat_docx_document,
@@ -2110,6 +2112,75 @@ def extract_composer_format_spec(
     finally:
         if temp_extract_dir is not None and temp_extract_dir.is_dir():
             shutil.rmtree(temp_extract_dir, ignore_errors=True)
+
+
+@router.post('/format/sample-style', response_model=FormatSampleStyleOut)
+def sample_composer_docx_style(
+    sample_file: UploadFile = File(...),
+    base_preset: str = Form(default='gov_standard'),
+    current_user: AuthUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> FormatSampleStyleOut:
+    """E56 · 0-Token 纯 Python 确定性吸取 .docx 样稿真实排版样式（原件只读不落库，临时文件即刻清理）。"""
+    tenant_id = int(current_user.tenant_id)
+    orig_name = Path(sample_file.filename or 'sample.docx').name
+    if Path(orig_name).suffix.lower() != '.docx':
+        raise HTTPException(
+            status_code=422,
+            detail={'code': 'INVALID_DOCX_FILE', 'message': f"样稿样式吸取仅支持 .docx 文档（收到：{orig_name}）"},
+        )
+
+    t_dir = _tenant_format_dir(tenant_id)
+    temp_sample_dir = (t_dir / f"_sample_{uuid.uuid4().hex[:10]}").resolve()
+    if not temp_sample_dir.is_relative_to(t_dir):
+        raise HTTPException(status_code=422, detail={'code': 'PATH_TRAVERSAL', 'message': '非法临时目录'})
+    temp_sample_dir.mkdir(parents=True, exist_ok=True)
+    tmp_target = (temp_sample_dir / 'sample.docx').resolve()
+    try:
+        stream_upload_to_path(
+            sample_file,
+            tmp_target,
+            max_bytes=_MAX_UPLOAD_BYTES,
+            empty_message='上传的样稿 .docx 文件为空',
+            too_large_message='样稿文件不能超过 100MB',
+        )
+        with tmp_target.open('rb') as fp:
+            magic = fp.read(4)
+        if magic != b'PK\x03\x04':
+            raise HTTPException(
+                status_code=422,
+                detail={'code': 'INVALID_DOCX_FILE', 'message': '无效的 .docx 文件（ZIP 文件头校验失败）'},
+            )
+        try:
+            raw_profile = extract_docx_style_profile(tmp_target, base_preset=base_preset)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={'code': 'INVALID_DOCX_FILE', 'message': f"样稿 .docx 解析失败，文件可能已损坏：{exc}"},
+            ) from exc
+    finally:
+        if temp_sample_dir.is_dir():
+            shutil.rmtree(temp_sample_dir, ignore_errors=True)
+
+    raw_profile['source_filename'] = orig_name[:200]
+    record_audit(
+        db,
+        action='composer_format_sample_style',
+        tenant_id=tenant_id,
+        user_id=current_user.get('id'),
+        target='composer_format:sample_style',
+        detail_json={
+            'source_filename': orig_name[:120],
+            'base_preset': raw_profile['preset_id'],
+            'body_samples': int(raw_profile['stats']['body_samples']),
+            'table_samples': int(raw_profile['stats']['table_samples']),
+            'has_header_footer': bool(raw_profile['has_header_footer']),
+            'has_toc': bool(raw_profile['has_toc']),
+        },
+    )
+    return FormatSampleStyleOut(**raw_profile)
 
 
 @router.post('/format/apply', response_model=FormatJobOut)
