@@ -13,12 +13,12 @@
 
 生产环境默认采用 **Docker Compose 四容器编排**（见根目录 `docker-compose.yml`）：
 
-| 容器名称 | 镜像 / 构建源 | 职责说明 | 端口与持久化卷 |
+| 容器名称 | 镜像 / 构建源 | 职责说明 | 端口与持久化目录 |
 |---|---|---|---|
 | `bidguard-nginx` | `nginx:alpine` | 对外唯一 Web 入口：静态直发 `frontend/dist`（含 SPA 路由回退、`gzip` 压缩、`/assets/` 30 天长缓存、安全响应头）+ `/api/` 反代至 `app:8000`（配置 SSE 零缓冲与 `100m` 上传上限） | 宿主机 `${APP_PORT:-8000}:80`（本机/手工模板默认 8000；一键 `install.sh` 默认写入 80） |
-| `bidguard-app` | 本地 `Dockerfile` (`python:3.12-slim`) | 核心引擎 F1~F8 + FastAPI **13 组路由** + RapidOCR 离线识别 + 单进程后台 `ThreadPoolExecutor` 线程池 | 内部 `8000`；挂载 `app-data:/app/data`、`app-output:/app/output`、`./config:/app/config:ro`、`./data/corpus/regulations:/app/data/corpus/regulations:ro`、`./data/rules/indicator_library:/app/data/rules/indicator_library` |
-| `bidguard-postgres` | `postgres:16-alpine` | 生产关系型主库（存储 **14 张核心业务表**：含租户、用户、任务、风险项、规则、证照、会话、审计、模型配置、法规主表/条文表、多标书比对、编制草稿与写作 Skills） | 绑定回环 `127.0.0.1:${POSTGRES_PORT:-15432}:5432`（与老项目 `5432` 隔离，支持双项目同机双开）；挂载 `pgdata:/var/lib/postgresql/data` |
-| `bidguard-redis` | `redis:7-alpine` | **扩展预留容器**（开启 AOF 持久化 `--appendonly yes`；当前为单机线程池架构，代码暂未消费 Redis，供未来多节点队列/缓存扩展启用） | 内部 `6379`；挂载 `redis-data:/data` |
+| `bidguard-app` | 本地 `Dockerfile` (`python:3.12-slim`) | 核心引擎 F1~F8 + FastAPI **13 组路由** + RapidOCR 离线识别 + 单进程后台 `ThreadPoolExecutor` 线程池 | 内部 `8000`；挂载 `./data/app-data:/app/data`、`./data/app-output:/app/output`、`./config:/app/config:ro`、`./data/corpus/regulations:/app/data/corpus/regulations:ro`、`./data/rules/indicator_library:/app/data/rules/indicator_library` |
+| `bidguard-postgres` | `postgres:16-alpine` | 生产关系型主库（存储 **15 张核心业务表**：含租户、用户、任务、风险项、规则、证照、会话、审计、模型配置、法规主表/条文表、多标书比对、编制草稿、写作 Skills 与 LLM 用量日志） | 绑定回环 `127.0.0.1:${POSTGRES_PORT:-15432}:5432`（与老项目 `5432` 隔离，支持双项目同机双开）；挂载 `./data/pgdata:/var/lib/postgresql/data` |
+| `bidguard-redis` | `redis:7-alpine` | **扩展预留容器**（开启 AOF 持久化 `--appendonly yes`；当前为单机线程池架构，代码暂未消费 Redis，供未来多节点队列/缓存扩展启用） | 内部 `6379`；挂载 `./data/redis-data:/data` |
 
 ---
 
@@ -105,7 +105,7 @@ vim .env
 
 | 变量名 | 生产推荐值 | 说明与避坑警告 |
 |---|---|---|
-| `POSTGRES_PASSWORD` | 自定义强密码 | 仅 `pgdata` 卷**首次初始化**时生效，后续修改需进库 `ALTER USER` |
+| `POSTGRES_PASSWORD` | 自定义强密码 | 仅 `./data/pgdata` 目录**首次初始化**时生效，后续修改需进库 `ALTER USER` |
 | `AUTH_SECRET` | 32 位以上随机字符串 | 可在 Linux 运行 `openssl rand -hex 32` 生成；配合 `DEBUG=0` 使用 |
 | `DEBUG` | `0` | 设为 `0` 时 `backend/auth.py` 会强校验 `AUTH_SECRET`，未改默认值会直接拒绝启动 |
 | `ADMIN_INITIAL_PASSWORD` | 自定义强密码 | 默认是 `BidGuard2026!`，首次建库前务必改成内部管理员初始密码 |
@@ -141,7 +141,7 @@ docker compose ps
 
 如果公司内网服务器**完全断外网**（无法执行 `npm install`、`pip install` 或拉取 `python:3.12-slim` / `postgres` 镜像），采用**“联网打包机预先 build + `docker save/load` 迁移”**方案。
 
-> **一键离线交付包快捷入口**：若已拿到离线发行包 `bidguard-agent-deploy-1.0.0.tar.gz`，内含 4 个容器离线镜像与 `install.sh`（支持 `--port <端口>` / `--prod`）、`ctl.sh`、`uninstall.sh` 一键脚本，解压后直接 `./install.sh` 即可完成导入、初始化与探针验收；Debian 12 内网完整实操详见 [新服务器部署手册_内网Debian12.md](./新服务器部署手册_内网Debian12.md)。
+> **一键离线交付包快捷入口**：若已拿到离线发行包 `bidguard-agent-deploy-1.0.1.tar.gz`，内含 4 个容器离线镜像与 `install.sh`（支持 `--port <端口>` / `--prod`）、`ctl.sh`、`uninstall.sh` 一键脚本，解压后直接 `./install.sh` 即可完成导入、初始化与探针验收；Debian 12 内网完整实操详见 [新服务器部署手册_内网Debian12.md](./新服务器部署手册_内网Debian12.md)。
 
 ### 第一步：在有网 Linux 构建机（同 CPU 架构，通常 x86_64/amd64）打包
 
@@ -157,12 +157,12 @@ docker compose pull postgres redis nginx
 
 # 3. 导出全套 4 个镜像为单个 tar 包（检查实际镜像名以 docker compose images 为准）
 docker save -o bidguard-images-v1.tar \
-  bidguard-agent-app:latest \
+  bidguard-agent-app:1.0.1 \
   nginx:alpine \
   postgres:16-alpine \
   redis:7-alpine
 ```
-*(提示：若构建机上仓库目录名不是 `BidGuard-Agent`，`app` 镜像名会是 `<目录名小写>-app:latest`，可用 `docker compose images` 查看精确 `Repository:Tag`。)*
+*(提示：`docker-compose.yml` 的 app 镜像 tag 随版本号（当前 `bidguard-agent-app:1.0.1`），可用 `docker compose images` 查看精确 `Repository:Tag`。)*
 
 ### 第二步：将代码目录与镜像包传输至内网 Linux 服务器
 
@@ -258,14 +258,14 @@ sudo systemctl status bidguard
 ```bash
 # 验证 Nginx 入口与后端服务探针（含数据库 SELECT 1 探活；DB 异常时返回 HTTP 503）
 curl http://127.0.0.1:8000/api/health   # 本机/手工模板默认；一键 install.sh 默认 80 时用 http://127.0.0.1/api/health
-# 预期返回：{"status":"ok","service":"bidguard-agent","version":"1.0.0","show_demo_login":false,"database":"ok"}
+# 预期返回：{"status":"ok","service":"bidguard-agent","version":"1.0.1","show_demo_login":false,"database":"ok"}
 ```
 
 打开浏览器访问 `http://服务器IP:8000`（本机/手工模板默认；一键 `install.sh` 默认 80 时访问 `http://服务器IP`。首次用 `admin` / 设定的初始密码登录），进入 `/checks` 后按 `F5` 刷新页面验证 SPA 路由不出现 404。
 
 ### 6.2 代码升级不丢数据流程（以拉取 E19 等新版本为例）
 
-系统自 E11 起内置 `ensure_bid_check_tasks_columns()` 方言感知老库平滑补列机制，常规版本升级**无需执行 `down -v`，不会丢失数据库与标书原件**：
+系统自 E11 起内置 `ensure_bid_check_tasks_columns()` 方言感知老库平滑补列机制，常规版本升级**不会删除 `./data/` 目录，不会丢失数据库与标书原件**：
 
 ```bash
 cd /opt/BidGuard-Agent
@@ -281,9 +281,11 @@ docker compose ps
 > .venv\Scripts\python.exe -m pytest tests/ -q
 > ```
 
-### 6.3 数据备份与恢复（四个持久化命名卷）
+### 6.3 数据备份与恢复（`./data` 下的四个持久化目录）
 
-1. **备份 PostgreSQL 数据库 (`pgdata`)**：
+> v1.0.1 起 `pgdata` / `redis-data` / `app-data` / `app-output` 全部是部署目录内 `./data/` 的绑定挂载目录，直接整目录拷贝即可备份/迁移（与合同审查智能体一致）。
+
+1. **备份 PostgreSQL 数据库 (`./data/pgdata`)**：
    ```bash
    # Linux
    docker exec bidguard-postgres pg_dump -U bidguard -d bidguard > backup_bidguard_$(date +%Y%m%d).sql
@@ -296,11 +298,12 @@ docker compose ps
    ```bash
    cat backup_bidguard_20261110.sql | docker exec -i bidguard-postgres psql -U bidguard -d bidguard
    ```
-3. **备份上传标书原件 (`app-data`) 与导出偏离表/交付包 (`app-output`)**：
+3. **备份上传标书原件 (`./data/app-data`) 与导出偏离表/交付包 (`./data/app-output`)**：
    ```bash
-   docker cp bidguard-app:/app/data ./backup_app_data
-   docker cp bidguard-app:/app/output ./backup_app_output
+   cp -a data/app-data ./backup_app_data
+   cp -a data/app-output ./backup_app_output
    ```
+   *(也可用 `docker cp bidguard-app:/app/data ./backup_app_data`、`docker cp bidguard-app:/app/output ./backup_app_output`。)*
 
 ---
 
@@ -320,6 +323,6 @@ docker compose ps
 6. **体检进度条长期不动，直到最后突然跳 100%**：
    - 反向代理开启了缓冲。核查 Nginx `/api/` 与 `/api/checks/[0-9]+/stream` 均已配 `proxy_buffering off;`、`proxy_cache off;`、`proxy_read_timeout 3600s;`，并重启 nginx。
 7. **修改 `.env` 中的 `POSTGRES_PASSWORD` 后 `app` 报 `password authentication failed`**：
-   - PostgreSQL 官方镜像仅在 `pgdata` 数据卷首次为空时消费密码；若为旧卷，保持原密码或在无保留需求时 `docker compose down -v` 清卷重建。
+   - PostgreSQL 官方镜像仅在 `./data/pgdata` 目录首次为空时消费密码；若目录已有旧数据，保持原密码；确无保留需求时停容器后删除该目录再启动重建（会清库）。
 8. **导出文档或日志时间戳慢 8 小时**：
    - 确认 `.env` 中已设置 `TZ=Asia/Shanghai`，且容器已接收 `TZ` 变量。

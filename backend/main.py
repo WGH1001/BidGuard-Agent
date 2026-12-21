@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from backend.auth import AuthUser, get_auth_secret, get_current_user, record_audit, resolve_show_demo_login
 import backend.database as db_mod
 from backend.database import PROJECT_ROOT, get_db, init_db
+from backend.version import APP_VERSION
 from backend.models import (
     BidCheckTask,
     BidComposeDraft,
@@ -174,7 +175,7 @@ def create_app(
 
     app = FastAPI(
         title='BidGuard-Agent · 投标方标书防废标体检与偏离表生成系统',
-        version='1.0.0',
+        version=APP_VERSION,
         lifespan=lifespan,
         docs_url='/docs' if _api_docs_enabled else None,
         redoc_url='/redoc' if _api_docs_enabled else None,

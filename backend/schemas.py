@@ -11,6 +11,7 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
 
+from backend.version import APP_VERSION
 from core.privacy_sanitizer import is_contact_privacy_mask_enabled
 
 
@@ -58,7 +59,7 @@ class ChangePasswordRequest(BaseModel):
 class HealthOut(BaseModel):
     status: str = 'ok'
     service: str = 'bidguard-agent'
-    version: str = '1.0.0'
+    version: str = APP_VERSION
     show_demo_login: bool = False
     database: str = 'ok'
 

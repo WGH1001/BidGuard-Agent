@@ -5,11 +5,16 @@
 #   2. 准备环境变量：cp deploy/.env.docker.example .env
 #   3. 一键启动编排：docker compose up -d --build
 #   4. 健康检查验证：curl http://127.0.0.1:8000/api/health
+# 数据目录（v1.0.1 起与合同审查保持一致）：pgdata / redis-data / app-data / app-output 全部为
+#   ./data/ 下绑定挂载，随部署目录整体迁移（升级只拷 data/ 与 .env，换目录不丢数据）；
+#   固定项目名 name: bidguard-agent，app 镜像 tag 随版本号（不再占用 :latest）。
 # ==============================================================================
+
+name: bidguard-agent
 
 services:
   app:
-    image: bidguard-agent-app:latest
+    image: bidguard-agent-app:1.0.1
     build:
       context: .
       dockerfile: Dockerfile
@@ -37,8 +42,8 @@ services:
       - STRICT_INNER_MODEL_ONLY=${STRICT_INNER_MODEL_ONLY:-0}
       - TZ=${TZ:-Asia/Shanghai}
     volumes:
-      - app-data:/app/data
-      - app-output:/app/output
+      - ./data/app-data:/app/data
+      - ./data/app-output:/app/output
       - ./config:/app/config:ro
       - ./data/corpus/regulations:/app/data/corpus/regulations:ro
       - ./data/rules/indicator_library:/app/data/rules/indicator_library
@@ -65,7 +70,7 @@ services:
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-15432}:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - ./data/pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-bidguard} -d ${POSTGRES_DB:-bidguard}"]
       interval: 5s
@@ -78,7 +83,7 @@ services:
     container_name: bidguard-redis
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
-      - redis-data:/data
+      - ./data/redis-data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -103,9 +108,3 @@ services:
       timeout: 5s
       retries: 5
     restart: unless-stopped
-
-volumes:
-  pgdata:
-  redis-data:
-  app-data:
-  app-output:

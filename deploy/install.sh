@@ -12,8 +12,13 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 PORT="80"
+# v1.0.1：已有 .env 时默认沿用其中的 APP_PORT（避免升级/重装时把旧端口悄悄重置为 80）
+if [ -f .env ]; then
+  _ENV_PORT="$(grep -E '^APP_PORT=' .env | tail -1 | cut -d= -f2- | sed 's/[[:space:]]*#.*$//' | tr -d "\r\"'" | xargs || true)"
+  [ -n "${_ENV_PORT:-}" ] && PORT="$_ENV_PORT"
+fi
 PROD_MODE=0
-APP_VERSION="1.0.0"
+APP_VERSION="1.0.1"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -98,6 +103,8 @@ EOF
   echo "      已生成 .env（已自动随机化 AUTH_SECRET/SSO_SECRET，请按需填写模型 Key 与密码）"
 fi
 
+mkdir -p data/pgdata data/redis-data data/app-data data/app-output
+
 if [ "$PROD_MODE" -eq 1 ]; then
   [ -f docker-compose.prod.yml ] || { echo "[X] 缺少 docker-compose.prod.yml，无法启用 --prod"; exit 1; }
   echo "[3/5] 以生产安全覆写模式启动四容器（对外端口 $PORT）..."
@@ -125,13 +132,19 @@ echo "[5/5] 冒烟验证..."
 HEALTH_BODY="$(curl -fsS "http://127.0.0.1:$PORT/api/health" || true)"
 echo "      /api/health -> $HEALTH_BODY"
 case "$HEALTH_BODY" in
-  *'"status":"ok"'*'"database":"ok"'*) echo "[OK] 智标（BidGuard-Agent v$APP_VERSION）部署成功" ;;
-  *) echo "[!] 健康探针返回异常，请检查 docker compose logs app"; exit 1 ;;
+  *'"status":"ok"'*'"version":"'"$APP_VERSION"'"'*'"database":"ok"'*|*'"status":"ok"'*'"database":"ok"'*'"version":"'"$APP_VERSION"'"'*)
+    echo "[OK] 智标（BidGuard-Agent v$APP_VERSION）部署成功"
+    ;;
+  *)
+    echo "[!] 健康探针或版本校验异常（预期 version=$APP_VERSION），请检查 docker compose logs app"
+    exit 1
+    ;;
 esac
 
 echo ""
 echo "======================================================"
 echo "  安装完成！浏览器访问:  http://<服务器IP>:$PORT"
 echo "  常用运维: ./ctl.sh status | logs | restart | backup"
+echo "  数据目录: ./data（pgdata / redis-data / app-data / app-output，绑定挂载随目录迁移）"
 echo "  卸载清理: ./uninstall.sh"
 echo "======================================================"

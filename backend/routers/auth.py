@@ -27,6 +27,7 @@ from backend.auth import (
     verify_password,
 )
 from backend.database import get_db
+from backend.version import APP_VERSION
 from backend.models import Tenant, User
 from backend.schemas import (
     AdminUserCreateRequest,
@@ -186,7 +187,7 @@ def build_health_response(db: Session):
             content=HealthOut(
                 status='degraded',
                 service='bidguard-agent',
-                version='1.0.0',
+                version=APP_VERSION,
                 show_demo_login=show_demo,
                 database='error',
             ).model_dump(),
@@ -194,7 +195,7 @@ def build_health_response(db: Session):
     return HealthOut(
         status='ok',
         service='bidguard-agent',
-        version='1.0.0',
+        version=APP_VERSION,
         show_demo_login=show_demo,
         database='ok',
     )

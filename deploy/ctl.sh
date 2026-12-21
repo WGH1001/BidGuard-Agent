@@ -25,7 +25,12 @@ case "$CMD" in
     docker compose restart "${2:-app}"
     ;;
   up)
-    docker compose up -d --no-build
+    # v1.0.1：.env 为生产模式（DEBUG=0）时自动叠加 docker-compose.prod.yml，防误用普通模式拉起
+    if [ -f docker-compose.prod.yml ] && grep -qE '^DEBUG=0($|[[:space:]])' .env 2>/dev/null; then
+      docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-build
+    else
+      docker compose up -d --no-build
+    fi
     ;;
   down)
     docker compose down
