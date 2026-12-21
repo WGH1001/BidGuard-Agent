@@ -21,3 +21,11 @@ data/*.db-wal
 data/corpus/sim_bids/
 data/corpus/truebids/
 docs/submission/
+data/pgdata/
+data/app-data/
+data/app-output/
+data/redis-data/
+~$*.docx
+~WRL*.tmp
+docs/智标-从0生成标书全流程操作手册.md
+docs/智标-从0生成标书全流程操作手册_V1.0.1.docx
