@@ -34,7 +34,7 @@ from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_COLOR_INDEX
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.shared import Inches, Pt, RGBColor
+from docx.shared import Inches, Mm, Pt, RGBColor
 
 from core.composer_skills import (
     DEFAULT_LAYOUT_SPEC,
@@ -2334,16 +2334,24 @@ def _add_doc_heading(
     heading_font_zh: str,
     accent_rgb: RGBColor,
     plain_blind: bool = False,
+    style_profile_spec: Optional[dict[str, Any]] = None,
 ) -> Any:
     style_name = f"Heading {level}"
     if style_name in doc.styles:
         h = doc.add_heading('', level=level)
     else:
         h = doc.add_paragraph()
-    _apply_para_spacing(h, line_spacing=1.2, space_before=10 if level == 1 else 6, space_after=4)
+    h_key = f"h{min(4, max(1, int(level)))}"
+    h_cfg = ((style_profile_spec or {}).get('headings') or {}).get(h_key) if isinstance(style_profile_spec, dict) else None
+    eff_font = str(h_cfg.get('font_zh') or heading_font_zh) if (isinstance(h_cfg, dict) and not plain_blind) else heading_font_zh
+    default_sz = 15.0 if level == 1 else (12.5 if level == 2 else (11.5 if level == 3 else 11.0))
+    eff_sz = float(h_cfg.get('size_pt')) if (isinstance(h_cfg, dict) and h_cfg.get('size_pt') is not None) else default_sz
+    eff_bold = False if plain_blind else (bool(h_cfg.get('bold')) if (isinstance(h_cfg, dict) and 'bold' in h_cfg) else True)
+    eff_before = float(h_cfg.get('space_before_pt')) if (isinstance(h_cfg, dict) and h_cfg.get('space_before_pt') is not None) else (10.0 if level == 1 else 6.0)
+    eff_after = float(h_cfg.get('space_after_pt')) if (isinstance(h_cfg, dict) and h_cfg.get('space_after_pt') is not None) else 4.0
+    _apply_para_spacing(h, line_spacing=1.2, space_before=int(round(eff_before)), space_after=int(round(eff_after)))
     r = h.add_run(text)
-    sz = 15.0 if level == 1 else (12.5 if level == 2 else 11.5)
-    _set_run_font(r, name_zh=heading_font_zh, size_pt=sz, bold=not plain_blind, color=accent_rgb, plain_blind=plain_blind)
+    _set_run_font(r, name_zh=eff_font, size_pt=eff_sz, bold=eff_bold, color=accent_rgb, plain_blind=plain_blind)
     return h
 
 
@@ -2565,9 +2573,30 @@ def _render_chapter_media_candidates(
             )
 
 
-# ── E46 · 企业自有 `.docx` 母版占位符扫描、跨 Run 保样替换与锚点防重插引擎 ──
+# ── E46 + E57 · 企业自有 `.docx` 母版占位符扫描、跨 Run 保样替换与锚点防重插引擎 ──
 
 _TEMPLATE_PLACEHOLDER_RE = re.compile(r'\{\{\s*([A-Za-z0-9_]+)\s*\}\}')
+
+# E57：仅识别 8 个精确中文白名单占位符，普通 【...】 文本一律原样放行且不报 unknown_placeholders
+_TEMPLATE_CN_META_MAP: dict[str, str] = {
+    '【项目名称】': 'project_name',
+    '【项目编号】': 'project_code',
+    '【采购人】': 'buyer_name',
+    '【开标日期】': 'open_date',
+}
+
+_TEMPLATE_CN_ANCHOR_MAP: dict[str, str] = {
+    '【正文插入处】': 'BIDGUARD_BODY',
+    '【报价表插入处】': 'BIDGUARD_PRICE',
+    '【偏离表插入处】': 'BIDGUARD_DEVIATION',
+    '【资格证明插入处】': 'BIDGUARD_CERTS',
+}
+
+_TEMPLATE_CN_WHITELIST: dict[str, str] = {**_TEMPLATE_CN_META_MAP, **_TEMPLATE_CN_ANCHOR_MAP}
+
+_TEMPLATE_TOKEN_RE = re.compile(
+    r'\{\{\s*([A-Za-z0-9_]+)\s*\}\}|(' + '|'.join(re.escape(k) for k in _TEMPLATE_CN_WHITELIST) + r')'
+)
 
 _TEMPLATE_META_FALLBACKS: dict[str, str] = {
     'project_name': '[待人工填报：项目名称]',
@@ -2588,6 +2617,15 @@ _SLOT_TYPE_TO_TEMPLATE_ANCHOR: dict[str, str] = {
     'deviation_table': 'deviation',
     'qualification_checklist': 'certs',
 }
+
+
+def _extract_token_key_and_norm(match: re.Match) -> tuple[str, str]:
+    """统一提取 `{{key}}` 或白名单 `【中文标签】` 的规范键与展示串。"""
+    if match.group(1) is not None:
+        key = match.group(1)
+        return key, f"{{{{{key}}}}}"
+    cn_tok = match.group(2)
+    return _TEMPLATE_CN_WHITELIST[cn_tok], cn_tok
 
 
 def _collect_template_container_paragraphs(
@@ -2682,14 +2720,17 @@ def _replace_placeholders_in_paragraph(paragraph: Any, mapping: dict[str, str]) 
             break
 
         hit = None
-        for m in _TEMPLATE_PLACEHOLDER_RE.finditer(full_text, cursor):
-            if m.group(1) in mapping:
+        hit_key = ''
+        for m in _TEMPLATE_TOKEN_RE.finditer(full_text, cursor):
+            cand_key, _ = _extract_token_key_and_norm(m)
+            if cand_key in mapping:
                 hit = m
+                hit_key = cand_key
                 break
         if hit is None:
             break
 
-        key = hit.group(1)
+        key = hit_key
         replacement = str(mapping[key])
         m_start, m_end = hit.start(), hit.end()
 
@@ -2726,7 +2767,7 @@ def _resolve_template_meta_value(key: str, raw_val: Any) -> str:
 
 
 def inspect_docx_template(template_path: str | Path) -> dict[str, Any]:
-    """E46：0-OCR 扫描企业 `.docx` 母版中的标准元数据占位符、内容锚点与页眉/页脚存在性。"""
+    """E46 + E57：0-OCR 扫描企业 `.docx` 母版中的标准元数据占位符（含 8 个中文白名单标签）、内容锚点与页眉/页脚存在性。"""
     p = Path(template_path)
     doc = Document(str(p))
     all_paras, has_header_footer = _iter_docx_template_paragraphs(doc)
@@ -2738,9 +2779,8 @@ def inspect_docx_template(template_path: str | Path) -> dict[str, Any]:
 
     for para in all_paras:
         txt = para.text or ''
-        for m in _TEMPLATE_PLACEHOLDER_RE.finditer(txt):
-            key = m.group(1)
-            norm = f"{{{{{key}}}}}"
+        for m in _TEMPLATE_TOKEN_RE.finditer(txt):
+            key, norm = _extract_token_key_and_norm(m)
             if norm not in seen_norm:
                 seen_norm.add(norm)
                 detected.append(norm)
@@ -2760,6 +2800,84 @@ def inspect_docx_template(template_path: str | Path) -> dict[str, Any]:
     }
 
 
+def build_sample_company_template_docx() -> bytes:
+    """E57：内存动态生成带中文标准占位符的空白企业 `.docx` 母版样例（零磁盘副作用）。"""
+    doc = Document()
+    sec = doc.sections[0]
+    sec.page_width = Mm(210)
+    sec.page_height = Mm(297)
+    sec.top_margin = Mm(37)
+    sec.bottom_margin = Mm(35)
+    sec.left_margin = Mm(28)
+    sec.right_margin = Mm(26)
+    sec.different_first_page_header_footer = True
+
+    normal = doc.styles['Normal']
+    normal.font.name = '仿宋'
+    normal.font.size = Pt(12)
+
+    hdr = sec.header.paragraphs[0]
+    hdr.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    _set_run_font(hdr.add_run('【项目名称】 · 投标文件'), name_zh='仿宋', size_pt=9.0, color=_COLOR_MUTED)
+
+    ftr = sec.footer.paragraphs[0]
+    ftr.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    _set_run_font(ftr.add_run('企业标准投标母版（请按需替换为本公司页脚与密级提示）'), name_zh='仿宋', size_pt=9.0, color=_COLOR_MUTED)
+
+    p_logo = doc.add_paragraph()
+    p_logo.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    _apply_para_spacing(p_logo, space_before=12, space_after=18)
+    _set_run_font(p_logo.add_run('（请在此处粘贴本公司 Logo 或保持留白）'), name_zh='仿宋', size_pt=10.0, color=_COLOR_MUTED)
+
+    p_title = doc.add_paragraph()
+    p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    _apply_para_spacing(p_title, line_spacing=1.35, space_before=16, space_after=10)
+    _set_run_font(p_title.add_run('【项目名称】'), name_zh='黑体', size_pt=20.0, bold=True, color=_COLOR_NAVY)
+
+    p_sub = doc.add_paragraph()
+    p_sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    _apply_para_spacing(p_sub, space_before=4, space_after=24)
+    _set_run_font(p_sub.add_run('投 标 文 件'), name_zh='黑体', size_pt=24.0, bold=True, color=_COLOR_NAVY)
+
+    tbl = doc.add_table(rows=5, cols=2)
+    _apply_table_grid_style(tbl)
+    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    rows_meta = (
+        ('项目编号', '【项目编号】'),
+        ('采购人名称', '【采购人】'),
+        ('开标日期', '【开标日期】'),
+        ('投标人名称（盖章）', '请替换为本公司法定全称'),
+        ('法定代表人或授权代表', '请填写或签章'),
+    )
+    for idx, (k, v) in enumerate(rows_meta):
+        c0, c1 = tbl.rows[idx].cells[0], tbl.rows[idx].cells[1]
+        _style_table_cell(c0, width_in=2.1)
+        _style_table_cell(c1, width_in=4.1)
+        _shade_cell(c0, 'F1F5F9')
+        _set_run_font(c0.paragraphs[0].add_run(k), name_zh='黑体', size_pt=10.5, bold=True, color=_COLOR_NAVY)
+        _set_run_font(c1.paragraphs[0].add_run(v), name_zh='仿宋', size_pt=10.5, color=_COLOR_NAVY)
+
+    doc.add_page_break()
+
+    p_tip = doc.add_paragraph()
+    _apply_para_spacing(p_tip, line_spacing=1.5, space_before=2, space_after=8)
+    _set_run_font(
+        p_tip.add_run('使用说明：上传本母版后，系统将自动保留上方封面与页眉页脚，并在下方「正文插入处」原位生成全套投标书章节（也可按需拆分放置【报价表插入处】、【偏离表插入处】、【资格证明插入处】）。'),
+        name_zh='仿宋',
+        size_pt=10.0,
+        color=_COLOR_MUTED,
+    )
+
+    p_body_anchor = doc.add_paragraph()
+    _apply_para_spacing(p_body_anchor, line_spacing=1.5, space_before=4, space_after=4)
+    p_body_anchor.paragraph_format.first_line_indent = Pt(24.0)
+    _set_run_font(p_body_anchor.add_run('【正文插入处】'), name_zh='仿宋', size_pt=12.0, color=_COLOR_NAVY)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
 def _render_blueprint_section(
     doc: Document,
     sec_data: dict[str, Any],
@@ -2775,8 +2893,19 @@ def _render_blueprint_section(
     tenant_id: Optional[int] = None,
     media_dir: Optional[str | Path] = None,
     bm_counter: Optional[list[int]] = None,
+    style_profile_spec: Optional[dict[str, Any]] = None,
 ) -> None:
-    """将单个 BlueprintSection 渲染追加至目标 Document（供默认排版与母版套打复用）。"""
+    """将单个 BlueprintSection 渲染追加至目标 Document（供默认排版、style_only 与母版套打复用）。"""
+    sp_body = (style_profile_spec or {}).get('body') if isinstance(style_profile_spec, dict) else None
+    sp_tbl = (style_profile_spec or {}).get('table') if isinstance(style_profile_spec, dict) else None
+    if isinstance(sp_body, dict) and sp_body.get('first_line_indent_chars') is not None:
+        body_indent_pt = round(max(0.0, float(sp_body['first_line_indent_chars'])) * float(font_size), 2)
+    else:
+        body_indent_pt = 22.0
+    tbl_font = str(sp_tbl.get('font_zh') or font_zh) if (isinstance(sp_tbl, dict) and not is_blind) else font_zh
+    tbl_hdr_font = tbl_font if isinstance(sp_tbl, dict) else heading_font
+    tbl_sz = float(sp_tbl.get('size_pt')) if (isinstance(sp_tbl, dict) and sp_tbl.get('size_pt') is not None) else None
+
     def _run(run, *, name_zh: str = font_zh, size_pt: float = 10.5, bold: bool = False, color: Optional[RGBColor] = None) -> None:
         _set_run_font(run, name_zh=name_zh, size_pt=size_pt, bold=bold, color=color, plain_blind=is_blind)
 
@@ -2792,6 +2921,7 @@ def _render_blueprint_section(
         heading_font_zh=heading_font,
         accent_rgb=accent_rgb,
         plain_blind=is_blind,
+        style_profile_spec=style_profile_spec,
     )
     blocks = sec_data.get('content_blocks') or []
 
@@ -2802,21 +2932,22 @@ def _render_blueprint_section(
             _apply_table_grid_style(tbl)
             tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
             headers_kv = ('响应项目 / 条款', '拟响应内容与核对占位')
+            kv_sz = tbl_sz if tbl_sz is not None else 10.0
             for i, h_txt in enumerate(headers_kv):
                 c = tbl.rows[0].cells[i]
                 _style_table_cell(c, width_in=2.1 if i == 0 else 4.2)
                 _shade(c, hdr_bg)
                 r = c.paragraphs[0].add_run(h_txt)
-                _run(r, name_zh=heading_font, size_pt=10, bold=True, color=_COLOR_NAVY)
+                _run(r, name_zh=tbl_hdr_font, size_pt=kv_sz, bold=True, color=_COLOR_NAVY)
             for item in kv_rows:
                 rc = tbl.add_row().cells
                 _style_table_cell(rc[0], width_in=2.1)
                 _style_table_cell(rc[1], width_in=4.2)
                 r0 = rc[0].paragraphs[0].add_run(str(item.get('label') or ''))
-                _run(r0, name_zh=font_zh, size_pt=10, bold=True, color=_COLOR_NAVY)
+                _run(r0, name_zh=tbl_font, size_pt=kv_sz, bold=True, color=_COLOR_NAVY)
                 r1 = rc[1].paragraphs[0].add_run(str(item.get('value') or ''))
                 is_hl = bool(item.get('highlight')) and not is_blind
-                _run(r1, name_zh=font_zh, size_pt=10, bold=is_hl, color=_COLOR_RED if is_hl else _COLOR_NAVY)
+                _run(r1, name_zh=tbl_font, size_pt=kv_sz, bold=is_hl, color=_COLOR_RED if is_hl else _COLOR_NAVY)
                 if is_hl:
                     r1.font.highlight_color = WD_COLOR_INDEX.YELLOW
         for b in blocks:
@@ -2829,7 +2960,7 @@ def _render_blueprint_section(
                     highlight_manual=bool(b.get('highlight')),
                     font_size=font_size,
                     line_spacing=line_spacing,
-                    first_line_indent_pt=22.0,
+                    first_line_indent_pt=body_indent_pt,
                     plain_blind=is_blind,
                 )
 
@@ -2855,18 +2986,20 @@ def _render_blueprint_section(
                 heading_font_zh=heading_font,
                 accent_rgb=accent_rgb,
                 plain_blind=is_blind,
+                style_profile_spec=style_profile_spec,
             )
             tbl = doc.add_table(rows=1, cols=6)
             _apply_table_grid_style(tbl)
             tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
             col_w = (0.45, 1.4, 0.95, 1.65, 0.95, 0.9)
             headers = ('序号', '招标所需证照/资质', '要求角色', '台账核对结果', '有效期/证号', '附页 / 原件')
+            q_sz = tbl_sz if tbl_sz is not None else 9.0
             for i, h in enumerate(headers):
                 c = tbl.rows[0].cells[i]
                 _style_table_cell(c, width_in=col_w[i])
                 _shade(c, hdr_bg)
                 r = c.paragraphs[0].add_run(h)
-                _run(r, name_zh=heading_font, size_pt=9.0, bold=True, color=_COLOR_NAVY)
+                _run(r, name_zh=tbl_hdr_font, size_pt=q_sz, bold=True, color=_COLOR_NAVY)
 
             resolved_imgs: dict[int, Optional[Path]] = {}
             for idx, b in enumerate(cert_rows, start=1):
@@ -2879,16 +3012,16 @@ def _render_blueprint_section(
                 rc = tbl.add_row().cells
                 for i in range(6):
                     _style_table_cell(rc[i], width_in=col_w[i])
-                _run(rc[0].paragraphs[0].add_run(str(idx)), name_zh=font_zh, size_pt=9.0)
-                _run(rc[1].paragraphs[0].add_run(str(b.get('cert_name') or '')), name_zh=font_zh, size_pt=9.0)
-                _run(rc[2].paragraphs[0].add_run(role_txt), name_zh=font_zh, size_pt=9.0)
+                _run(rc[0].paragraphs[0].add_run(str(idx)), name_zh=tbl_font, size_pt=q_sz)
+                _run(rc[1].paragraphs[0].add_run(str(b.get('cert_name') or '')), name_zh=tbl_font, size_pt=q_sz)
+                _run(rc[2].paragraphs[0].add_run(role_txt), name_zh=tbl_font, size_pt=q_sz)
                 st = str(b.get('ledger_status') or '')
                 r_st = rc[3].paragraphs[0].add_run(str(b.get('display_status') or ''))
                 col_st = _COLOR_GREEN if st == 'valid' else (_COLOR_RED if st in ('expired', 'not_in_ledger') else _COLOR_AMBER)
-                _run(r_st, name_zh=font_zh, size_pt=8.8, bold=(st != 'valid'), color=col_st)
-                _run(rc[4].paragraphs[0].add_run(f"{b.get('valid_until') or '—'}\n{b.get('cert_no') or ''}".strip()), name_zh=font_zh, size_pt=8.8)
+                _run(r_st, name_zh=tbl_font, size_pt=q_sz, bold=(st != 'valid'), color=col_st)
+                _run(rc[4].paragraphs[0].add_run(f"{b.get('valid_until') or '—'}\n{b.get('cert_no') or ''}".strip()), name_zh=tbl_font, size_pt=q_sz)
                 att_flag = '暗标隐图' if hide_media else ('已嵌图' if img_p is not None else ('PDF原件' if b.get('has_attachment') else '待粘贴'))
-                _run(rc[5].paragraphs[0].add_run(f"见 2.{idx}\n({att_flag})"), name_zh=font_zh, size_pt=8.8)
+                _run(rc[5].paragraphs[0].add_run(f"见 2.{idx}\n({att_flag})"), name_zh=tbl_font, size_pt=q_sz)
 
             for idx, b in enumerate(cert_rows, start=1):
                 c_title = str(b.get('cert_name') or '证明文件')
@@ -2903,6 +3036,7 @@ def _render_blueprint_section(
                     heading_font_zh=heading_font,
                     accent_rgb=accent_rgb,
                     plain_blind=is_blind,
+                    style_profile_spec=style_profile_spec,
                 )
                 _add_styled_paragraph(
                     doc,
@@ -2984,36 +3118,37 @@ def _render_blueprint_section(
             _apply_table_grid_style(tbl)
             tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
             col_w = (0.45, 0.85, 1.95, 1.50, 0.70, 0.85)
+            d_sz = tbl_sz if tbl_sz is not None else 9.0
             for i, h in enumerate(('序号', '条款号', '招标实质性要求', '我方响应（初稿）', '偏离状态', '投标响应页码')):
                 c = tbl.rows[0].cells[i]
                 _style_table_cell(c, width_in=col_w[i])
                 _shade(c, hdr_bg)
-                _run(c.paragraphs[0].add_run(h), name_zh=heading_font, size_pt=9.5, bold=True, color=_COLOR_NAVY)
+                _run(c.paragraphs[0].add_run(h), name_zh=tbl_hdr_font, size_pt=d_sz, bold=True, color=_COLOR_NAVY)
             for b in dev_rows:
                 rc = tbl.add_row().cells
                 for i in range(6):
                     _style_table_cell(rc[i], width_in=col_w[i])
-                _run(rc[0].paragraphs[0].add_run(str(b.get('seq') or '')), name_zh=font_zh, size_pt=9.0)
-                _run(rc[1].paragraphs[0].add_run(str(b.get('clause_no') or '')), name_zh=font_zh, size_pt=9.0)
-                _run(rc[2].paragraphs[0].add_run(str(b.get('tender_requirement') or '')), name_zh=font_zh, size_pt=9.0)
+                _run(rc[0].paragraphs[0].add_run(str(b.get('seq') or '')), name_zh=tbl_font, size_pt=d_sz)
+                _run(rc[1].paragraphs[0].add_run(str(b.get('clause_no') or '')), name_zh=tbl_font, size_pt=d_sz)
+                _run(rc[2].paragraphs[0].add_run(str(b.get('tender_requirement') or '')), name_zh=tbl_font, size_pt=d_sz)
                 r_resp = rc[3].paragraphs[0].add_run(str(b.get('bid_response') or ''))
                 is_hl = bool(b.get('highlight')) and '[AI草稿' not in str(b.get('bid_response') or '') and not is_blind
-                _run(r_resp, name_zh=font_zh, size_pt=9.0, bold=is_hl, color=_COLOR_AMBER if is_hl else _COLOR_NAVY)
+                _run(r_resp, name_zh=tbl_font, size_pt=d_sz, bold=is_hl, color=_COLOR_AMBER if is_hl else _COLOR_NAVY)
                 if is_hl:
                     r_resp.font.highlight_color = WD_COLOR_INDEX.YELLOW
-                _run(rc[4].paragraphs[0].add_run(str(b.get('deviation') or '')), name_zh=font_zh, size_pt=9.0)
+                _run(rc[4].paragraphs[0].add_run(str(b.get('deviation') or '')), name_zh=tbl_font, size_pt=d_sz)
                 bm_target = str(b.get('target_bookmark') or '').strip()
                 if bm_target:
                     _append_pageref_field(
                         rc[5].paragraphs[0],
                         bookmark_name=bm_target,
                         fallback_text='按F9更新',
-                        font_zh=font_zh,
-                        size_pt=8.5,
+                        font_zh=tbl_font,
+                        size_pt=min(d_sz, 9.0),
                         plain_blind=is_blind,
                     )
                 else:
-                    _run(rc[5].paragraphs[0].add_run('[待人工核对页码]'), name_zh=font_zh, size_pt=8.5, color=_COLOR_MUTED)
+                    _run(rc[5].paragraphs[0].add_run('[待人工核对页码]'), name_zh=tbl_font, size_pt=min(d_sz, 9.0), color=_COLOR_MUTED)
         else:
             _add_styled_paragraph(doc, '[待人工补充：请结合第四章技术与商务要求核填偏离表]', font_zh=font_zh, highlight_manual=True, plain_blind=is_blind)
 
@@ -3028,6 +3163,7 @@ def _render_blueprint_section(
                     heading_font_zh=heading_font,
                     accent_rgb=accent_rgb,
                     plain_blind=is_blind,
+                    style_profile_spec=style_profile_spec,
                 )
                 if b.get('bookmark_name'):
                     _attach_ooxml_bookmark(
@@ -3056,7 +3192,7 @@ def _render_blueprint_section(
                         font_zh=font_zh,
                         font_size=font_size,
                         line_spacing=line_spacing,
-                        first_line_indent_pt=22.0,
+                        first_line_indent_pt=body_indent_pt,
                         color=_COLOR_NAVY,
                         plain_blind=is_blind,
                     )
@@ -3077,16 +3213,17 @@ def _render_blueprint_section(
                     _apply_table_grid_style(t_doc)
                     t_doc.alignment = WD_TABLE_ALIGNMENT.CENTER
                     col_unit = round(6.2 / max(1, len(hdrs)), 2)
+                    a_sz = tbl_sz if tbl_sz is not None else 9.5
                     for idx, ht in enumerate(hdrs):
                         c = t_doc.rows[0].cells[idx]
                         _style_table_cell(c, width_in=col_unit)
                         _shade(c, hdr_bg)
-                        _run(c.paragraphs[0].add_run(str(ht)), name_zh=heading_font, size_pt=9.5, bold=True, color=_COLOR_NAVY)
+                        _run(c.paragraphs[0].add_run(str(ht)), name_zh=tbl_hdr_font, size_pt=a_sz, bold=True, color=_COLOR_NAVY)
                     for r_vals in ai_tbl['rows']:
                         rc = t_doc.add_row().cells
                         for idx, val in enumerate(r_vals[:len(hdrs)]):
                             _style_table_cell(rc[idx], width_in=col_unit)
-                            _run(rc[idx].paragraphs[0].add_run(str(val)), name_zh=font_zh, size_pt=9.5, color=_COLOR_NAVY)
+                            _run(rc[idx].paragraphs[0].add_run(str(val)), name_zh=tbl_font, size_pt=a_sz, color=_COLOR_NAVY)
                 for sn in b.get('reference_snippets') or []:
                     tbl = doc.add_table(rows=1, cols=1)
                     _apply_table_grid_style(tbl)
@@ -3116,6 +3253,7 @@ def _render_blueprint_section(
                 heading_font_zh=heading_font,
                 accent_rgb=accent_rgb,
                 plain_blind=is_blind,
+                style_profile_spec=style_profile_spec,
             )
             if b.get('bookmark_name'):
                 _attach_ooxml_bookmark(
@@ -3189,17 +3327,18 @@ def _render_blueprint_section(
             tbl = doc.add_table(rows=1, cols=4)
             _apply_table_grid_style(tbl)
             tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+            l_sz = tbl_sz if tbl_sz is not None else 9.0
             for i, h in enumerate(('企业台账证照', '证号', '效期类型', '原件附件')):
                 c = tbl.rows[0].cells[i]
                 _style_table_cell(c, width_in=1.55)
                 _shade(c, hdr_bg)
-                _run(c.paragraphs[0].add_run(h), name_zh=heading_font, size_pt=9.5, bold=True)
+                _run(c.paragraphs[0].add_run(h), name_zh=tbl_hdr_font, size_pt=l_sz, bold=True)
             for lr in ledger_rows:
                 rc = tbl.add_row().cells
-                _run(rc[0].paragraphs[0].add_run(str(lr.get('cert_name') or '')), name_zh=font_zh, size_pt=9.0)
-                _run(rc[1].paragraphs[0].add_run(str(lr.get('cert_no') or '')), name_zh=font_zh, size_pt=9.0)
-                _run(rc[2].paragraphs[0].add_run(str(lr.get('valid_until') or '')), name_zh=font_zh, size_pt=9.0)
-                _run(rc[3].paragraphs[0].add_run(str(lr.get('attachment_name') or '')), name_zh=font_zh, size_pt=9.0)
+                _run(rc[0].paragraphs[0].add_run(str(lr.get('cert_name') or '')), name_zh=tbl_font, size_pt=l_sz)
+                _run(rc[1].paragraphs[0].add_run(str(lr.get('cert_no') or '')), name_zh=tbl_font, size_pt=l_sz)
+                _run(rc[2].paragraphs[0].add_run(str(lr.get('valid_until') or '')), name_zh=tbl_font, size_pt=l_sz)
+                _run(rc[3].paragraphs[0].add_run(str(lr.get('attachment_name') or '')), name_zh=tbl_font, size_pt=l_sz)
 
 
 def _export_with_company_template(
@@ -3216,8 +3355,9 @@ def _export_with_company_template(
     output_path: str | Path,
     tenant_id: Optional[int] = None,
     media_dir: Optional[str | Path] = None,
+    style_profile_spec: Optional[dict[str, Any]] = None,
 ) -> Path:
-    """E46 + E52：基于企业自有 `.docx` 母版套打生成投标初稿（跨 Run 保样替换 + 锚点防重插 + 书签不冲突 + 图文与 PAGEREF 渲染）。"""
+    """E46 + E52 + E57：基于企业自有 `.docx` 母版套打生成投标初稿（支持 `{{...}}` 与 8 个中文白名单占位符，新插入内容按提取样式渲染）。"""
     tpl_p = Path(template_docx_path)
     if not tpl_p.is_file():
         raise FileNotFoundError(f"企业 Word 母版文件不存在：{template_docx_path}")
@@ -3252,8 +3392,9 @@ def _export_with_company_template(
     for para in body_paras:
         txt = para.text or ''
         keys_in_p: list[str] = []
-        for m in _TEMPLATE_PLACEHOLDER_RE.finditer(txt):
-            anchor_key = _TEMPLATE_CONTENT_ANCHORS.get(m.group(1))
+        for m in _TEMPLATE_TOKEN_RE.finditer(txt):
+            tok_key, _ = _extract_token_key_and_norm(m)
+            anchor_key = _TEMPLATE_CONTENT_ANCHORS.get(tok_key)
             if anchor_key:
                 keys_in_p.append(anchor_key)
                 found_anchor_keys.add(anchor_key)
@@ -3303,6 +3444,7 @@ def _export_with_company_template(
                     tenant_id=tenant_id,
                     media_dir=media_dir,
                     bm_counter=bm_counter,
+                    style_profile_spec=style_profile_spec,
                 )
             insert_end_idx = len(body_el) - (1 if has_trailing_sect else 0)
             new_elems = list(body_el)[insert_start_idx:insert_end_idx]
@@ -3337,6 +3479,7 @@ def _export_with_company_template(
                 tenant_id=tenant_id,
                 media_dir=media_dir,
                 bm_counter=bm_counter,
+                style_profile_spec=style_profile_spec,
             )
 
     _ensure_docx_update_fields(doc)
@@ -3351,10 +3494,11 @@ def export_composed_bid_docx(
     output_path: str | Path,
     *,
     template_docx_path: Optional[str | Path] = None,
+    style_profile_spec: Optional[dict[str, Any]] = None,
     tenant_id: Optional[int] = None,
     media_dir: Optional[str | Path] = None,
 ) -> Path:
-    """按 Skill `skill_layout` 规范渲染独立封面 + 原生目录/标题 + 洁净标书正文 `.docx`（支持 E43 暗标素颜与 E46 企业母版套打）。"""
+    """按 Skill `skill_layout` 与可选 E57 `style_profile_spec` 渲染洁净标书正文 `.docx`（支持 E43 暗标素颜、E46 母版套打与 E57 `style_only` 零旧内容样式落地）。"""
     bp = blueprint.to_dict() if isinstance(blueprint, BidBlueprint) else dict(blueprint)
     is_blind = bool(bp.get('blind_bid_mode'))
     is_section_scope = str(bp.get('compose_scope') or (bp.get('stats') or {}).get('compose_scope') or 'full') == 'section'
@@ -3364,6 +3508,16 @@ def export_composed_bid_docx(
             raise ValueError('BLIND_BID_TEMPLATE_CONFLICT: 开启暗标素颜模式时严禁套用企业 Word 母版')
         if is_section_scope:
             raise ValueError('SECTION_COMPOSE_TEMPLATE_UNSUPPORTED: 单章节专项补写不支持套用全书企业 Word 母版')
+
+    # 若未显式传 style_profile_spec，尝试读取冻结在蓝图/stats 中的样稿样式快照
+    eff_style_spec: Optional[dict[str, Any]] = None
+    raw_spec = style_profile_spec if isinstance(style_profile_spec, dict) else (
+        bp.get('template_style_spec')
+        if isinstance(bp.get('template_style_spec'), dict)
+        else ((bp.get('stats') or {}).get('template_style_spec') if isinstance((bp.get('stats') or {}).get('template_style_spec'), dict) else None)
+    )
+    if raw_spec:
+        eff_style_spec = dict(raw_spec)
 
     target_sec_topic = str(bp.get('target_section_topic') or (bp.get('stats') or {}).get('target_section_topic') or '专项章节')
     blind_rules_set = set(bp.get('blind_rules') or (_BLIND_RULE_KEYS if is_blind else ()))
@@ -3379,10 +3533,17 @@ def export_composed_bid_docx(
     if bp.get('skill_id') is None and isinstance(bp.get('skill_layout'), dict) and 'append_checklist_at_end' in bp['skill_layout']:
         layout['append_checklist_at_end'] = bool(bp['skill_layout']['append_checklist_at_end'])
 
-    font_zh = str(layout['font_zh'])
-    heading_font = font_zh if is_blind else str(layout['heading_font_zh'])
-    font_size = float(layout['font_size_pt'])
-    line_spacing = float(layout['line_spacing'])
+    sp_body = (eff_style_spec or {}).get('body') if isinstance(eff_style_spec, dict) else None
+    sp_h1 = ((eff_style_spec or {}).get('headings') or {}).get('h1') if isinstance(eff_style_spec, dict) else None
+    font_zh = str(sp_body.get('font_zh') or layout['font_zh']) if isinstance(sp_body, dict) else str(layout['font_zh'])
+    if is_blind:
+        heading_font = font_zh
+    elif isinstance(sp_h1, dict) and sp_h1.get('font_zh'):
+        heading_font = str(sp_h1['font_zh'])
+    else:
+        heading_font = str(layout['heading_font_zh'])
+    font_size = float(sp_body['size_pt']) if (isinstance(sp_body, dict) and sp_body.get('size_pt') is not None) else float(layout['font_size_pt'])
+    line_spacing = float(sp_body['line_spacing']) if (isinstance(sp_body, dict) and sp_body.get('line_spacing') is not None) else float(layout['line_spacing'])
     accent_rgb = _COLOR_BLACK if is_blind else _hex_to_rgb(str(layout['accent_color_hex']))
     hdr_bg = str(layout['table_header_bg'])
     cover_style = str(layout['cover_style'])
@@ -3401,6 +3562,7 @@ def export_composed_bid_docx(
             output_path=output_path,
             tenant_id=tenant_id,
             media_dir=media_dir,
+            style_profile_spec=eff_style_spec,
         )
 
     def _run(run, *, name_zh: str = font_zh, size_pt: float = 10.5, bold: bool = False, color: Optional[RGBColor] = None) -> None:
@@ -3417,7 +3579,7 @@ def export_composed_bid_docx(
     normal_style.font.size = Pt(font_size)
     if is_blind:
         normal_style.font.color.rgb = _COLOR_BLACK
-        for st_name in ('Heading 1', 'Heading 2', 'Heading 3'):
+        for st_name in ('Heading 1', 'Heading 2', 'Heading 3', 'Heading 4'):
             if st_name in doc.styles:
                 st = doc.styles[st_name]
                 st.font.name = font_zh
@@ -3425,13 +3587,32 @@ def export_composed_bid_docx(
                 st.font.italic = False
                 st.font.underline = False
                 st.font.color.rgb = _COLOR_BLACK
+    elif isinstance(eff_style_spec, dict) and isinstance(eff_style_spec.get('headings'), dict):
+        for lvl_i in (1, 2, 3, 4):
+            st_name = f"Heading {lvl_i}"
+            h_cfg = eff_style_spec['headings'].get(f"h{lvl_i}")
+            if st_name in doc.styles and isinstance(h_cfg, dict):
+                st = doc.styles[st_name]
+                if h_cfg.get('font_zh'):
+                    st.font.name = str(h_cfg['font_zh'])
+                if h_cfg.get('size_pt') is not None:
+                    st.font.size = Pt(float(h_cfg['size_pt']))
+                if 'bold' in h_cfg:
+                    st.font.bold = bool(h_cfg['bold'])
 
-    # 页边距与页眉页脚设置（暗标模式清空全部页眉页脚）
+    # 页边距与页眉页脚设置（style_only 真实应用提取出的 margins_mm；暗标模式强制清空页眉页脚）
+    sp_margins = (eff_style_spec or {}).get('margins_mm') if isinstance(eff_style_spec, dict) else None
     for sec in doc.sections:
-        sec.top_margin = Inches(0.95)
-        sec.bottom_margin = Inches(0.9)
-        sec.left_margin = Inches(1.0)
-        sec.right_margin = Inches(1.0)
+        if isinstance(sp_margins, dict) and all(sp_margins.get(k) is not None for k in ('top', 'bottom', 'left', 'right')):
+            sec.top_margin = Mm(float(sp_margins['top']))
+            sec.bottom_margin = Mm(float(sp_margins['bottom']))
+            sec.left_margin = Mm(float(sp_margins['left']))
+            sec.right_margin = Mm(float(sp_margins['right']))
+        else:
+            sec.top_margin = Inches(0.95)
+            sec.bottom_margin = Inches(0.9)
+            sec.left_margin = Inches(1.0)
+            sec.right_margin = Inches(1.0)
         if is_blind:
             sec.different_first_page_header_footer = False
             for p in list(sec.header.paragraphs):
@@ -3460,6 +3641,7 @@ def export_composed_bid_docx(
             heading_font_zh=heading_font,
             accent_rgb=accent_rgb,
             plain_blind=is_blind,
+            style_profile_spec=eff_style_spec,
         )
     elif is_blind:
         _add_doc_heading(
@@ -3469,6 +3651,7 @@ def export_composed_bid_docx(
             heading_font_zh=heading_font,
             accent_rgb=accent_rgb,
             plain_blind=True,
+            style_profile_spec=eff_style_spec,
         )
     else:
         top_spacer = doc.add_paragraph()
@@ -3528,7 +3711,15 @@ def export_composed_bid_docx(
 
     # ── 2. 目录索引页（include_toc=True 且未被暗标禁目录或单章补写跳过）──────
     if not is_section_scope and layout.get('include_toc', True) and not blind_toc_forbidden:
-        _add_doc_heading(doc, '目  录', level=1, heading_font_zh=heading_font, accent_rgb=accent_rgb, plain_blind=is_blind)
+        _add_doc_heading(
+            doc,
+            '目  录',
+            level=1,
+            heading_font_zh=heading_font,
+            accent_rgb=accent_rgb,
+            plain_blind=is_blind,
+            style_profile_spec=eff_style_spec,
+        )
         p_toc_tip = doc.add_paragraph()
         _insert_toc_field(p_toc_tip)
         _add_styled_paragraph(
@@ -3583,6 +3774,7 @@ def export_composed_bid_docx(
             tenant_id=tenant_id,
             media_dir=media_dir,
             bm_counter=bm_counter,
+            style_profile_spec=eff_style_spec,
         )
 
     if is_blind:

@@ -1001,10 +1001,22 @@ class ComposerDraftMediaSelectionsRequest(BaseModel):
     selections: list[ComposerDraftMediaSelectionItem] = Field(default_factory=list, max_length=200)
 
 
+class ComposerTemplateUpdateRequest(BaseModel):
+    template_mode: Literal['style_only', 'cover_and_style']
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+
+
 class ComposerTemplateOut(BaseModel):
     template_id: str
     name: str
     original_filename: str
+    template_mode: Literal['style_only', 'cover_and_style'] = 'cover_and_style'
+    auto_recommended_mode: Literal['style_only', 'cover_and_style'] = 'cover_and_style'
+    body_samples: int = 0
+    style_summary: str = ''
+    style_profile_spec: Optional[dict[str, Any]] = None
+    style_evidence: list[dict[str, Any]] = Field(default_factory=list)
+    has_toc: bool = False
     placeholders_detected: list[str] = Field(default_factory=list)
     unknown_placeholders: list[str] = Field(default_factory=list)
     has_header_footer: bool = False
@@ -1026,6 +1038,7 @@ class ComposeDraftSummaryOut(BaseModel):
     skill_name: str = ''
     template_id: Optional[str] = None
     template_name: Optional[str] = None
+    template_mode: Optional[str] = None
     biz_line: str = 'general'
     use_indicator_library: bool = False
     blind_bid_mode: bool = False

@@ -54,23 +54,23 @@ BidGuard-Agent/
 ├── core/                                # 26 个功能模块（F1~F8 + 评分预估 + 写作 Skills + 指标库 + 动态排版 + 合规脱敏 + 混合检索 + 法规库 + 交叉比对，逐项状态见 §3）
 ├── backend/                             # main + models(15表) + schemas + 13 组路由
 ├── frontend/                            # Vue3 + TS：15 个视图全部落地（含独立排版子组件 BidReformatPanel.vue 与用量统计子组件 UsageCostPanel.vue）
-├── tests/                               # 60 个 test_*.py 测试文件（含 __init__.py 共 61 个 .py），全量验收基线 394 项（393 passed, 1 skipped）
+├── tests/                               # 62 个 test_*.py 测试文件（含 __init__.py 共 63 个 .py），全量验收基线 404 项（403 passed, 1 skipped）
 ├── scripts/                             # build_f1_baseline.py / build_indicator_library.py / eval_f1_llm.py / probe_reasoning_efforts.py
 ├── data/
 │   ├── corpus/m0_samples/               # 11 份语料 + baseline / ground_truth / llm_eval 三本账（§4）
 │   ├── corpus/regulations/              # E4：4 部法律 JSON 种子 + originals/ 原文（含 87 号令扫描 PDF）
 │   └── rules/                           # law_source/ 法规官方文本 + indicator_library/（E41/E45 常见指标与业务线口径库）
 ├── deploy/                              # install.sh / ctl.sh / uninstall.sh / .env.docker.example / nginx/nginx.conf
-└── docs/                                # DEPLOY.md / 新服务器部署手册_内网Debian12.md / cards/（B1~E55 全套定稿）
+└── docs/                                # DEPLOY.md / 新服务器部署手册_内网Debian12.md / cards/（B1~E57 全套定稿）
 ```
 
 ---
 
 ## 2. 当前基线（截至 2026-12-21）
 
-- **开发阶段**：一期（3 周排期 + E1~E45 + P0/P1 安全加固与离线交付）已全部验收入库；二期 **E47**（`4be9163`）、**E48**（`f67d94b`）、**E49**（`0454233`）、**E46**（`8b26e2f`）、**E50**（`2dc5284` / `03423ab` / `d207ea2`）、**E51**（`aec3f40`）、**E52**（`96ab468`）、**E53（百页合标动态排版引擎卡）**（`0a8f600`）、**E54（全链路 Token 用量与参考成本统计卡）**（`669da78`）已全部入库（含 `2cab2fc`/`16b035a`/`475532a`/`1dd8baa` 部署与模型/计价更新及 `adadada` 部署手册 FAQ、`04b6359` `seed_demo_data` 补种修复、`debb79f` 评分提取修复）；**E55**（`54184a2`）与 **v1.0.1 部署架构绑定化改造**（`6b564af`）已验收入库；**E56（Word 样稿样式自动吸取与 Skill / 排版预填卡）** 已完成实现与全量验收，当前停在工作区待用户确认 commit
-- **Git 最新入库 Commit**：`6b564af`（v1.0.1 部署架构绑定化改造）← `54184a2`（E55 自定义模型单价配置与百万 Token 计价口径升级）← `debb79f`（评分提取修复）← `04b6359`（`seed_demo_data` 修复）← `adadada`（部署手册 FAQ）← `669da78`（E54 全链路 Token 用量与参考成本统计）← `1dd8baa`（`glm-5.2-inner` 切换为 `DeepSeek-V4.1-Flash-1017`）← `475532a`（接入 inner 模型）← `16b035a`（计价单位变动）← `2cab2fc`（部署默认 prod/80 端口）← `0a8f600`（E53 百页合标动态排版引擎）
-- **测试基线**：全量回归基线 **401 项（61 个 `test_*.py` 文件，实跑 400 passed, 1 skipped，耗时 741.66s）** + `npm --prefix frontend run build`（`vue-tsc --noEmit && vite build` 1906 模块 `11.22s` 零错误，`components.d.ts` 零变更）；1 项 `skipped` 为依赖外部路径的 E41 环境门禁探针
+- **开发阶段**：一期（3 周排期 + E1~E45 + P0/P1 安全加固与离线交付）已全部验收入库；二期 **E47**（`4be9163`）、**E48**（`f67d94b`）、**E49**（`0454233`）、**E46**（`8b26e2f`）、**E50**（`2dc5284` / `03423ab` / `d207ea2`）、**E51**（`aec3f40`）、**E52**（`96ab468`）、**E53（百页合标动态排版引擎卡）**（`0a8f600`）、**E54（全链路 Token 用量与参考成本统计卡）**（`669da78`）已全部入库（含 `2cab2fc`/`16b035a`/`475532a`/`1dd8baa` 部署与模型/计价更新及 `adadada` 部署手册 FAQ、`04b6359` `seed_demo_data` 补种修复、`debb79f` 评分提取修复）；**E55**（`54184a2`）、**v1.0.1 部署架构绑定化改造**（`6b564af`）与 **E56（Word 样稿样式自动吸取与 Skill / 排版预填卡）**（`b148a33`）已验收入库；**E57（企业母版零门槛升级与样式落地卡）** 已验收入库
+- **Git 最新入库 Commit**：`b148a33`（E56 Word 样稿样式自动吸取与 Skill / 排版表单预填）← `6b564af`（v1.0.1 部署架构绑定化改造）← `54184a2`（E55 自定义模型单价配置与百万 Token 计价口径升级）← `debb79f`（评分提取修复）← `04b6359`（`seed_demo_data` 修复）← `adadada`（部署手册 FAQ）← `669da78`（E54 全链路 Token 用量与参考成本统计）← `1dd8baa`（`glm-5.2-inner` 切换为 `DeepSeek-V4.1-Flash-1017`）← `475532a`（接入 inner 模型）← `16b035a`（计价单位变动）← `2cab2fc`（部署默认 prod/80 端口）← `0a8f600`（E53 百页合标动态排版引擎）
+- **测试基线**：全量回归基线 **404 项（62 个 `test_*.py` 文件，实跑 403 passed, 1 skipped，耗时 774.78s）** + `npm --prefix frontend run build`（`vue-tsc --noEmit && vite build` 1906 模块 `11.24s` 零错误，`components.d.ts` 零变更）；1 项 `skipped` 为依赖外部路径的 E41 环境门禁探针
 - **模型网关基线**：`config/models.yaml` 当前设为 `default_env: prod`（内网私有网关 `http://10.0.2.81:3000/v1`，`DeepSeek-V4.1-Flash-1017`，`timeout: 60`）；并行提供 `demo` 环境（智谱开放平台 `glm-5.3-flash`、`embedding: embedding-3` 激活 L2 混合检索、`timeout: 60`）；E55 起单价表统一为 **元 / 百万 Tokens**（`unit: per_1m_tokens` + `prompt_per_1m`/`completion_per_1m`，解析层兼容旧千 Token 键），支持用户级自定义单价（`user_model_configs.custom_pricing_json`，> `models.yaml` 预设 > 未定价三层优先级）与 `LLMClient` 统一控重试、TUN/私有 IP 报错排查及 E54 `Decimal` 参考计价
 - **运行环境**：本机开发用项目自带 `.venv`（依赖已全量钉死）；生产走 Docker 四容器（本机/手工 `docker compose` 模板默认 `APP_PORT=8000`；一键部署包 `install.sh` 默认写入 `APP_PORT=80`；`POSTGRES_PORT=15432`。如 80 被占用或与合同审查同机双开，改用 8000）
 - **快速验收命令**：

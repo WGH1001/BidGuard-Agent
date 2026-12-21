@@ -1166,7 +1166,7 @@ def _detect_cover_elements(doc: Document) -> tuple[set[Any], set[Any]]:
             has_page_br = any(str(br.get(qn('w:type')) or '').lower() == 'page' for br in child.iter(qn('w:br')))
             if len(txt) >= 65 and not is_center and not has_big_sz:
                 break
-            if re.match(r'^第[一二三四五六七八九十]+章', txt) and seen_cover_signal:
+            if re.match(r'^第[一二三四五六七八九十]+章', txt):
                 break
             if is_center or has_big_sz or _COVER_KEYWORD_RE.search(txt):
                 seen_cover_signal = True

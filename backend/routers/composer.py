@@ -14,7 +14,8 @@ from typing import Any, Optional
 import uuid
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
+from urllib.parse import quote as url_quote
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -36,6 +37,7 @@ from backend.schemas import (
     ComposerSkillUpsertRequest,
     ComposerTemplateListOut,
     ComposerTemplateOut,
+    ComposerTemplateUpdateRequest,
     ComposerDraftMediaSelectionsRequest,
     ComposeDraftDetailOut,
     ComposeDraftListOut,
@@ -72,6 +74,7 @@ from core.bid_composer import (
     LocalKnowledgeSnippetProvider,
     _normalize_blind_rules,
     _normalize_custom_words,
+    build_sample_company_template_docx,
     compose_bid_blueprint,
     export_composed_bid_docx,
     inspect_docx_template,
@@ -263,6 +266,7 @@ def _to_summary_out(row: BidComposeDraft) -> ComposeDraftSummaryOut:
         skill_name=str(stats.get('skill_name') or bp.get('skill_name') or ''),
         template_id=(stats.get('template_id') or bp.get('template_id')),
         template_name=(stats.get('template_name') or bp.get('template_name')),
+        template_mode=(stats.get('template_mode') or bp.get('template_mode')),
         biz_line=normalize_skill_biz_line(stats.get('biz_line') or 'general'),
         use_indicator_library=bool(stats.get('use_indicator_library', False)),
         blind_bid_mode=bool(bp.get('blind_bid_mode') or stats.get('blind_bid_applied', False)),
@@ -985,11 +989,49 @@ def _write_template_manifest_unlocked(tenant_id: int, items: list[dict[str, Any]
     os.replace(tmp_path, m_path)
 
 
+def _format_template_style_summary(spec: dict[str, Any]) -> str:
+    body = spec.get('body') or {}
+    h1 = (spec.get('headings') or {}).get('h1') or {}
+    tbl = spec.get('table') or {}
+    m = spec.get('margins_mm') or {}
+    parts: list[str] = []
+    if body.get('font_zh'):
+        parts.append(f"正文 {body.get('font_zh')} {float(body.get('size_pt') or 12):g}pt · {float(body.get('line_spacing') or 1.5):g}倍行距")
+    if h1.get('font_zh'):
+        parts.append(f"H1 {h1.get('font_zh')} {float(h1.get('size_pt') or 16):g}pt")
+    if tbl.get('font_zh'):
+        parts.append(f"表格 {tbl.get('font_zh')} {float(tbl.get('size_pt') or 9.5):g}pt")
+    if all(m.get(k) is not None for k in ('top', 'bottom', 'left', 'right')):
+        parts.append(f"页边距 上{float(m['top']):g}/下{float(m['bottom']):g}/左{float(m['left']):g}/右{float(m['right']):g}mm")
+    return ' · '.join(parts)
+
+
+def _normalize_template_mode(raw: Any, default: str = 'cover_and_style') -> str:
+    val = str(raw or '').strip().lower()
+    if val in ('style_only', 'cover_and_style'):
+        return val
+    return default
+
+
 def _template_item_to_out(item: dict[str, Any]) -> ComposerTemplateOut:
+    # 老 manifest.json 缺新字段时默认 cover_and_style 保持 E46 完全兼容
+    mode = _normalize_template_mode(item.get('template_mode'), default='cover_and_style')
+    auto_mode = _normalize_template_mode(item.get('auto_recommended_mode'), default=mode)
+    spec = item.get('style_profile_spec') if isinstance(item.get('style_profile_spec'), dict) else None
+    summary = str(item.get('style_summary') or '').strip()
+    if not summary and spec:
+        summary = _format_template_style_summary(spec)
     return ComposerTemplateOut(
         template_id=str(item.get('template_id') or ''),
         name=str(item.get('name') or '企业投标母版'),
         original_filename=str(item.get('original_filename') or 'template.docx'),
+        template_mode=mode,  # type: ignore[arg-type]
+        auto_recommended_mode=auto_mode,  # type: ignore[arg-type]
+        body_samples=int(item.get('body_samples') or 0),
+        style_summary=summary,
+        style_profile_spec=spec,
+        style_evidence=list(item.get('style_evidence') or []),
+        has_toc=bool(item.get('has_toc')),
         placeholders_detected=[str(x) for x in (item.get('placeholders_detected') or [])],
         unknown_placeholders=[str(x) for x in (item.get('unknown_placeholders') or [])],
         has_header_footer=bool(item.get('has_header_footer')),
@@ -1053,14 +1095,31 @@ def list_composer_templates(
     return ComposerTemplateListOut(total=len(valid_out), items=valid_out)
 
 
+@router.get('/templates/sample-docx')
+def download_sample_company_template(
+    current_user: AuthUser = Depends(get_current_user),
+) -> Response:
+    """E57：内存动态生成带中文标准占位符的空白企业 `.docx` 母版样例供一键下载。"""
+    del current_user
+    data = build_sample_company_template_docx()
+    fn = '智标-标准空白企业母版样例.docx'
+    cd = f"attachment; filename=\"bidguard_sample_template.docx\"; filename*=UTF-8''{url_quote(fn)}"
+    return Response(
+        content=data,
+        media_type=_DOCX_MIME,
+        headers={'Content-Disposition': cd},
+    )
+
+
 @router.post('/templates', response_model=ComposerTemplateOut)
 def upload_composer_template(
     file: UploadFile = File(...),
     name: Optional[str] = Form(default=None),
+    template_mode: Optional[str] = Form(default=None),
     current_user: AuthUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> ComposerTemplateOut:
-    """E46：按租户流式上传并解析企业自有 `.docx` 投标母版（禁止触发 OCR）。"""
+    """E46 + E57：按租户流式上传企业 `.docx` 母版/历史标书样稿，0-Token 扫描占位符并自动吸取样式与智能判定模式。"""
     orig_name = Path(file.filename or 'template.docx').name
     ext = Path(orig_name).suffix.lower()
     if ext != '.docx':
@@ -1094,12 +1153,20 @@ def upload_composer_template(
     dest_abs.write_bytes(content)
     try:
         scan_info = inspect_docx_template(dest_abs)
+        style_prof = extract_docx_style_profile(dest_abs, base_preset='gov_standard')
     except Exception as exc:
         dest_abs.unlink(missing_ok=True)
         raise HTTPException(
             status_code=422,
             detail={'code': 'INVALID_TEMPLATE_DOCX', 'message': f".docx 母版解析失败：{exc}"},
         ) from exc
+
+    body_samples = int((style_prof.get('stats') or {}).get('body_samples') or 0)
+    has_insert_anchor = bool(scan_info.get('content_anchors'))
+    recommended_mode = 'style_only' if (body_samples >= 10 and not has_insert_anchor) else 'cover_and_style'
+    eff_mode = _normalize_template_mode(template_mode, default=recommended_mode)
+    style_spec = dict(style_prof.get('spec') or {})
+    style_summary = _format_template_style_summary(style_spec)
 
     rel_path = dest_abs.relative_to(_COMPOSER_TEMPLATES_ROOT).as_posix()
     disp_name = (name or '').strip()[:120] or Path(orig_name).stem[:120] or '企业投标母版'
@@ -1108,6 +1175,13 @@ def upload_composer_template(
         'name': disp_name,
         'original_filename': orig_name[:200],
         'file_rel_path': rel_path,
+        'template_mode': eff_mode,
+        'auto_recommended_mode': recommended_mode,
+        'body_samples': body_samples,
+        'style_summary': style_summary,
+        'style_profile_spec': style_spec,
+        'style_evidence': list(style_prof.get('evidence') or []),
+        'has_toc': bool(style_prof.get('has_toc')),
         'placeholders_detected': list(scan_info.get('placeholders_detected') or []),
         'unknown_placeholders': list(scan_info.get('unknown_placeholders') or []),
         'has_header_footer': bool(scan_info.get('has_header_footer')),
@@ -1130,11 +1204,56 @@ def upload_composer_template(
         detail_json={
             'name': disp_name,
             'size_bytes': len(content),
+            'template_mode': eff_mode,
+            'auto_recommended_mode': recommended_mode,
+            'body_samples': body_samples,
             'placeholders_detected': entry['placeholders_detected'],
             'has_header_footer': entry['has_header_footer'],
         },
     )
     return _template_item_to_out(entry)
+
+
+@router.patch('/templates/{template_id}', response_model=ComposerTemplateOut)
+def update_composer_template(
+    template_id: str,
+    body: ComposerTemplateUpdateRequest,
+    current_user: AuthUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ComposerTemplateOut:
+    """E57：切换企业母版的使用模式（style_only / cover_and_style）或修改显示名称。"""
+    tenant_id = int(current_user.tenant_id)
+    tpl_clean = str(template_id or '').strip()
+    updated_item: Optional[dict[str, Any]] = None
+    with _TEMPLATE_MANIFEST_LOCK:
+        items = _read_template_manifest_unlocked(tenant_id)
+        for it in items:
+            if str(it.get('template_id')) == tpl_clean:
+                it['template_mode'] = body.template_mode
+                if body.name is not None and body.name.strip():
+                    it['name'] = body.name.strip()[:120]
+                updated_item = dict(it)
+                break
+        if updated_item is None:
+            raise HTTPException(
+                status_code=404,
+                detail={'code': 'TEMPLATE_NOT_FOUND', 'message': '企业 Word 母版不存在或无权修改'},
+            )
+        _write_template_manifest_unlocked(tenant_id, items)
+
+    record_audit(
+        db,
+        action='update_composer_template',
+        tenant_id=tenant_id,
+        user_id=current_user.get('id'),
+        target=f"composer_template:{tpl_clean}",
+        detail_json={
+            'name': str(updated_item.get('name') or ''),
+            'template_mode': body.template_mode,
+            'body_samples': int(updated_item.get('body_samples') or 0),
+        },
+    )
+    return _template_item_to_out(updated_item)
 
 
 @router.delete('/templates/{template_id}', response_model=OkResponse)
@@ -1219,22 +1338,6 @@ def generate_composed_draft(
             detail={'code': 'INVALID_COMPOSE_SCOPE', 'message': f"非法生成范围: {scope_clean}，仅支持 full / section"},
         )
     tpl_id_clean = (template_id or '').strip() or None
-    if tpl_id_clean and bool(blind_bid_mode):
-        raise HTTPException(
-            status_code=422,
-            detail={
-                'code': 'BLIND_BID_TEMPLATE_CONFLICT',
-                'message': '开启暗标素颜模式时严禁套用含身份标识的企业 Word 母版，请关闭暗标或取消母版选择',
-            },
-        )
-    if tpl_id_clean and scope_clean == 'section':
-        raise HTTPException(
-            status_code=422,
-            detail={
-                'code': 'SECTION_COMPOSE_TEMPLATE_UNSUPPORTED',
-                'message': '单章节专项补写模式不支持套用全书企业 Word 母版，请取消母版或切回完整投标文件',
-            },
-        )
     topic_clean = str(target_section_topic or '').strip()[:120] or None
     guidance_clean = str(target_section_guidance or '').strip()[:1500] or None
     density_clean = (density_preset or 'standard').strip().lower()
@@ -1295,8 +1398,41 @@ def generate_composed_draft(
 
     tpl_meta: Optional[dict[str, Any]] = None
     tpl_abs: Optional[Path] = None
+    tpl_mode_eff: Optional[str] = None
+    tpl_style_spec_frozen: Optional[dict[str, Any]] = None
     if tpl_id_clean:
         tpl_meta, tpl_abs = _resolve_tenant_template_or_404(tenant_id, tpl_id_clean)
+        tpl_mode_eff = _normalize_template_mode(tpl_meta.get('template_mode'), default='cover_and_style')
+        raw_tpl_spec = tpl_meta.get('style_profile_spec')
+        if isinstance(raw_tpl_spec, dict) and raw_tpl_spec:
+            tpl_style_spec_frozen = copy.deepcopy(raw_tpl_spec)
+        elif tpl_abs is not None and tpl_abs.is_file():
+            try:
+                tpl_style_spec_frozen = copy.deepcopy(extract_docx_style_profile(tpl_abs, base_preset='gov_standard').get('spec') or {})
+            except Exception:
+                tpl_style_spec_frozen = None
+
+        # E46 + E57：仅 cover_and_style 严格维持暗标/单章硬互斥；style_only 允许单章与暗标（暗标素颜规范优先）
+        if tpl_mode_eff == 'cover_and_style':
+            if bool(blind_bid_mode):
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        'code': 'BLIND_BID_TEMPLATE_CONFLICT',
+                        'message': '开启暗标素颜模式时严禁套用含身份标识的企业 Word 母版，请关闭暗标或将模板切为「仅提取格式」',
+                    },
+                )
+            if scope_clean == 'section':
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        'code': 'SECTION_COMPOSE_TEMPLATE_UNSUPPORTED',
+                        'message': '单章节专项补写模式不支持套用全书企业 Word 母版，请切为「仅提取格式」或切回完整投标文件',
+                    },
+                )
+        else:
+            # style_only：不传入物理模板文件，杜绝任何旧正文/旧图/旧元数据残留
+            tpl_abs = None
 
     tender_bytes_info: Optional[tuple[str, str, bytes]] = None
     if has_upload and tender_file is not None:
@@ -1517,6 +1653,12 @@ def generate_composed_draft(
             bp_stats = bp_dict.setdefault('stats', {})
             bp_stats['template_id'] = tpl_id_clean
             bp_stats['template_name'] = str(tpl_meta.get('name') or '') if tpl_meta else None
+            bp_stats['template_mode'] = tpl_mode_eff
+            if tpl_style_spec_frozen:
+                bp_stats['template_style_spec'] = copy.deepcopy(tpl_style_spec_frozen)
+                bp_dict['template_style_spec'] = copy.deepcopy(tpl_style_spec_frozen)
+            if tpl_mode_eff:
+                bp_dict['template_mode'] = tpl_mode_eff
             bp_stats['biz_line'] = skill_biz_line
             bp_stats['use_indicator_library'] = should_use_indicator_lib
             bp_stats['compose_scope'] = scope_clean
@@ -1529,7 +1671,13 @@ def generate_composed_draft(
             out_docx_abs = (_COMPOSER_OUTPUT_ROOT / f"{tenant_id}_{draft_id}_投标文件初稿骨架.docx").resolve()
             if not out_docx_abs.is_relative_to(_COMPOSER_OUTPUT_ROOT):
                 raise RuntimeError('非法输出路径')
-            export_composed_bid_docx(bp_dict, out_docx_abs, template_docx_path=tpl_abs, tenant_id=tenant_id)
+            export_composed_bid_docx(
+                bp_dict,
+                out_docx_abs,
+                template_docx_path=tpl_abs,
+                style_profile_spec=tpl_style_spec_frozen,
+                tenant_id=tenant_id,
+            )
             out_rel = out_docx_abs.relative_to(PROJECT_ROOT.resolve()).as_posix()
 
             # 持久化前剔除宿主机本地磁盘路径，避免 DB/API 暴露服务器存储结构
@@ -1779,9 +1927,23 @@ def download_composed_draft(
     if not out_file.is_relative_to(_COMPOSER_OUTPUT_ROOT):
         raise HTTPException(status_code=422, detail={'code': 'PATH_TRAVERSAL', 'message': '非法下载路径'})
     if not out_file.is_file():
+        row_stats = row.stats_json or {}
         regen_tpl_abs: Optional[Path] = None
-        regen_tpl_id = str((row.stats_json or {}).get('template_id') or '').strip()
-        if regen_tpl_id:
+        regen_tpl_id = str(row_stats.get('template_id') or '').strip()
+        regen_tpl_mode = _normalize_template_mode(
+            row_stats.get('template_mode') or (row.blueprint_json or {}).get('template_mode'),
+            default='cover_and_style',
+        )
+        frozen_style_spec = (
+            copy.deepcopy(row_stats['template_style_spec'])
+            if isinstance(row_stats.get('template_style_spec'), dict)
+            else (
+                copy.deepcopy((row.blueprint_json or {})['template_style_spec'])
+                if isinstance((row.blueprint_json or {}).get('template_style_spec'), dict)
+                else None
+            )
+        )
+        if regen_tpl_id and regen_tpl_mode == 'cover_and_style':
             try:
                 _, regen_tpl_abs = _resolve_tenant_template_or_404(tenant_id, regen_tpl_id)
             except HTTPException:
@@ -1827,6 +1989,7 @@ def download_composed_draft(
             bp_for_export,
             out_file,
             template_docx_path=regen_tpl_abs,
+            style_profile_spec=frozen_style_spec,
             tenant_id=tenant_id,
         )
 

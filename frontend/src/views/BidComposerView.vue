@@ -25,6 +25,7 @@ import type {
   ComposeScopeType,
   ComposeTableDensity,
   ComposerSkillOut,
+  ComposerTemplateMode,
   ComposerTemplateOut,
   DraftMediaSelectionItem,
   SkillImportPreviewOut,
@@ -146,6 +147,9 @@ const templateList = ref<ComposerTemplateOut[]>([])
 const selectedTemplateId = ref<string>('')
 const loadingTemplates = ref(false)
 const uploadingTemplate = ref(false)
+const updatingTemplateMode = ref(false)
+const downloadingSampleTpl = ref(false)
+const showTemplateAdvancedHelp = ref(false)
 const templateInputRef = ref<HTMLInputElement | null>(null)
 const knowledgeFiles = ref<File[]>([])
 const generating = ref(false)
@@ -182,17 +186,29 @@ const selectedSkill = computed<ComposerSkillOut | null>(() => {
   return skillList.value.find((s) => s.id === selectedSkillId.value) || null
 })
 
+function getTemplateMode(tpl: ComposerTemplateOut | null | undefined): ComposerTemplateMode {
+  return tpl?.template_mode === 'style_only' ? 'style_only' : 'cover_and_style'
+}
+
 const selectedTemplate = computed<ComposerTemplateOut | null>(() => {
   if (!selectedTemplateId.value) return null
   return templateList.value.find((t) => t.template_id === selectedTemplateId.value) || null
 })
 
-const templateDisabledReason = computed<string>(() => {
+const isCoverTemplateSelected = computed<boolean>(() =>
+  Boolean(selectedTemplate.value && getTemplateMode(selectedTemplate.value) !== 'style_only'),
+)
+
+function isTemplateOptionDisabled(tpl: ComposerTemplateOut): boolean {
+  return (blindBidMode.value || composeScope.value === 'section') && getTemplateMode(tpl) !== 'style_only'
+}
+
+const templateScopeHint = computed<string>(() => {
   if (blindBidMode.value) {
-    return '已开启暗标素颜模式，严禁套用含身份标识的企业 Word 母版（请先切回通用明标）'
+    return '暗标模式下仅可选「仅提取格式」母版，且暗标素颜规范（无封面/页眉/彩色/底纹）具有最高优先级；「保留封面/页眉」模式已锁定。'
   }
   if (composeScope.value === 'section') {
-    return '单章节专项补写模式不支持套用全书企业 Word 母版'
+    return '单章节专项补写仅支持「仅提取格式」母版以复用字号与行距，「保留封面/页眉」全书模式已锁定。'
   }
   return ''
 })
@@ -226,12 +242,76 @@ async function handleUploadTemplateFile(ev: Event): Promise<void> {
   try {
     const created = await composerApi.uploadTemplate(f)
     await loadTemplates()
-    if (!templateDisabledReason.value) {
+    if (!isTemplateOptionDisabled(created)) {
       selectedTemplateId.value = created.template_id
     }
-    ElMessage.success(`已上传企业母版「${created.name}」`)
+    if (getTemplateMode(created) === 'style_only' && (created.body_samples || 0) >= 10) {
+      ElMessage.success(
+        `已上传「${created.name}」：检测到 ${created.body_samples} 段历史正文，已自动设为「仅提取格式」防串稿`,
+      )
+    } else {
+      ElMessage.success(`已上传企业母版「${created.name}」并自动提取版式`)
+    }
   } finally {
     uploadingTemplate.value = false
+  }
+}
+
+async function handleSwitchTemplateMode(
+  tpl: ComposerTemplateOut,
+  nextMode: ComposerTemplateMode,
+): Promise<void> {
+  if (updatingTemplateMode.value || getTemplateMode(tpl) === nextMode) return
+  if (nextMode === 'cover_and_style') {
+    if (blindBidMode.value) {
+      ElMessage.warning('暗标模式不支持「保留封面/页眉」，请先切回通用明标模式')
+      return
+    }
+    if (composeScope.value === 'section') {
+      ElMessage.warning('单章节专项补写不支持「保留封面/页眉」，请先切回完整投标文件')
+      return
+    }
+    if ((tpl.body_samples || 0) >= 10) {
+      try {
+        await ElMessageBox.confirm(
+          `检测到该文档含 ${tpl.body_samples} 段历史正文。切换为「保留封面/页眉 + 提取格式」后，原文档内未清理的旧正文可能会随母版混入新标书。确认仍要切换吗？`,
+          '确认切换母版模式（防串稿提示）',
+          {
+            type: 'warning',
+            confirmButtonText: '确认切换',
+            cancelButtonText: '保持仅提取格式',
+          },
+        )
+      } catch {
+        return
+      }
+    }
+  }
+  updatingTemplateMode.value = true
+  try {
+    const updated = await composerApi.updateTemplate(tpl.template_id, { template_mode: nextMode })
+    const idx = templateList.value.findIndex((t) => t.template_id === tpl.template_id)
+    if (idx >= 0) {
+      templateList.value.splice(idx, 1, updated)
+    }
+    ElMessage.success(
+      nextMode === 'style_only'
+        ? '已切换为「仅提取格式」（全新空白文档渲染，零旧正文残留）'
+        : '已切换为「保留封面/页眉 + 提取格式」',
+    )
+  } finally {
+    updatingTemplateMode.value = false
+  }
+}
+
+async function handleDownloadSampleTemplate(): Promise<void> {
+  if (downloadingSampleTpl.value) return
+  downloadingSampleTpl.value = true
+  try {
+    await composerApi.downloadSampleTemplate()
+    ElMessage.success('已下载标准空白企业母版样例 (.docx)')
+  } finally {
+    downloadingSampleTpl.value = false
   }
 }
 
@@ -750,8 +830,8 @@ async function handleGenerateDraft(): Promise<void> {
       packageNo: packageNo.value || undefined,
       skillId: selectedSkillId.value,
       templateId:
-        !blindBidMode.value && composeScope.value === 'full' && selectedTemplateId.value
-          ? selectedTemplateId.value
+        selectedTemplate.value && !isTemplateOptionDisabled(selectedTemplate.value)
+          ? selectedTemplate.value.template_id
           : null,
       useAi: useAi.value,
       useIndicatorLibrary: useIndicatorLibrary.value,
@@ -932,16 +1012,16 @@ watch(
 )
 
 watch(blindBidMode, (isBlind) => {
-  if (isBlind && selectedTemplateId.value) {
+  if (isBlind && isCoverTemplateSelected.value) {
     selectedTemplateId.value = ''
-    ElMessage.info('开启暗标素颜模式后已自动取消企业 Word 母版选择')
+    ElMessage.info('开启暗标素颜模式后已自动取消「保留封面/页眉」企业母版选择')
   }
 })
 
 watch(composeScope, (sc) => {
-  if (sc === 'section' && selectedTemplateId.value) {
+  if (sc === 'section' && isCoverTemplateSelected.value) {
     selectedTemplateId.value = ''
-    ElMessage.info('单章节专项补写不支持企业全书母版，已自动取消选择')
+    ElMessage.info('单章节专项补写不支持「保留封面/页眉」母版，已自动取消选择')
   }
 })
 
@@ -1394,7 +1474,7 @@ onUnmounted(() => {
               <section class="cfg-section">
                 <header class="cfg-sec-head">
                   <span class="cfg-step">05</span>
-                  <span class="cfg-sec-title">企业 Word 母版套打（可选）</span>
+                  <span class="cfg-sec-title">企业 Word 母版 / 样式提取（可选）</span>
                   <div class="cfg-head-extra tpl-head-actions">
                     <input
                       ref="templateInputRef"
@@ -1405,13 +1485,21 @@ onUnmounted(() => {
                     />
                     <el-button
                       size="small"
+                      type="info"
+                      link
+                      :loading="downloadingSampleTpl"
+                      @click="handleDownloadSampleTemplate"
+                    >
+                      下载标准空白母版
+                    </el-button>
+                    <el-button
+                      size="small"
                       type="primary"
                       link
                       :loading="uploadingTemplate"
-                      :disabled="Boolean(templateDisabledReason)"
                       @click="templateInputRef?.click()"
                     >
-                      + 上传 .docx 母版
+                      + 上传 .docx 母版/样稿
                     </el-button>
                     <el-button
                       v-if="selectedTemplate"
@@ -1426,7 +1514,6 @@ onUnmounted(() => {
                 </header>
                 <el-select
                   v-model="selectedTemplateId"
-                  :disabled="Boolean(templateDisabledReason)"
                   :loading="loadingTemplates"
                   clearable
                   placeholder="系统默认排版（不套用企业母版）"
@@ -1436,39 +1523,101 @@ onUnmounted(() => {
                   <el-option
                     v-for="tpl in templateList"
                     :key="tpl.template_id"
-                    :label="`${tpl.name}（${tpl.original_filename}）`"
+                    :disabled="isTemplateOptionDisabled(tpl)"
+                    :label="`${tpl.name}（${getTemplateMode(tpl) === 'style_only' ? '仅提取格式' : '保留封面+格式'} · ${tpl.original_filename}）`"
                     :value="tpl.template_id"
                   />
                 </el-select>
                 <el-alert
-                  v-if="templateDisabledReason"
-                  type="warning"
+                  v-if="templateScopeHint"
+                  type="info"
                   :closable="false"
-                  :title="templateDisabledReason"
+                  :title="templateScopeHint"
                 />
-                <div v-else-if="selectedTemplate" class="tpl-meta-box">
+                <div v-if="selectedTemplate" class="tpl-meta-box">
                   <div class="tpl-meta-row">
-                    <span class="meta-pill is-brand">已选母版：{{ selectedTemplate.name }}</span>
-                    <span v-if="selectedTemplate.has_header_footer" class="meta-pill is-ok">保留母版页眉页脚</span>
-                  </div>
-                  <div v-if="selectedTemplate.placeholders_detected.length > 0" class="tpl-ph-row">
-                    <span class="tpl-ph-lbl">已识别占位符：</span>
-                    <el-tag
-                      v-for="ph in selectedTemplate.placeholders_detected"
-                      :key="ph"
-                      size="small"
-                      :type="selectedTemplate.unknown_placeholders.includes(ph) ? 'warning' : 'success'"
-                      effect="plain"
+                    <span class="meta-pill is-brand">已选：{{ selectedTemplate.name }}</span>
+                    <span
+                      v-if="getTemplateMode(selectedTemplate) === 'style_only' && (selectedTemplate.body_samples || 0) >= 10"
+                      class="meta-pill is-ok"
                     >
-                      {{ ph }}
-                    </el-tag>
+                      已过滤 {{ selectedTemplate.body_samples }} 段旧正文
+                    </span>
+                    <span
+                      v-if="getTemplateMode(selectedTemplate) === 'cover_and_style' && selectedTemplate.has_header_footer"
+                      class="meta-pill is-ok"
+                    >
+                      保留母版页眉页脚
+                    </span>
+                    <div class="tpl-mode-switch">
+                      <button
+                        type="button"
+                        class="tpl-mode-btn"
+                        :class="{ active: getTemplateMode(selectedTemplate) === 'style_only' }"
+                        :disabled="updatingTemplateMode"
+                        @click="handleSwitchTemplateMode(selectedTemplate, 'style_only')"
+                      >
+                        仅提取格式
+                      </button>
+                      <button
+                        type="button"
+                        class="tpl-mode-btn"
+                        :class="{ active: getTemplateMode(selectedTemplate) === 'cover_and_style' }"
+                        :disabled="updatingTemplateMode || blindBidMode || composeScope === 'section'"
+                        @click="handleSwitchTemplateMode(selectedTemplate, 'cover_and_style')"
+                      >
+                        保留封面/页眉 + 格式
+                      </button>
+                    </div>
                   </div>
-                  <div v-else class="tpl-ph-hint">
-                    未检测到 <code v-pre>{{BIDGUARD_BODY}}</code> 锚点，将在母版末尾分页追加全部章节。
+                  <div v-if="selectedTemplate.style_summary" class="tpl-style-summary">
+                    已提取版式：{{ selectedTemplate.style_summary }}
                   </div>
+                  <div
+                    v-if="getTemplateMode(selectedTemplate) === 'style_only'"
+                    class="tpl-ph-hint"
+                  >
+                    当前基于全新空白文档套用上述字体、字号、行距、页边距与标题样式，绝不混入原文件旧正文或旧图片。
+                  </div>
+                  <template v-else>
+                    <div v-if="selectedTemplate.placeholders_detected.length > 0" class="tpl-ph-row">
+                      <span class="tpl-ph-lbl">已识别占位符：</span>
+                      <el-tag
+                        v-for="ph in selectedTemplate.placeholders_detected"
+                        :key="ph"
+                        size="small"
+                        :type="selectedTemplate.unknown_placeholders.includes(ph) ? 'warning' : 'success'"
+                        effect="plain"
+                      >
+                        {{ ph }}
+                      </el-tag>
+                    </div>
+                    <div v-else class="tpl-ph-hint">
+                      未检测到正文插入锚点，将在母版封面末尾分页追加全部新章节并按提取样式渲染；如需精准指定插入位置，可在母版内写入 <code>【正文插入处】</code>。
+                    </div>
+                  </template>
                 </div>
                 <div v-else class="tpl-ph-hint">
-                  支持标准占位符 <code v-pre>{{project_name}}</code> / <code v-pre>{{project_code}}</code> / <code v-pre>{{buyer_name}}</code> / <code v-pre>{{open_date}}</code> 与 <code v-pre>{{BIDGUARD_BODY}}</code> 等，跨 Run 拆分也能保样替换。
+                  <div>
+                    支持直接上传历史优秀标书或公司空白封面模板（.docx），系统自动提取字体、字号、行距、页边距与标题样式；含历史正文时自动启用「仅提取格式」防串稿。
+                    <button
+                      type="button"
+                      class="tpl-help-toggle"
+                      @click="showTemplateAdvancedHelp = !showTemplateAdvancedHelp"
+                    >
+                      {{ showTemplateAdvancedHelp ? '收起占位符说明' : '自定义封面占位符说明' }}
+                    </button>
+                  </div>
+                  <div v-if="showTemplateAdvancedHelp" class="tpl-help-drawer">
+                    <div>
+                      <strong>推荐中文占位符（零代码）：</strong>
+                      <code>【项目名称】</code> <code>【项目编号】</code> <code>【采购人】</code> <code>【开标日期】</code>
+                      <code>【正文插入处】</code> <code>【报价表插入处】</code> <code>【偏离表插入处】</code> <code>【资格证明插入处】</code>
+                    </div>
+                    <div>
+                      可点击右上角「下载标准空白母版」直接替换公司 Logo 与封面文字，同时兼容旧版 <code v-pre>{{project_name}}</code> / <code v-pre>{{BIDGUARD_BODY}}</code> 写法。
+                    </div>
+                  </div>
                 </div>
               </section>
 
@@ -1485,16 +1634,22 @@ onUnmounted(() => {
                     <span class="radio-title">按通用方式生成</span>
                     <span class="radio-desc">独立封面 · 目录 · Skill 底纹配色</span>
                   </el-radio>
-                  <el-radio :value="true" :disabled="Boolean(selectedTemplateId)">
+                  <el-radio :value="true" :disabled="isCoverTemplateSelected">
                     <span class="radio-title">按暗标生成</span>
                     <span class="radio-desc">去封面与底纹粗斜体 · 隐去身份/Logo</span>
                   </el-radio>
                 </el-radio-group>
                 <el-alert
-                  v-if="selectedTemplateId"
+                  v-if="isCoverTemplateSelected"
                   type="info"
                   :closable="false"
-                  title="当前已选企业 Word 母版，与「按暗标生成」硬互斥；如需启用暗标模式请先切回系统默认排版。"
+                  title="当前母版处于「保留封面/页眉」模式，与暗标硬互斥；如需启用暗标，请将母版切为「仅提取格式」或切回系统默认排版。"
+                />
+                <el-alert
+                  v-else-if="blindBidMode && selectedTemplate && getTemplateMode(selectedTemplate) === 'style_only'"
+                  type="info"
+                  :closable="false"
+                  title="暗标模式下已选「仅提取格式」母版：暗标素颜规范（纯黑、无底纹、无粗斜体、无封面与页眉）具有最高优先级。"
                 />
                 <div v-if="blindBidMode" class="bmb-panel">
                   <el-alert
@@ -1547,7 +1702,9 @@ onUnmounted(() => {
             <div class="summary-chips">
               <span class="sum-label">本次配置</span>
               <span class="sum-chip">{{ selectedSkill ? selectedSkill.name : '未选 Skill' }}</span>
-              <span v-if="selectedTemplate" class="sum-chip on">母版：{{ selectedTemplate.name }}</span>
+              <span v-if="selectedTemplate" class="sum-chip on">
+                {{ getTemplateMode(selectedTemplate) === 'style_only' ? '样式母版' : '封面母版' }}：{{ selectedTemplate.name }}
+              </span>
               <span class="sum-chip">{{ composeScope === 'section' ? `单章：${targetSectionTopic || '未指定'}` : '完整投标文件' }}</span>
               <span class="sum-chip">{{ densityPreset === 'concise' ? '简明' : densityPreset === 'detailed' ? '详尽' : '标准' }}篇幅 · {{ tableDensity === 'rich' ? '丰富表格' : tableDensity === 'moderate' ? '适中表格' : '纯文字' }} · {{ bidRole === 'main' ? '主标精编' : '副标参考' }}</span>
               <span class="sum-chip" :class="{ on: useAi }">{{ useAi ? 'AI 撰稿' : '确定性骨架' }}</span>
@@ -3805,6 +3962,73 @@ onUnmounted(() => {
   border-radius: 3px;
   background: #f1f5f9;
   color: #334155;
+}
+
+.tpl-mode-switch {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 6px;
+  background: #e2e8f0;
+  gap: 2px;
+}
+
+.tpl-mode-btn {
+  border: none;
+  background: transparent;
+  color: #475569;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.tpl-mode-btn.active {
+  background: #ffffff;
+  color: var(--brand, #1d4ed8);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.tpl-mode-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.tpl-style-summary {
+  font-size: 12px;
+  color: #1e293b;
+  font-weight: 500;
+  line-height: 1.45;
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+}
+
+.tpl-help-toggle {
+  border: none;
+  background: transparent;
+  color: var(--brand, #1d4ed8);
+  font-size: 11.5px;
+  cursor: pointer;
+  padding: 0 2px;
+  margin-left: 4px;
+  text-decoration: underline;
+}
+
+.tpl-help-drawer {
+  margin-top: 6px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .clean-task-select {

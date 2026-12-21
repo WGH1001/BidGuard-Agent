@@ -31,6 +31,7 @@ import type {
   ComposerSkillOut,
   ComposerSkillUpsertPayload,
   ComposerTemplateListOut,
+  ComposerTemplateMode,
   ComposerTemplateOut,
   DashboardStatsOut,
   DeliverIncludeKey,
@@ -811,15 +812,37 @@ export const composerApi = {
   listTemplates(): Promise<ComposerTemplateListOut> {
     return get<ComposerTemplateListOut>('/composer/templates')
   },
-  uploadTemplate(file: File, name?: string): Promise<ComposerTemplateOut> {
+  uploadTemplate(
+    file: File,
+    name?: string,
+    templateMode?: ComposerTemplateMode | '',
+  ): Promise<ComposerTemplateOut> {
     const fd = new FormData()
     fd.append('file', file, file.name)
     if (name && name.trim()) {
       fd.append('name', name.trim())
     }
+    if (templateMode) {
+      fd.append('template_mode', templateMode)
+    }
     return post<ComposerTemplateOut>('/composer/templates', fd, {
       headers: { 'Content-Type': 'multipart/form-data' },
     })
+  },
+  updateTemplate(
+    templateId: string,
+    payload: { template_mode: ComposerTemplateMode; name?: string },
+  ): Promise<ComposerTemplateOut> {
+    return patch<ComposerTemplateOut>(
+      `/composer/templates/${encodeURIComponent(templateId)}`,
+      payload,
+    )
+  },
+  downloadSampleTemplate(): Promise<string> {
+    return downloadFromApi(
+      '/composer/templates/sample-docx',
+      '智标-标准空白企业母版样例.docx',
+    )
   },
   deleteTemplate(templateId: string): Promise<OkResponse> {
     return del<OkResponse>(`/composer/templates/${encodeURIComponent(templateId)}`)

@@ -1327,10 +1327,19 @@ export interface ComposeBlueprintData {
   blind_rules?: string[]
 }
 
+export type ComposerTemplateMode = 'style_only' | 'cover_and_style'
+
 export interface ComposerTemplateOut {
   template_id: string
   name: string
   original_filename: string
+  template_mode: ComposerTemplateMode
+  auto_recommended_mode: ComposerTemplateMode
+  body_samples: number
+  style_summary: string
+  style_profile_spec?: DocLayoutSpec | Record<string, unknown> | null
+  style_evidence?: FormatSampleEvidenceItemOut[]
+  has_toc?: boolean
   placeholders_detected: string[]
   unknown_placeholders: string[]
   has_header_footer: boolean
@@ -1352,6 +1361,7 @@ export interface ComposeDraftSummaryOut {
   skill_name?: string
   template_id?: string | null
   template_name?: string | null
+  template_mode?: ComposerTemplateMode | string | null
   biz_line?: string
   use_indicator_library?: boolean
   blind_bid_mode?: boolean
