@@ -14,7 +14,7 @@ name: bidguard-agent
 
 services:
   app:
-    image: bidguard-agent-app:1.0.1
+    image: bidguard-agent-app:1.0.2
     build:
       context: .
       dockerfile: Dockerfile

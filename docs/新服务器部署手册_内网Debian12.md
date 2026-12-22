@@ -1,6 +1,6 @@
 # 新服务器部署手册（Debian 12 · 公司内网 · 智标 BidGuard-Agent）
 
-> 适用场景：公司分配一台全新 IP 的最小化 Debian 12 虚拟机/物理机，离线部署 **智标（BidGuard-Agent v1.0.1）** 四容器应用（一键部署默认 Web 端口 **`80`**；手工复制模板或本机 Docker 默认 **`8000`**；PostgreSQL 映射端口 **`15432`**；生产内网 `models.yaml` 默认模型 **`DeepSeek-V4.1-Flash-1017`**。如与合同审查智能体同机双开，安装时传 `--port 8000` 错开）。
+> 适用场景：公司分配一台全新 IP 的最小化 Debian 12 虚拟机/物理机，离线部署 **智标（BidGuard-Agent v1.0.2）** 四容器应用（一键部署默认 Web 端口 **`80`**；手工复制模板或本机 Docker 默认 **`8000`**；PostgreSQL 映射端口 **`15432`**；生产内网 `models.yaml` 默认模型 **`DeepSeek-V4.1-Flash-1214`**。如与合同审查智能体同机双开，安装时传 `--port 8000` 错开）。
 >
 > 核心思路：**公司网络外网受限，系统软件源与 Docker 安装走阿里云镜像；应用镜像用离线包带走，不在服务器上联网拉取或构建。** 裸机初始化（第〇~一章）与通用内网规范一致；第二章起全部按智标项目参数定制。
 
@@ -98,9 +98,9 @@ docker run --rm hello-world && docker compose version
 ### 2.1 离线部署包目录结构
 
 ```text
-bidguard-agent-deploy-1.0.1/
+bidguard-agent-deploy-1.0.2/
 ├── images/                         # docker save + gzip 导出的 4 个离线镜像
-│   ├── bidguard-agent-app-1.0.1.tar.gz
+│   ├── bidguard-agent-app-1.0.2.tar.gz
 │   ├── nginx-alpine.tar.gz
 │   ├── postgres-16-alpine.tar.gz
 │   └── redis-7-alpine.tar.gz
@@ -125,10 +125,10 @@ bidguard-agent-deploy-1.0.1/
 
 ```bash
 # 本地上传至目标服务器
-scp bidguard-agent-deploy-1.0.1.tar.gz root@<服务器IP>:/opt/
+scp bidguard-agent-deploy-1.0.2.tar.gz root@<服务器IP>:/opt/
 
 # 服务器解压并执行安装（路径 /opt/ 或 /root/ 均可；v1.0.1 起项目名固定 bidguard-agent，换目录不再影响数据；一键默认对外端口 80；若 80 被占用或需与合同审查同机双开，可传 --port 8000）
-cd /opt && tar xzf bidguard-agent-deploy-1.0.1.tar.gz && cd bidguard-agent-deploy-1.0.1
+cd /opt && tar xzf bidguard-agent-deploy-1.0.2.tar.gz && cd bidguard-agent-deploy-1.0.2
 chmod +x install.sh ctl.sh uninstall.sh
 ./install.sh
 ```
@@ -207,7 +207,7 @@ curl -s http://127.0.0.1/api/health   # ② 返回 {"status":"ok",...,"database"
 > **v1.0.1 架构变更（数据目录绑定化）**：
 > - 4 个持久化目录 `pgdata` / `redis-data` / `app-data` / `app-output` 由 Docker 命名卷改为 `./data/` 下的绑定挂载目录；
 > - `docker-compose.yml` 顶部固定 `name: bidguard-agent`（项目名不再随目录名变化）；
-> - app 镜像 tag 随版本号（`bidguard-agent-app:1.0.1`，不再占用 `:latest`）。
+> - app 镜像 tag 随版本号（如 `bidguard-agent-app:1.0.2`，不再占用 `:latest`）。
 >
 > **全部数据都在部署目录 `./data/` 内**：升级 = 停旧容器 → 解压新包到新目录 → 拷 `data/` 与 `.env` → `./install.sh`，与合同审查智能体完全一致，换目录名不再有“新建空卷/数据全变空”的问题。
 > 绑定挂载清单：`./data/pgdata`（PostgreSQL 16，15 张核心表）、`./data/redis-data`（Redis AOF）、`./data/app-data`（上传原件/OCR 缓存/证照/指标配图）、`./data/app-output`（导出偏离表/交付包）、`./data/corpus/regulations`（只读）、`./data/rules/indicator_library`（可读写，在线终审落盘）、`./config`（只读）、`./frontend/dist`（只读）、`./deploy/nginx/nginx.conf`（只读）。
@@ -223,7 +223,7 @@ cd /root/bidguard-agent-deploy-1.0.1             # 以实际目录为准
 docker compose -f docker-compose.yml -f docker-compose.prod.yml down    # 非 prod 机器：docker compose down
 
 # 2. 解压新包到新目录（目录名随版本号）
-cd /root && tar xzf bidguard-agent-deploy-1.0.X.tar.gz && cd bidguard-agent-deploy-1.0.X
+cd /root && tar xzf bidguard-agent-deploy-1.0.2.tar.gz && cd bidguard-agent-deploy-1.0.2
 
 # 3. 仅拷贝 4 个运行期数据目录与 .env（切勿整目录覆盖 data/，以免用旧版法规种子覆盖新版 data/corpus/regulations/）
 mkdir -p data/pgdata data/redis-data data/app-data data/app-output
@@ -245,7 +245,7 @@ curl -fsS "http://127.0.0.1:${APP_PORT_CUR:-8000}/api/health"    # version 应�
 ```
 > 旧目录与旧镜像保留作回退，确认稳定后再删；改配置（`.env` / `config/models.yaml`）后 `docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --force-recreate --no-build app` 即可生效。
 
-#### 3.2.2 一次性迁移：从 v1.0.0（命名卷）迁移到 v1.0.1（绑定目录）
+#### 3.2.2 一次性迁移：从 v1.0.0（命名卷）迁移到 v1.0.2（绑定目录）
 
 > 仅适用于此前按 v1.0.0 部署过的机器（如 `10.0.2.97`）。迁移完成后按 3.2.1 升级即可。
 > 迁移前先确认原部署模式：`docker inspect bidguard-app --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E '^(DEBUG|APP_PORT|MODEL_ENV)='`（`DEBUG=0` 即 prod 模式）。
@@ -271,8 +271,8 @@ cp -a .env config data/rules/indicator_library "$BK_DIR/"
 # 2. 停旧容器（切勿加 -v：旧命名卷保留作回退）
 docker compose -f docker-compose.yml -f docker-compose.prod.yml down    # 非 prod 机器：docker compose down
 
-# 3. 解压 v1.0.1 包并进入新目录
-cd /root && tar xzf bidguard-agent-deploy-1.0.1.tar.gz && cd bidguard-agent-deploy-1.0.1
+# 3. 解压 v1.0.2 包并进入新目录
+cd /root && tar xzf bidguard-agent-deploy-1.0.2.tar.gz && cd bidguard-agent-deploy-1.0.2
 
 # 4. 建绑定目录，把 4 个旧命名卷数据原样拷入（cp -a 保留属主/权限，须 root 执行）
 mkdir -p data/pgdata data/redis-data data/app-data data/app-output
@@ -289,7 +289,7 @@ diff -u "$OLD_DIR/config/models.yaml" config/models.yaml || true
 # 6. 启动（prod 机器带 --prod；端口自动沿用 .env 的 APP_PORT）
 ./install.sh --prod            # 非 prod 机器： ./install.sh
 
-# 7. 验收（version 应为 1.0.1；15 张表含 llm_usage_logs；浏览器 Ctrl+F5 后业务数据齐全）
+# 7. 验收（version 应为 1.0.2；15 张表含 llm_usage_logs；浏览器 Ctrl+F5 后业务数据齐全）
 docker compose ps
 PG_USER="$(grep '^POSTGRES_USER=' .env | cut -d= -f2)"; PG_DB="$(grep '^POSTGRES_DB=' .env | cut -d= -f2)"
 APP_PORT_CUR="$(grep '^APP_PORT=' .env | cut -d= -f2)"
@@ -303,18 +303,18 @@ docker volume ls | grep "$OLD_PREFIX"
 
 > **为什么迁移无损**：`cp -a` 保留原卷内文件属主与权限（PostgreSQL 数据目录在 `postgres:16-alpine` 中属 uid 70，Redis 属 redis 用户），新版容器直接挂 `./data/<目录>`，库、上传件、导出包与终审指标库原样可用；启动时 `init_db()` 仍会自动补齐缺失列/新表。
 > **迁移自检**：`ls data/pgdata/PG_VERSION` 必须存在；若 `data/` 下 4 个目录为空，说明第 4 步路径不对（旧卷前缀或 `/var/lib/docker/volumes` 路径错误），先别启动，查明后再执行。
-> **回退到 1.0.0**：停掉 1.0.1 容器后，回旧目录执行 `docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-build`（旧命名卷未删即可用）。注意回退后 1.0.1 期间新写入的数据不会自动回到旧命名卷，如需保留先用 `./ctl.sh backup` 导出 SQL。
+> **回退到 1.0.0**：停掉 1.0.2 容器后，回旧目录执行 `docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-build`（旧命名卷未删即可用）。注意回退后 1.0.2 期间新写入的数据不会自动回到旧命名卷，如需保留先用 `./ctl.sh backup` 导出 SQL。
 
 ### 3.3 快速回退（v1.0.1 起）
 
-v1.0.1 起镜像 tag 随版本号（`bidguard-agent-app:1.0.1`），旧镜像不再被 `docker load` 覆盖；回退 = 停新版本、起旧目录：
+v1.0.1 起镜像 tag 随版本号（如 `bidguard-agent-app:1.0.2`），旧镜像不再被 `docker load` 覆盖；回退 = 停新版本、起旧目录：
 
 ```bash
 # 1. 停新版本（切勿加 -v）
-cd /root/bidguard-agent-deploy-1.0.1
+cd /root/bidguard-agent-deploy-1.0.2
 docker compose -f docker-compose.yml -f docker-compose.prod.yml down
-# 2. 回到旧目录启动（1.0.0 旧目录/旧命名卷，或上一版新架构目录）
-cd /root/bidguard-agent-deploy-1.0.0
+# 2. 回到旧目录启动（1.0.1 旧目录，或 1.0.0 旧目录/旧命名卷）
+cd /root/bidguard-agent-deploy-1.0.1
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-build
 ```
 > 回退使用旧目录内当时的数据（新架构如此，旧 1.0.0 命名卷亦然）；回退期间如需保留新版本产生的数据，先用新目录 `./ctl.sh backup` 导出 SQL 并在回退后导入。

@@ -1,7 +1,7 @@
 # BidGuard-Agent · 投标方标书防废标体检与偏离表生成智能体
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v1.0.1-blue?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Version-v1.0.2-blue?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Tests-52%20Suites%20(352%20Cases)-success?style=flat-square&logo=pytest" alt="Tests" />
   <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python" />
   <img src="https://img.shields.io/badge/FastAPI-0.115+-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
@@ -13,7 +13,7 @@
 > **卖方投标团队的「封标前最后一道安全锁 + 投前控标雷达」**
 > 上传甲方招标文件与我方投标书正本，几分钟内完成全量废标项体检（资格/符合性/`★▲` 强制条款/报价算术/证照效期/串名穿帮/前后承诺矛盾），在投标书原位标红批注（附 PDF 总览跳转页），并一键生成带真实页码的《技术与商务偏离表.docx》；同时支持立项前扫描排他性控标参数、权威法规库法条三态真伪核验、标书专家多轮追问、多标书交叉比对、标书正向编制输出（含暗标素颜与单章专项补写）及招标所需证照提取与企业台账对账。
 
-**V1.0.1 · 15 张数据表 × 13 组路由 × 26 个核心模块 · Docker 四容器部署（Nginx + app + PostgreSQL 16 + Redis 7 预留）· 0-Token 确定性沙盒双轨引擎**
+**V1.0.2 · 15 张数据表 × 13 组路由 × 26 个核心模块 · Docker 四容器部署（Nginx + app + PostgreSQL 16 + Redis 7 预留）· 0-Token 确定性沙盒双轨引擎**
 
 ---
 

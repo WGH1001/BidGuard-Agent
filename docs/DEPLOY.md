@@ -141,7 +141,7 @@ docker compose ps
 
 如果公司内网服务器**完全断外网**（无法执行 `npm install`、`pip install` 或拉取 `python:3.12-slim` / `postgres` 镜像），采用**“联网打包机预先 build + `docker save/load` 迁移”**方案。
 
-> **一键离线交付包快捷入口**：若已拿到离线发行包 `bidguard-agent-deploy-1.0.1.tar.gz`，内含 4 个容器离线镜像与 `install.sh`（支持 `--port <端口>` / `--prod`）、`ctl.sh`、`uninstall.sh` 一键脚本，解压后直接 `./install.sh` 即可完成导入、初始化与探针验收；Debian 12 内网完整实操详见 [新服务器部署手册_内网Debian12.md](./新服务器部署手册_内网Debian12.md)。
+> **一键离线交付包快捷入口**：若已拿到离线发行包 `bidguard-agent-deploy-1.0.2.tar.gz`，内含 4 个容器离线镜像与 `install.sh`（支持 `--port <端口>` / `--prod`）、`ctl.sh`、`uninstall.sh` 一键脚本，解压后直接 `./install.sh` 即可完成导入、初始化与探针验收；Debian 12 内网完整实操详见 [新服务器部署手册_内网Debian12.md](./新服务器部署手册_内网Debian12.md)。
 
 ### 第一步：在有网 Linux 构建机（同 CPU 架构，通常 x86_64/amd64）打包
 
@@ -157,12 +157,12 @@ docker compose pull postgres redis nginx
 
 # 3. 导出全套 4 个镜像为单个 tar 包（检查实际镜像名以 docker compose images 为准）
 docker save -o bidguard-images-v1.tar \
-  bidguard-agent-app:1.0.1 \
+  bidguard-agent-app:1.0.2 \
   nginx:alpine \
   postgres:16-alpine \
   redis:7-alpine
 ```
-*(提示：`docker-compose.yml` 的 app 镜像 tag 随版本号（当前 `bidguard-agent-app:1.0.1`），可用 `docker compose images` 查看精确 `Repository:Tag`。)*
+*(提示：`docker-compose.yml` 的 app 镜像 tag 随版本号（当前 `bidguard-agent-app:1.0.2`），可用 `docker compose images` 查看精确 `Repository:Tag`。)*
 
 ### 第二步：将代码目录与镜像包传输至内网 Linux 服务器
 
@@ -258,7 +258,7 @@ sudo systemctl status bidguard
 ```bash
 # 验证 Nginx 入口与后端服务探针（含数据库 SELECT 1 探活；DB 异常时返回 HTTP 503）
 curl http://127.0.0.1:8000/api/health   # 本机/手工模板默认；一键 install.sh 默认 80 时用 http://127.0.0.1/api/health
-# 预期返回：{"status":"ok","service":"bidguard-agent","version":"1.0.1","show_demo_login":false,"database":"ok"}
+# 预期返回：{"status":"ok","service":"bidguard-agent","version":"1.0.2","show_demo_login":false,"database":"ok"}
 ```
 
 打开浏览器访问 `http://服务器IP:8000`（本机/手工模板默认；一键 `install.sh` 默认 80 时访问 `http://服务器IP`。首次用 `admin` / 设定的初始密码登录），进入 `/checks` 后按 `F5` 刷新页面验证 SPA 路由不出现 404。

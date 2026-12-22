@@ -18,7 +18,7 @@ if [ -f .env ]; then
   [ -n "${_ENV_PORT:-}" ] && PORT="$_ENV_PORT"
 fi
 PROD_MODE=0
-APP_VERSION="1.0.1"
+APP_VERSION="1.0.2"
 
 while [ $# -gt 0 ]; do
   case "$1" in
